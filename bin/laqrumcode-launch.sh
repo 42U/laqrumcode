@@ -59,5 +59,5 @@ if command -v node >/dev/null 2>&1; then
   exec node "$DIR/../dist/mcp-server.js" "$@"
 fi
 
-echo "laqrumcode: no usable runtime found. Tried SEA binary at $BIN (not present) and 'node' (not on PATH). Install Node.js (https://nodejs.org) and restart Claude Code, or wait for a 0.7.0 release artifact for your platform (${OS}-${ARCH})." >&2
+echo "laqrumcode: no usable runtime found. Tried SEA binary at $BIN (not present) and 'node' (not on PATH). Install Node.js 22.12 or later (https://nodejs.org) and restart Claude Code, or wait for a 0.7.0 release artifact for your platform (${OS}-${ARCH})." >&2
 exit 1

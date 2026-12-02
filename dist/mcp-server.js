@@ -48,6 +48,7 @@ import { handleCreateSkill } from "./tools/create-skill.js";
 import { handleGetSkillBody } from "./tools/get-skill-body.js";
 import { handleUpdateSkill } from "./tools/update-skill.js";
 import { log } from "./engine/log.js";
+import { nodeFloorWarning } from "./shared/node-floor.js";
 import { runBootstrapMaintenance } from "./engine/maintenance.js";
 // ── Global state ──────────────────────────────────────────────────────────────
 let globalState = null;
@@ -601,6 +602,9 @@ async function main() {
     const transport = new StdioServerTransport();
     await server.connect(transport);
     log.info("LaqrumCode MCP server running on stdio");
+    const nodeWarning = nodeFloorWarning();
+    if (nodeWarning)
+        log.warn(`[mcp-server] ${nodeWarning}`);
     // Now initialize services — slow embedding load no longer blocks handshake.
     await initialize();
 }

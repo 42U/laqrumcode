@@ -45,5 +45,5 @@ if %ERRORLEVEL% EQU 0 (
   exit /b %ERRORLEVEL%
 )
 
-echo laqrumcode: no usable runtime found. Tried SEA binary at %BIN% (not present) and 'node' (not on PATH). Install Node.js (https://nodejs.org) and restart Claude Code, or wait for a 0.7.0 release artifact for your platform. 1>&2
+echo laqrumcode: no usable runtime found. Tried SEA binary at %BIN% (not present) and 'node' (not on PATH). Install Node.js 22.12 or later (https://nodejs.org) and restart Claude Code, or wait for a 0.7.0 release artifact for your platform. 1>&2
 exit /b 1

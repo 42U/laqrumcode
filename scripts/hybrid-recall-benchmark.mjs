@@ -42,7 +42,9 @@ const df = new Map();
 for (const c of contents) for (const w of new Set(terms(c))) df.set(w, (df.get(w) || 0) + 1);
 
 console.error("loading BGE-M3...");
-const llama = await getLlama();
+// Prebuilt binaries only, like the daemon (src/engine/llama-loader.ts): a
+// benchmark must not fall back to cloning and compiling llama.cpp.
+const llama = await getLlama({ build: "never" });
 const model = await llama.loadModel({ modelPath: MODEL });
 const ec = await model.createEmbeddingContext();
 const embed = async (t) => Array.from((await ec.getEmbeddingFor(t)).vector);

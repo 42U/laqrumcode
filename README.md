@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/v0.9.1-stable-22c55e?style=for-the-badge)](https://github.com/42U/laqrumcode)
 [![GitHub Stars](https://img.shields.io/github/stars/42U/laqrumcode?style=for-the-badge&logo=github&color=gold)](https://github.com/42U/laqrumcode)
 [![License: MIT](https://img.shields.io/github/license/42U/laqrumcode?style=for-the-badge&logo=opensourceinitiative&color=blue)](https://opensource.org/licenses/MIT)
-[![Node.js](https://img.shields.io/badge/Node.js-18+-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
+[![Node.js](https://img.shields.io/badge/Node.js-22.12+-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
 [![SurrealDB](https://img.shields.io/badge/SurrealDB-3.1-ff00a0?style=for-the-badge&logo=surrealdb&logoColor=white)](https://surrealdb.com)
 [![Tests](https://img.shields.io/badge/Tests-1740_passing-brightgreen?style=for-the-badge&logo=vitest&logoColor=white)](https://vitest.dev)
 
@@ -43,9 +43,9 @@ Install the plugin, set up the system prompt, and open a session. The daemon pro
 | Tool | When required |
 |---|---|
 | **git** | Always (Claude Code uses it to clone the marketplace repo) |
-| **Node.js >= 18 + npm** | Only for the JS fallback path. Most users on linux-x64/arm64, macOS x64/arm64, win-x64 get the SEA binary and don't need Node. |
+| **Node.js >= 22.12 + npm** | Always, for the plugin as installed from the marketplace: its MCP client, hooks and daemon are started with your own `node`. Only the standalone SEA binaries bundle their own Node. |
 
-Quick installs (only if you need Node + git for the fallback path):
+Quick installs (check `node --version` afterwards; some distro packages are older than 22.12):
 
 - **macOS**: `brew install node git`
 - **Windows (PowerShell, elevated)**: `winget install OpenJS.NodeJS.LTS Git.Git` then **restart your terminal AND Claude Code** so the new PATH is picked up.
@@ -184,14 +184,16 @@ The daemon then authenticates as the scoped EDITOR user (full data + schema DDL,
 
 ### Platform support
 
-| Platform | SEA binary | JS fallback (needs Node) |
+The plugin runs on your own Node (22.12 or later) on every platform. Standalone SEA binaries, which bundle Node, are also published on the GitHub release for some platforms.
+
+| Platform | Plugin (needs Node 22.12+) | Standalone SEA binary on the release |
 |---|---|---|
 | linux-x64 | yes | yes |
 | linux-arm64 | yes | yes |
 | macOS-arm64 | yes | yes |
-| macOS-x64 | no | yes (Node 18+) |
+| macOS-x64 | yes | no |
 | win32-x64 | yes | yes |
-| Other | no | yes (Node 18+) |
+| Other | yes | no |
 
 If you hit issues, please file at https://github.com/42U/laqrumcode/issues.
 

@@ -2,6 +2,29 @@
 
 All notable changes to LaqrumCode are documented here. The 0.7.x series introduced the daemon-split architecture; 0.8.0 will be the first marketplace-ready stable.
 
+## [0.9.2] - 2026-12-02
+
+Dependency cleanup: `npm audit --omit=dev` reports no advisories, and the declared Node requirement now matches what the dependencies need.
+
+### Changed
+
+- **Node 22.12 or later is now the supported floor** (`engines.node` was `>=18.0.0`). This applies to the plugin as installed from the marketplace, not only to source checkouts: its MCP client, hooks and daemon are started with your own `node`. The old floor was already untrue — `node-llama-cpp` requires Node 20, `cmake-js` 20.17 or 22.9+, and within the 22 line the build tooling (`vite`) needs 22.12 — and Node 18 and 20 are both past end of life. Only the standalone SEA binaries bundle their own Node.
+- **Upgrade note.** Nothing in LaqrumCode refuses to start on an older Node, and running on one is untested. The client and the daemon log one warning at startup (to `daemon.log` and the MCP stderr log), and `memory_health` reports it as a `node_version` diagnostic (`src/shared/node-floor.ts`). If your own npm config sets `engine-strict=true`, the first-run dependency install fails with npm's `EBADENGINE` error on any Node below 22.12.
+- The esbuild bundles (`bundle`, `bundle:mcp`, `scripts/bundle-daemon.mjs`) target `node22` instead of `node20`.
+- The README's Node badge, prerequisites and platform table said Node 18 and described Node as needed "only for the JS fallback path"; all three are corrected, and the launchers' "Install Node.js" message names the version.
+- A committed `.npmrc` sets `ignore-scripts=true`, so a plain `npm install` in a checkout no longer runs dependency install scripts (the first-run install and CI already passed `--ignore-scripts`). `npm run <script>` is unaffected.
+- `scripts/hybrid-recall-benchmark.mjs` loads the embedding runtime with `build: "never"`, like the daemon, instead of falling back to compiling it.
+
+### Security
+
+- **`tar` advisories closed.** `tar` (pulled in by `node-llama-cpp` → `cmake-js`) is overridden to 8.0.5. Every release below 8.0 is affected by at least one open advisory, and 8.x needs Node 22, which is why this ships with the Node floor. `npm audit --omit=dev` now reports 0 vulnerabilities; this also supersedes the "Known, not fixed here" `tar` note and the "Not changed, for your decision" / "open npm advisories" notes under 0.9.1.
+- **Compatibility of the override.** `tar` 8 is a rewrite, and `cmake-js` 8.0.0 (the latest release) uses the old API in one place: downloading Node headers for addons that are *not* Node-API. That path now fails ("dest.on is not a function"). Node-API builds skip it, and `node-llama-cpp` is a Node-API addon; a minimal Node-API addon was built and loaded through `cmake-js` with `tar` 8.0.5 to confirm. A full source build of the embedding runtime was not run. LaqrumCode itself never compiles it (prebuilt binaries only) and never imports `tar`. Remove the override when `cmake-js` ships a release on `tar` 8.
+- Regression tests: `test/fix-tar-node22.test.ts`.
+
+### Known, not fixed here
+
+- `npm audit` (with development dependencies) still reports 3 advisories, 2 of them critical: `tinypool`, `@vitest/mocker` and `vitest` itself. They are test-runner packages, not installed for users (`--omit=dev`). The fix is a major upgrade of `vitest` (3 → 4 or 5).
+
 ## [0.9.1] - 2026-12-02
 
 Directives are now readable, the extractor sees the whole conversation again, and every finding from the 2026-09-24 top-down review is closed. Verified end-to-end on the founder's install (32 tier-0 rules, 67,993 chars).

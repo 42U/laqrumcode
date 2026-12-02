@@ -21,6 +21,7 @@ import { readSoulState, isSoulLive, soulConsolidationStalled, SOUL_STALL_FAILURE
 import { TIER0_ADMISSION_CAP, isSoulDirectiveRow } from "../engine/graph-context.js";
 import { autoDrainHandlesQueue } from "../daemon/auto-drain.js";
 import { pendingWorkDrainSuggestion } from "../engine/observability.js";
+import { nodeFloorWarning } from "../shared/node-floor.js";
 
 // v0.7.96 W2-6 dist-drift detection. The running daemon loads dist/ files at
 // startup and keeps them in memory. After `npm run build` lands a new
@@ -193,6 +194,9 @@ export async function handleMemoryHealth(
   _args: Record<string, unknown>,
 ): Promise<{ content: Array<{ type: "text"; text: string }> }> {
   const diagnostics: HealthReport["diagnostics"] = [];
+  // The startup log line reaches only daemon.log; this is the copy a user sees.
+  const nodeWarning = nodeFloorWarning();
+  if (nodeWarning) diagnostics.push({ severity: "warn", area: "node_version", message: nodeWarning });
   // Probe by actual query, not by db.isConnected — the SurrealDB v2 client's
   // isConnected property can lag reality after transient reconnects, leading
   // memory_health to incorrectly report RED while introspect (which uses

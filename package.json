@@ -28,7 +28,7 @@
   "exports": "./dist/mcp-server.js",
   "types": "dist/mcp-server.d.ts",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.12.0"
   },
   "homepage": "https://github.com/42U/laqrumcode",
   "bugs": {
@@ -37,9 +37,9 @@
   "scripts": {
     "build": "tsc && cp src/engine/schema.surql dist/engine/schema.surql && npm run build:ui",
     "build:ui": "vite build -c ui/vite.config.ts",
-    "bundle": "npm run build && esbuild src/mcp-server.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/mcp-server.bundle.cjs --external:node-llama-cpp --external:@node-llama-cpp/*",
+    "bundle": "npm run build && esbuild src/mcp-server.ts --bundle --platform=node --target=node22 --format=cjs --outfile=dist/mcp-server.bundle.cjs --external:node-llama-cpp --external:@node-llama-cpp/*",
     "bundle:daemon": "node scripts/bundle-daemon.mjs",
-    "bundle:mcp": "npm run build && esbuild src/mcp-client/index.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/mcp-client/bundle.cjs --external:ajv --external:ajv-formats",
+    "bundle:mcp": "npm run build && esbuild src/mcp-client/index.ts --bundle --platform=node --target=node22 --format=cjs --outfile=dist/mcp-client/bundle.cjs --external:ajv --external:ajv-formats",
     "sea": "npm run bundle && node --experimental-sea-config sea-config.json && cp $(command -v node) dist/bin/laqrumcode-$(node -e \"console.log(process.platform+'-'+process.arch)\") && npx --no-install postject dist/bin/laqrumcode-$(node -e \"console.log(process.platform+'-'+process.arch)\") NODE_SEA_BLOB dist/sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2",
     "sea:daemon": "npm run bundle:daemon && node --experimental-sea-config sea-daemon-config.json && mkdir -p dist/bin && cp $(command -v node) dist/bin/laqrumcode-daemon-$(node -e \"console.log(process.platform+'-'+process.arch)\") && npx --no-install postject dist/bin/laqrumcode-daemon-$(node -e \"console.log(process.platform+'-'+process.arch)\") NODE_SEA_BLOB dist/daemon-sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2",
     "sea:mcp": "npm run bundle:mcp && node --experimental-sea-config sea-mcp-config.json && mkdir -p dist/bin && cp $(command -v node) dist/bin/laqrumcode-mcp-$(node -e \"console.log(process.platform+'-'+process.arch)\") && npx --no-install postject dist/bin/laqrumcode-mcp-$(node -e \"console.log(process.platform+'-'+process.arch)\") NODE_SEA_BLOB dist/mcp-sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2",
@@ -85,6 +85,7 @@
   ],
   "overrides": {
     "simple-git": "4.1.0",
-    "cross-spawn": "7.1.2"
+    "cross-spawn": "7.1.2",
+    "tar": "8.0.5"
   }
 }

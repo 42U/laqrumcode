@@ -29,6 +29,7 @@ import { IpcClient } from "./ipc-client.js";
 import { ensureDaemon, resolveTransport } from "./daemon-spawn.js";
 import { MCP_TO_IPC_METHOD, toolsForSession, toolAllowedForSession, isDrainSession, DRAIN_SCOPE_REFUSAL } from "../shared/tool-defs.js";
 import { log } from "../engine/log.js";
+import { nodeFloorWarning } from "../shared/node-floor.js";
 const CLIENT_VERSION = "0.9.1";
 let ipc = null;
 /** In-flight connect promise — concurrent callers share it so we never
@@ -375,6 +376,9 @@ async function main() {
     const transport = new StdioServerTransport();
     await server.connect(transport);
     log.info(`[mcp-client] laqrumcode MCP client running on stdio (v${CLIENT_VERSION}, session=${SESSION_ID})`);
+    const nodeWarning = nodeFloorWarning();
+    if (nodeWarning)
+        log.warn(`[mcp-client] ${nodeWarning}`);
     // Eagerly trigger daemon spawn in the background. Required so hook-proxy.cjs
     // can find the daemon's per-PID socket when SessionStart/UserPromptSubmit/
     // Stop hooks fire — those go through hook-proxy directly (NOT through MCP

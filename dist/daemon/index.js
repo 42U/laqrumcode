@@ -70,6 +70,7 @@ import { checkDrainToolAccess } from "../engine/drain-registry.js";
 import { runGuardedTool } from "../engine/write-guard.js";
 import { configureReranker, disposeReranker, initReranker, isRerankerActive } from "../engine/graph-context.js";
 import { disposeSharedLlama } from "../engine/llama-loader.js";
+import { nodeFloorWarning } from "../shared/node-floor.js";
 import { detectResourceProfile } from "../engine/resource-tier.js";
 import { registerRetrievalQualityCleanup } from "../engine/retrieval-quality.js";
 /** Daemon version reported via meta.handshake. Read from package.json at
@@ -844,6 +845,9 @@ function removeOwnTokenFile() {
 }
 async function main() {
     log.info(`[daemon] starting laqrumcode-daemon ${DAEMON_VERSION} (pid=${process.pid})`);
+    const nodeWarning = nodeFloorWarning();
+    if (nodeWarning)
+        log.warn(`[daemon] ${nodeWarning}`);
     // GPU/CPU selection was resolved at module load (before detectResourceProfile);
     // log the outcome here, now that the logger is up.
     if (gpuPin.applied) {
