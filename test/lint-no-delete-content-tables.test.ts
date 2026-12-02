@@ -69,6 +69,9 @@ const CONTENT_TABLES = [
   // table. tools/pending-work.ts + surreal.ts:purgeStalePendingWork
   // converted to UPDATE active=false.
   "pending_work",
+  // Soul v2 history (forensics). Its fixed retention runs through the
+  // gcHardDelete keystone like every other content table.
+  "soul_history",
 ];
 
 /** Approved file:line exception sites with rationale. */

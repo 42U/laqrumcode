@@ -83,7 +83,10 @@ import {
   registerSurrealSupervisorStore,
   __resetSupervisorForTest,
   __getSupervisorState,
+  getSupervisorStatus,
+  supervisorDegradedNotice,
 } from "../src/engine/bootstrap.js";
+import { handleMemoryHealth } from "../src/tools/memory-health.js";
 
 const ARGS = ["/fake/surreal", "/fake/data/dir", 18999, "laqrum_x", "secret", "/fake/cache"] as const;
 
@@ -218,7 +221,11 @@ describe("C2 — crash-loop cap stops respawns + surfaces DEGRADED (never destro
     }
   });
 
-  it("a degraded supervisor stays stopped (no respawn) on further exits", async () => {
+  // Soak finding 3 changed "stays stopped for the process lifetime" into "no
+  // FAST respawn; one slow retry per 15 minutes". This test keeps asserting
+  // the fast-path half (nothing within seconds); the slow retry is covered in
+  // the "slow retry" describe below.
+  it("a degraded supervisor does not fast-respawn on further exits", async () => {
     registerSurrealSupervisorStore({ isAvailable: () => true, queryExec: vi.fn(async () => undefined) });
     await spawnManagedSurreal(...ARGS);
     const backoffs = [500, 1000, 2000, 4000];
@@ -272,5 +279,90 @@ describe("idempotency — duplicate lifecycle events do not double-spawn", () =>
     await vi.advanceTimersByTimeAsync(600);
     // Exactly one respawn (the 'respawning' guard swallowed the duplicate).
     expect(spawnMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+/** Drive the supervisor into DEGRADED (5 rapid exits). */
+async function tripCrashLoop(): Promise<void> {
+  await spawnManagedSurreal(...ARGS);
+  const backoffs = [500, 1000, 2000, 4000];
+  for (let i = 0; i < backoffs.length; i++) {
+    spawnedChildren[spawnedChildren.length - 1].emit("exit", 1, null);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(backoffs[i] + 50);
+  }
+  spawnedChildren[spawnedChildren.length - 1].emit("exit", 1, null);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(__getSupervisorState().degraded).toBe(true);
+}
+
+describe("soak finding 3 — degraded supervisor slow-retries and recovers", () => {
+  const SLOW = 15 * 60_000;
+
+  it("after the cap trips, retries ONE respawn per 15 minutes", async () => {
+    registerSurrealSupervisorStore({ isAvailable: () => false, queryExec: vi.fn(async () => undefined) });
+    await tripCrashLoop();
+    const atDegrade = spawnMock.mock.calls.length;
+    expect(getSupervisorStatus().nextRetryAt).not.toBeNull();
+
+    await vi.advanceTimersByTimeAsync(SLOW - 1_000);
+    expect(spawnMock).toHaveBeenCalledTimes(atDegrade);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(spawnMock).toHaveBeenCalledTimes(atDegrade + 1);
+    expect(getSupervisorStatus().slowRetries).toBe(1);
+
+    // The retried child dies before it proved stable → still degraded, and the
+    // next attempt is another 15 minutes out (no fast respawn).
+    spawnedChildren[spawnedChildren.length - 1].emit("exit", 1, null);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(__getSupervisorState().degraded).toBe(true);
+    expect(spawnMock).toHaveBeenCalledTimes(atDegrade + 1);
+    await vi.advanceTimersByTimeAsync(SLOW);
+    expect(spawnMock).toHaveBeenCalledTimes(atDegrade + 2);
+  });
+
+  it("a retried child that stays up 60s clears degraded and re-arms the fast path", async () => {
+    registerSurrealSupervisorStore({ isAvailable: () => false, queryExec: vi.fn(async () => undefined) });
+    await tripCrashLoop();
+    await vi.advanceTimersByTimeAsync(SLOW + 100);
+    const afterRetry = spawnMock.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(__getSupervisorState().degraded).toBe(false);
+    expect(__getSupervisorState().restartsInWindow).toBe(0);
+    expect(supervisorDegradedNotice()).toBeNull();
+
+    // Normal supervision again: an exit fast-respawns after the 500ms backoff.
+    spawnedChildren[spawnedChildren.length - 1].emit("exit", 1, null);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(spawnMock).toHaveBeenCalledTimes(afterRetry + 1);
+  });
+
+  it("shutdown cancels a pending slow retry", async () => {
+    registerSurrealSupervisorStore({ isAvailable: () => false, queryExec: vi.fn(async () => undefined) });
+    await tripCrashLoop();
+    const atDegrade = spawnMock.mock.calls.length;
+    shutdownManagedSurreal();
+    await vi.advanceTimersByTimeAsync(SLOW * 3);
+    expect(spawnMock).toHaveBeenCalledTimes(atDegrade);
+  });
+
+  it("the degraded flag is surfaced from memory in memory_health and the hook notice", async () => {
+    registerSurrealSupervisorStore({ isAvailable: () => false, queryExec: vi.fn(async () => undefined) });
+    await tripCrashLoop();
+    const notice = supervisorDegradedNotice();
+    expect(notice).toMatch(/memory database .* is DOWN/);
+    expect(notice).toMatch(/next automatic restart attempt in ~15 min/);
+
+    const state = {
+      store: { isAvailable: () => false, ping: async () => false },
+      embeddings: { isAvailable: () => false },
+    } as never;
+    const res = await handleMemoryHealth(state, {} as never, {});
+    const report = JSON.parse(res.content[0].text);
+    expect(report.status).toBe("red");
+    const d = report.diagnostics.find((x: { area: string }) => x.area === "surreal_supervisor");
+    expect(d?.severity).toBe("error");
+    expect(d?.message).toMatch(/DEGRADED/);
   });
 });

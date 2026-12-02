@@ -14,17 +14,33 @@ export declare class SessionState {
     lastUserEmbedding: number[] | null;
     toolCallCount: number;
     toolLimit: number;
-    turnTextLength: number;
     toolCallsSinceLastText: number;
     softInterrupted: boolean;
     turnStartMs: number;
     userTurnCount: number;
-    readonly pendingThinking: string[];
+    /** Monotonic count of UserPromptSubmit events handled for this session.
+     *  Unlike userTurnCount (bumped asynchronously after the turn row lands) this
+     *  increments synchronously at the top of the hook, so context assembly can
+     *  rely on it. Never reset. Drives the directive refresh cadence. */
+    promptSeq: number;
+    /** promptSeq at which the FULL <active_directives>/<session_directives>
+     *  blocks were last injected. -1 = never in this context window. */
+    directivesInjectedAtSeq: number;
+    /** How many entries each tier carried at the last full injection — rendered
+     *  into the per-turn reminder line so the model knows what it has in context. */
+    directivesInjectedCounts: {
+        tier0: number;
+        tier1: number;
+    };
+    /** Which soul the last full directive delivery assumed: "legacy" (the
+     *  pre-migration soul rows rendered in tier 0) or "v2" (<self_knowledge>).
+     *  A change forces a re-delivery so the two never coexist as current. */
+    soulRenderMode?: "legacy" | "v2";
+    /** promptSeq at which <self_knowledge> was last injected. */
+    soulInjectedAtSeq: number;
     cumulativeTokens: number;
     lastCleanupTokens: number;
     midSessionCleanupThreshold: number;
-    /** Last cumulative usage total seen — used to compute per-call deltas. */
-    lastSeenUsageTotal: number;
     _pendingInputTokens: number;
     _pendingOutputTokens: number;
     _statsFlushCounter: number;
@@ -58,10 +74,8 @@ export declare class SessionState {
     _pushDetected: boolean;
     /** Query vector from this turn's context retrieval — used to detect redundant recall calls. */
     lastQueryVec: number[] | null;
-    /** Summary of what graphTransformContext injected — shown in planning gate. */
+    /** Summary of what graphTransformContext injected — shown in the redundant-recall notice. */
     lastRetrievalSummary: string;
-    /** API request cycle counter — hard cap prevents runaway token spend. */
-    apiCycleCount: number;
     /** Tracks which static context sections the model has already seen in the conversation window.
      *  Persists across turns (NOT cleared in resetTurn) — cleared only when messages drop from window. */
     readonly injectedSections: Set<string>;
@@ -77,6 +91,18 @@ export declare class SessionState {
     _compactionSummary?: string;
     /** Promise resolving to wakeup briefing text (synthesized at session start). */
     _wakeupPromise?: Promise<string | null>;
+    /** The wakeup went out in the SessionStart briefing. It is delivered on ONE
+     *  channel only: the first prompt includes it only when SessionStart could
+     *  not (the synthesis outran SessionStart's wait). */
+    _wakeupDelivered?: boolean;
+    /** The (sanitised) wakeup text placed in the context now being split into
+     *  hook parts. It counts as delivered only once the splitter confirms its
+     *  lines were kept (settleWakeupDelivery); until then this is set. */
+    _wakeupInContext?: string;
+    /** A delivery attempt was dropped (tail overflow, or a hook that ran past
+     *  its client budget): prompts after the first may carry the wakeup until
+     *  one delivery is confirmed. */
+    _wakeupRetry?: boolean;
     /** Graduation celebration payload for context injection. */
     _graduationCelebration?: {
         qualityScore: number;
@@ -85,6 +111,10 @@ export declare class SessionState {
     };
     /** Whether workspace has files from the default context engine that can be migrated. */
     _hasMigratableFiles?: boolean;
+    /** This session's own working directory, as reported by Claude Code in the
+     *  hook payload. The daemon is shared by every session on the host, so its
+     *  own cwd says nothing about which project a given session is in. */
+    cwd?: string;
     /** Cached previous-session turns (stable within a session). */
     _cachedPrevTurns?: {
         role: string;

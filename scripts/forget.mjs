@@ -26,10 +26,10 @@
  *
  * Env: SURREAL_URL/USER/PASS/NS/DB (same defaults as backup-jsonl.mjs).
  */
-import { Surreal } from "/home/zero/voidorigin/laqrumcode/node_modules/surrealdb/dist/surrealdb.mjs";
+import { Surreal } from "surrealdb";
 
-const URL = process.env.SURREAL_URL || "ws://127.0.0.1:8000/rpc";
-import { resolveScriptCred } from "./surreal-cred.mjs";
+const URL = resolveScriptUrl(); // explicit SURREAL_URL, or the default only when its listener is ours/root's
+import { resolveScriptCred, resolveScriptUrl } from "./surreal-cred.mjs";
 const { user: USER, pass: PASS } = resolveScriptCred();
 const NS = process.env.SURREAL_NS || "laqrum";
 const DB = process.env.SURREAL_DB || "memory";
@@ -66,8 +66,9 @@ function isoDate(s) {
 }
 
 const db = new Surreal();
-await db.connect(URL);
-await db.signin({ username: USER, password: PASS });
+// Credentials go to connect() so a websocket reconnect re-authenticates
+// (a bare signin left the session anonymous after a reconnect).
+await db.connect(URL, { authentication: { username: USER, password: PASS } });
 await db.use({ namespace: NS, database: DB });
 
 const flat = (r) => (Array.isArray(r) ? r.flat() : []);

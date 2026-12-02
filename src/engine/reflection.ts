@@ -12,7 +12,7 @@
 import type { SurrealStore } from "./surreal.js";
 import { swallow, safeId } from "./errors.js";
 import { cosineSimilarity } from "./graph-context.js";
-import { stripStructuralTags } from "./sanitize.js";
+import { renderStoredText } from "./sanitize.js";
 
 // --- Types ---
 
@@ -99,9 +99,12 @@ export function formatReflectionContext(reflections: Reflection[]): string {
   // Sanitize the interpolated fields, not the assembled block — the
   // <reflection_context> wrapper is itself a structural tag and must survive.
   // Reflection text is daemon-extracted from conversation and never sanitized
-  // on write.
+  // on write. renderStoredText (the recalled-item renderer) also neutralizes
+  // speaker labels and indents every line break: tag-stripping alone let a
+  // reflection render a forged "[reflection/correction] USER: …" sibling or a
+  // "- [#1] [memory]" line on every prompt.
   const lines = reflections.map((r) => {
-    return `[reflection/${stripStructuralTags(String(r.category ?? ""))}] ${stripStructuralTags(String(r.text ?? ""))}`;
+    return `[reflection/${renderStoredText(String(r.category ?? ""))}] ${renderStoredText(String(r.text ?? ""))}`;
   });
 
   return `\n<reflection_context>\n[Lessons from past sessions — avoid repeating these mistakes]\n${lines.join("\n\n")}\n</reflection_context>`;

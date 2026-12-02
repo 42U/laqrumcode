@@ -26,7 +26,7 @@ import { gcHardDelete, RELATION_TABLES, GC_CONTENT_TABLES } from "../src/engine/
 // ---------------------------------------------------------------------------
 const CONTENT_TABLES = [
   "memory", "concept", "skill", "reflection", "monologue",
-  "identity_chunk", "core_memory", "artifact", "turn_archive", "pending_work",
+  "identity_chunk", "core_memory", "artifact", "turn_archive", "pending_work", "soul_history",
 ];
 const GATED_GC_MARKER = /\/\/\s*GATED-GC:/;
 

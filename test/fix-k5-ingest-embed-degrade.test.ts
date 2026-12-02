@@ -28,7 +28,10 @@ import { dirname, join } from "node:path";
 
 // Privacy layer → identity pass-through so ingestTurn reaches the embed/store
 // path. (Not the subject under test; we only need it not to early-return.)
-vi.mock("../src/engine/redact.js", () => ({
+// Partial mock: the rest of the module (REDACTION_PLACEHOLDER, which
+// quote-check / write-guard read at import) stays real.
+vi.mock("../src/engine/redact.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/engine/redact.js")>()),
   loadPrivacyConfig: () => ({ redactPatterns: [], ignoredProjects: [] }),
   redactSecrets: (text: string) => text,
   isIgnoredProject: () => false,

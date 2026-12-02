@@ -1,12 +1,13 @@
 import { inspect } from "node:util";
-import { statSync, renameSync, openSync, closeSync, chmodSync } from "node:fs";
+import { statSync, renameSync, openSync, closeSync, chmodSync, fstatSync, copyFileSync, ftruncateSync } from "node:fs";
 const LEVELS = { error: 0, warn: 1, info: 2, debug: 3 };
 /**
  * H1 — single-generation log rotation, called at OPEN time (not per-write).
  *
- * daemon.log (daemon-spawn.ts) and auto-drain.log (auto-drain.ts) are opened
- * with O_APPEND and inherited by long-lived detached children, so they grow
- * FOREVER on the common single-host install that never restarts for weeks.
+ * daemon.log (daemon-spawn.ts) and auto-drain.log / auto-drain.stderr.log
+ * (auto-drain.ts) are opened with O_APPEND and inherited by long-lived
+ * detached children, so they grow FOREVER on the common single-host install
+ * that never restarts for weeks.
  * Nothing pruned them — only this comment's predecessor (the historical TODO
  * that lived here) acknowledged the gap.
  *
@@ -57,6 +58,45 @@ export function rotateLogIfOversized(path, capBytes = LOG_ROTATE_CAP_BYTES) {
     }
     catch {
         // ENOENT (first run) or any rotate failure — NEVER block the caller.
+        return false;
+    }
+}
+/**
+ * In-process trim of a log the CURRENT process writes through an inherited fd
+ * (the daemon's stdout/stderr are daemon.log, opened O_APPEND by whoever
+ * spawned it). rotateLogIfOversized only runs at spawn, so a daemon that stays
+ * up for weeks grew daemon.log without limit. Called periodically by the
+ * daemon.
+ *
+ * Copy-then-truncate, not rename: renaming would leave this process appending
+ * to the renamed file forever. Because every writer has the file open with
+ * O_APPEND, writes after the truncate land at the new end — no hole, no
+ * overwrite. The fd must be the SAME file as `path` (device + inode): a daemon
+ * started with stdout on a terminal, a pipe, or some other file is never
+ * touched. Bytes written between the copy and the truncate are lost — at most
+ * one check interval's worth on a log that is already over the cap.
+ *
+ * Returns true if it trimmed. Never throws.
+ */
+export function trimInheritedLogIfOversized(path, capBytes = LOG_ROTATE_CAP_BYTES, fd = 1) {
+    try {
+        const fdStat = fstatSync(fd, { bigint: true });
+        if (!fdStat.isFile() || fdStat.size < BigInt(capBytes))
+            return false;
+        const pathStat = statSync(path, { bigint: true });
+        // Same file? ino 0 means the platform could not tell us — do not guess.
+        if (fdStat.ino === 0n || fdStat.dev !== pathStat.dev || fdStat.ino !== pathStat.ino)
+            return false;
+        const rotated = `${path}.1`;
+        copyFileSync(path, rotated);
+        try {
+            chmodSync(rotated, 0o600);
+        }
+        catch { /* best-effort */ }
+        ftruncateSync(fd, 0);
+        return true;
+    }
+    catch {
         return false;
     }
 }

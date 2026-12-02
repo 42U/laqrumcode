@@ -168,10 +168,24 @@ declare function cmdlineLooksLikeLaqrumcodeMcp(pid: number): boolean | null;
  */
 export declare function sweepStaleSockets(dir: string, ownPid: number): void;
 /**
+ * Soak finding 6: the token file is written once at boot. If it disappears (a
+ * cache cleanup, a user deleting ~/.laqrumcode/cache) the hook proxy sends no
+ * bearer, every hook gets a 401, and memory injection silently stops. Called
+ * on every health refresh: recreate the file when it is missing, or — for the
+ * owner only — when it holds a different token. Returns what it did. Never
+ * throws.
+ */
+declare function healAuthTokenFile(): "ok" | "rewritten" | "foreign" | "failed" | "inactive";
+/**
  * Start the internal HTTP API.
  * Listens on a Unix socket (preferred) or localhost:0 (fallback).
  */
-export declare function startHttpApi(state: GlobalPluginState, sock?: string, projectDir?: string): Promise<void>;
+export declare function startHttpApi(state: GlobalPluginState, sock?: string, projectDir?: string, 
+/** `ownsTokenFile`: this process is the singleton daemon, so its token is
+ *  authoritative and a different token in the file is overwritten. */
+opts?: {
+    ownsTokenFile?: boolean;
+}): Promise<void>;
 /** Stop the internal HTTP API and clean up socket/port files. */
 export declare function stopHttpApi(): Promise<void>;
 /**
@@ -189,6 +203,7 @@ export declare const __testing: {
     dispatchHookWithDeadline: typeof dispatchHookWithDeadline;
     HOOK_HANDLER_DEADLINE_MS: number;
     applyHookConnectionPolicy: typeof applyHookConnectionPolicy;
+    healAuthTokenFile: typeof healAuthTokenFile;
     HOOK_MAX_CONNECTIONS: number;
     HOOK_ACCEPT_PAUSE_MS: number;
     acceptResumeTimers: Set<NodeJS.Timeout>;

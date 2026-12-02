@@ -24,6 +24,8 @@ export interface TurnRecord {
     tool_name?: string;
     model?: string;
     usage?: Record<string, unknown>;
+    /** Project of the session that produced the turn (omitted when unknown). */
+    project_id?: string;
 }
 export interface CoreMemoryEntry {
     id: string;
@@ -50,6 +52,13 @@ export interface ConceptProvenance {
     source_kind?: "daemon" | "skill" | "user" | "gem" | "synthesis";
 }
 declare function assertRecordId(id: string): void;
+/** Consolidation Pass 4: skill rows that are never archived as a duplicate —
+ *  shipped seed rows and boot-reconcile forks of them (see seed-skills.ts and
+ *  maintenance.seedSkillsFromJson). Exported for the unit test. */
+export declare function isProtectedSkill(row: {
+    source?: unknown;
+    forked_from_seed?: unknown;
+}): boolean;
 /** K21 — read-time mean for memory_utility_cache rows. The race-free writer
  *  stores commutative accumulators (util_sum, retrieval_count) instead of a
  *  materialized running average; the mean is util_sum/retrieval_count. Legacy
@@ -302,7 +311,26 @@ export declare class SurrealStore {
      *  decay-once) read the boolean; void-style callers are unaffected. */
     relate(fromId: string, edge: string, toId: string): Promise<boolean>;
     ensureAgent(name: string, model?: string): Promise<string>;
-    ensureProject(name: string): Promise<string>;
+    /**
+     * Resolve a project by its root identity (engine/project-identity.ts):
+     * `root_key` = sha256 of the normalised real path of the repo root, so two
+     * repos with the same directory name are different projects and a renamed
+     * checkout is not silently merged with another.
+     *
+     * Order: an existing row with this root_key; else CLAIM the oldest legacy
+     * row with the same display name and no root_key (keeps every edge and
+     * project_id that already points at it — the past same-name merge stays
+     * merged, later same-name repos get their own rows); else create a row.
+     * The claim is a conditional UPDATE on one record (`WHERE root_key IS
+     * NONE`), so two claimers cannot both take the same legacy row. root_key is
+     * indexed but NOT unique (an index build over existing rows must never be
+     * able to fail at boot); callers serialise per key in-process and lookups
+     * take the oldest row, so a lost race cannot split a project.
+     */
+    ensureProjectByRoot(rootKey: string, rootPath: string, name: string): Promise<string>;
+    /** Set a session row's project when it has none (lazy resolution for a
+     *  session that started without SessionStart). Never re-points a session. */
+    stampSessionProject(surrealSessionId: string, projectId: string): Promise<void>;
     createTask(description: string, projectId?: string): Promise<string>;
     createSession(agentId?: string, kcSessionId?: string, projectId?: string): Promise<string>;
     /** Idempotent session-row resolver. If a session row already exists for the
@@ -403,7 +431,11 @@ export declare class SurrealStore {
         memory?: number;
         artifact?: number;
         skill?: number;
-    }): Promise<VectorSearchResult[]>;
+    }, 
+    /** Same soft project scope as vectorSearch: rows of this project, legacy
+     *  rows without a project, and (for knowledge tables) scope='global' rows.
+     *  Omit for the legacy cross-project search. Skills stay global. */
+    projectId?: string): Promise<VectorSearchResult[]>;
     graphExpand(nodeIds: string[], queryVec: number[], hops?: number): Promise<VectorSearchResult[]>;
     /** 0.7.121 — counter side-table. The old per-retrieval
      *  `UPDATE <row> SET access_count += 1` rewrote the ENTIRE row (embedding
@@ -445,8 +477,14 @@ export declare class SurrealStore {
         id: string;
         existed: boolean;
     }>;
-    createMemory(text: string, embedding: number[] | null, importance: number, category?: string, sessionId?: string, projectId?: string, embeddingTarget?: string): Promise<string>;
-    createMonologue(sessionId: string, category: string, content: string, embedding: number[] | null): Promise<string>;
+    createMemory(text: string, embedding: number[] | null, importance: number, category?: string, sessionId?: string, projectId?: string, embeddingTarget?: string, 
+    /** Provenance tag stored in `source` (defaults to the category). Lets a
+     *  caller's writes be counted separately, e.g. supersede's session cap. */
+    sourceTag?: string): Promise<string>;
+    createMonologue(sessionId: string, category: string, content: string, embedding: number[] | null, 
+    /** The work item's project. Stored so the wake-up briefing and retrieval
+     *  only show a project its own traces. */
+    projectId?: string): Promise<string>;
     /**
      * Active core-memory entries, priority DESC.
      *
@@ -465,20 +503,29 @@ export declare class SurrealStore {
     createCoreMemory(text: string, category: string, priority: number, tier: number, sessionId?: string): Promise<string>;
     updateCoreMemory(id: string, fields: Partial<Pick<CoreMemoryEntry, "text" | "category" | "priority" | "tier" | "active">>): Promise<boolean>;
     deleteCoreMemory(id: string): Promise<void>;
-    getLatestHandoff(): Promise<{
+    /** Latest handoff note of ONE project. No project → null: handoff notes are
+     *  model-written summaries of a project's session, and an unscoped lookup
+     *  handed repo A's note to whichever repo started next. Legacy notes without
+     *  a project_id are therefore never shown again (not deleted). */
+    getLatestHandoff(projectId?: string): Promise<{
         text: string;
         created_at: string;
     } | null>;
-    countResolvedSinceHandoff(handoffCreatedAt: string): Promise<number>;
+    countResolvedSinceHandoff(handoffCreatedAt: string, projectId?: string): Promise<number>;
     getAllIdentityChunks(): Promise<{
         text: string;
     }[]>;
-    getRecentMonologues(limit?: number): Promise<{
+    /** Recent monologue traces of ONE project. Legacy rows without a project_id
+     *  and calls without a project return nothing (fail closed). */
+    getRecentMonologues(limit?: number, projectId?: string): Promise<{
         category: string;
         content: string;
         timestamp: string;
     }[]>;
-    getPreviousSessionTurns(currentSessionId?: string, limit?: number): Promise<{
+    /** Last turns of the most recent OTHER session of the same project. Without
+     *  a project there is no "previous session" to show: picking the newest
+     *  session globally showed a new session in repo B the last turns of repo A. */
+    getPreviousSessionTurns(currentSessionId?: string, limit?: number, projectId?: string): Promise<{
         role: string;
         text: string;
         tool_name?: string;
@@ -539,7 +586,7 @@ export declare class SurrealStore {
      */
     hasPendingWorkOfType(workType: string): Promise<boolean>;
     /**
-     * Drop pending_work rows older than 7 days, regardless of status.
+     * Archive pending_work rows older than 7 days, whatever their status except "parked".
      *
      * The queue is consumer-pull (subagents call fetch_pending_work). Without
      * this purge, stale items from long-gone sessions accumulate and pollute

@@ -20,8 +20,25 @@ import { swallow, isUniqueViolation } from "./errors.js";
 import { log } from "./log.js";
 import { classifyReflection } from "./reflection-filter.js";
 import { supersedeOldSkills } from "./skills.js";
+import { isSeedName, isSeedForkName } from "./seed-skills.js";
+import { redactCounted, redactDeep, redactForWrite } from "./write-guard.js";
 // ── Entry point ───────────────────────────────────────────────────────────
-export async function commitKnowledge(deps, data) {
+export async function commitKnowledge(deps, input) {
+    // Redact every text field BEFORE anything is embedded or stored (design
+    // §2, layer B). The MCP tools are redacted at the tool boundary already;
+    // this covers the in-process writers that never pass through a tool
+    // (workspace-migrate, causal, concept-extract, the hooks).
+    //
+    // A skill's name and an artifact's path are identifiers (the skill is looked
+    // up by name; artifact.path is UNIQUE): they are never rewritten. When one
+    // holds secret-shaped text the write is refused (review 2026-12, finding
+    // 11) — renaming it to the placeholder made every such row collide.
+    const ident = input.kind === "skill" ? input.name : input.kind === "artifact" ? input.path : undefined;
+    if (typeof ident === "string" && ident.length > 0 && redactForWrite(ident) !== ident) {
+        log.warn(`[commit] refused a ${input.kind} write: its ${input.kind === "skill" ? "name" : "path"} holds secret-shaped text (identifiers are never rewritten)`);
+        return { id: "", edges: 0 };
+    }
+    const data = redactCommitData(input);
     switch (data.kind) {
         case "concept":
             return commitConcept(deps, data);
@@ -43,6 +60,82 @@ export async function commitKnowledge(deps, data) {
             throw new Error(`commitKnowledge: unsupported kind ${String(_exhaustive.kind)}`);
         }
     }
+}
+/**
+ * A copy of `data` with each kind's text fields redacted. Ids, enums, numbers
+ * and flags are left alone. When any field the embedding is computed from
+ * changed, a caller-supplied precomputedVec is dropped — it was computed from
+ * the unredacted text — and the per-kind writer embeds the redacted text
+ * instead. Over-limit `steps` / `extras` throw WriteGuardLimitError: the write
+ * fails rather than landing unredacted.
+ */
+export function redactCommitData(data) {
+    let count = 0;
+    const str = (v) => {
+        if (typeof v !== "string")
+            return v;
+        const r = redactCounted(v);
+        count += r.count;
+        return r.text;
+    };
+    const deep = (v) => {
+        if (v === undefined)
+            return v;
+        const r = redactDeep(v);
+        count += r.count;
+        return r.value;
+    };
+    let out;
+    switch (data.kind) {
+        case "concept":
+            out = { ...data, name: str(data.name), embeddingTarget: str(data.embeddingTarget) };
+            break;
+        case "memory":
+            out = { ...data, text: str(data.text), embeddingText: str(data.embeddingText) };
+            break;
+        case "artifact":
+            // path is an identifier, never rewritten (commitKnowledge refuses a
+            // secret-shaped one before this runs).
+            out = { ...data, description: str(data.description) };
+            break;
+        case "reflection":
+            out = { ...data, text: str(data.text) };
+            break;
+        case "subagent":
+            out = {
+                ...data,
+                task: str(data.task), description: str(data.description), summary: str(data.summary),
+                prompt_preview: str(data.prompt_preview), label: str(data.label),
+            };
+            break;
+        case "skill":
+            out = {
+                ...data,
+                // name: an identifier, never rewritten (see commitKnowledge).
+                description: str(data.description), body: str(data.body),
+                preconditions: str(data.preconditions), postconditions: str(data.postconditions),
+                embeddingText: str(data.embeddingText), steps: deep(data.steps), extras: deep(data.extras),
+            };
+            break;
+        case "correction":
+            out = { ...data, text: str(data.text), embeddingText: str(data.embeddingText), oldText: str(data.oldText) };
+            break;
+        default:
+            return data;
+    }
+    if (count === 0)
+        return data;
+    log.warn(`[privacy] commitKnowledge(${data.kind}) redacted ${count} secret(s) before storage`);
+    // Keys that were absent stay absent (a present-but-undefined key would
+    // otherwise read as "set" to callers that test with `in`).
+    const rec = out;
+    for (const k of Object.keys(rec)) {
+        if (rec[k] === undefined && !(k in data))
+            delete rec[k];
+    }
+    if ("precomputedVec" in out && out.precomputedVec)
+        out = { ...out, precomputedVec: null };
+    return out;
 }
 // ── Per-kind implementations ──────────────────────────────────────────────
 /**
@@ -239,7 +332,7 @@ async function commitMemory(deps, data) {
     //     embeddingTarget?). K51: pass embeddingText as the persisted embed
     //    target so backfillMemoryEmbeddings can heal an un-embedded row with the
     //    same short target this path used (preserving short-query match quality).
-    const memoryId = await store.createMemory(data.text, embedding, data.importance, data.category, data.sessionId, data.projectId, data.embeddingText);
+    const memoryId = await store.createMemory(data.text, embedding, data.importance, data.category, data.sessionId, data.projectId, data.embeddingText, data.source);
     let edges = 0;
     // 3. Auto-seal: memory → concepts (about_concept) by semantic similarity.
     //    Previously this linking was only done inside the dormant memory-daemon;
@@ -543,6 +636,22 @@ async function commitSkill(deps, data) {
         throw new Error("commitSkill: description is required");
     if (!Array.isArray(data.steps))
         throw new Error("commitSkill: steps must be an array (use [] for skills with no documented steps)");
+    // 0b. Shipped skill names are never written here. This is the single choke
+    //     point for every model-originated skill write (create_skill, the
+    //     extractor, causal_graduate, workspace-migrate); a row under a seed
+    //     name would compete with — and, via supersedeOldSkills, could
+    //     deactivate — the shipped skill. No source exemption: the boot
+    //     reconcile writes seed rows directly, not through this function.
+    if (isSeedName(data.name)) {
+        log.warn(`[commit] refused a skill write under the shipped skill name "${data.name.slice(0, 80)}" (source=${data.source ?? "none"})`);
+        return { id: "", edges: 0 };
+    }
+    // Nor under a fork name of one ("<shipped>-local[-N]"): forks are preserved
+    //     copies, never written by a model.
+    if (isSeedForkName(data.name)) {
+        log.warn(`[commit] refused a skill write under the seed-fork name "${data.name.slice(0, 80)}" (source=${data.source ?? "none"})`);
+        return { id: "", edges: 0 };
+    }
     // 1. Embed. Default target is `${name}: ${description}`; callers can
     //    override via embeddingText (memory-daemon uses a multi-line content
     //    blob; workspace-migrate uses a different format).
@@ -682,6 +791,8 @@ const COMMIT_SUPERSEDE_THRESHOLD = 0.70;
  *  can verify nothing legitimate was excluded. */
 const COMMIT_SUPERSEDE_LONG_BODY_RATIO = 4;
 const COMMIT_SUPERSEDE_LONG_BODY_STRICT = 0.85;
+/** Most rows one correction may supersede (highest similarity first). */
+export const COMMIT_SUPERSEDE_MAX_TARGETS = 3;
 /** Multiplicative decay applied to a superseded concept's stability score. */
 const COMMIT_STABILITY_DECAY_FACTOR = 0.4;
 /** Floor: don't decay below this so the concept remains discoverable. */
@@ -711,6 +822,7 @@ async function commitCorrection(deps, data) {
         precomputedVec: data.precomputedVec,
         projectId: data.projectId,
         linkConcepts: data.linkConcepts,
+        source: data.source,
     });
     const memoryId = memResult.id;
     if (!memoryId) {
@@ -732,23 +844,26 @@ async function commitCorrection(deps, data) {
         try {
             const vec = await embeddings.embed(data.oldText);
             if (vec?.length) {
+                // project_id is selected so each candidate can be classified below.
+                // 10 per table (was 5): other-project rows are now skipped rather than
+                // targeted, so a wider window keeps same-project candidates in reach.
                 const [conceptCandidates, memoryCandidates] = await Promise.all([
                     store.queryFirst(
                     // COSINE_GUARD_OK: read-only supersede-candidate search; the destructive supersede UPDATE is a separate guarded step downstream.
-                    `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, stability, content
+                    `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, stability, content, project_id
              FROM concept
              WHERE embedding != NONE AND array::len(embedding) > 0
                AND superseded_at IS NONE
                AND stability > $floor
-             ORDER BY score DESC LIMIT 5`, { vec, floor: COMMIT_STABILITY_FLOOR }),
+             ORDER BY score DESC LIMIT 10`, { vec, floor: COMMIT_STABILITY_FLOOR }),
                     store.queryFirst(
                     // COSINE_GUARD_OK: read-only supersede-candidate search; the destructive supersede UPDATE is a separate guarded step downstream.
-                    `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, text AS content
+                    `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, text AS content, project_id
              FROM memory
              WHERE embedding != NONE AND array::len(embedding) > 0
                AND (status = 'active' OR status IS NONE)
                AND id != type::record($correctionId)
-             ORDER BY score DESC LIMIT 5`, { vec, correctionId: memoryId }),
+             ORDER BY score DESC LIMIT 10`, { vec, correctionId: memoryId }),
                 ]);
                 // 2026-06-09 collateral-decay guards (memory:ety7rj662y98liipw70c):
                 //  (1) exact-content short-circuit — when any candidate's content IS
@@ -757,35 +872,63 @@ async function commitCorrection(deps, data) {
                 //  (2) long-body ratio guard — a candidate much longer than oldText
                 //      that only PARTIALLY matches is a doc mentioning the phrase,
                 //      not the stale belief; require the strict bar or skip+report.
+                // Project rule (writepath #5): a correction from one project must not
+                // decay another project's knowledge. Same-project rows are eligible as
+                // before; rows of another project are skipped (reason other_project);
+                // unscoped rows (no project_id — everything written through the MCP
+                // tools before 2026-12, i.e. most of the owner's own findings) are
+                // visible in every project, so they stay correctable from every
+                // project under the same match rules.
                 const normalize = (s) => s.trim().toLowerCase();
                 const oldNorm = normalize(data.oldText);
                 const oldLen = Math.max(oldNorm.length, 1);
+                const pid = data.projectId ? String(data.projectId) : "";
+                const scopeOf = (p) => {
+                    const v = p == null ? "" : String(p);
+                    if (!v)
+                        return "legacy";
+                    return pid && v === pid ? "same" : "other";
+                };
                 const all = [
-                    ...conceptCandidates.map((c) => ({ id: String(c.id), kind: "concept", score: c.score ?? 0, stability: c.stability, content: String(c.content ?? "") })),
-                    ...memoryCandidates.map((m) => ({ id: String(m.id), kind: "memory", score: m.score ?? 0, content: String(m.content ?? "") })),
-                ];
-                const exact = all.filter((c) => normalize(c.content) === oldNorm);
+                    ...conceptCandidates.map((c) => ({ id: String(c.id), kind: "concept", score: c.score ?? 0, stability: c.stability, content: String(c.content ?? ""), scope: scopeOf(c.project_id) })),
+                    ...memoryCandidates.map((m) => ({ id: String(m.id), kind: "memory", score: m.score ?? 0, content: String(m.content ?? ""), scope: scopeOf(m.project_id) })),
+                ].sort((a, b) => b.score - a.score);
+                const skip = (c, reason) => skippedByGuard.push({ id: c.id, kind: c.kind, score: Number(c.score.toFixed(3)), reason });
+                const eligible = [];
+                for (const c of all) {
+                    if (c.scope === "other") {
+                        // Reported only when it would otherwise have been a target, so the
+                        // caller is not flooded with unrelated neighbours.
+                        if (c.score >= COMMIT_SUPERSEDE_THRESHOLD || normalize(c.content) === oldNorm)
+                            skip(c, "other_project");
+                        continue;
+                    }
+                    eligible.push(c);
+                }
+                const exact = eligible.filter((c) => normalize(c.content) === oldNorm);
+                const chosen = [];
                 if (exact.length > 0) {
-                    for (const c of exact)
-                        targets.push({ id: c.id, kind: c.kind, stability: c.stability });
+                    chosen.push(...exact);
                 }
                 else {
-                    for (const c of all) {
+                    for (const c of eligible) {
                         if (c.score < COMMIT_SUPERSEDE_THRESHOLD)
                             continue;
                         const longBody = c.content.trim().length > COMMIT_SUPERSEDE_LONG_BODY_RATIO * oldLen;
                         if (longBody && c.score < COMMIT_SUPERSEDE_LONG_BODY_STRICT) {
-                            skippedByGuard.push({
-                                id: c.id,
-                                kind: c.kind,
-                                score: Number(c.score.toFixed(3)),
-                                reason: `long-body partial match (content ${c.content.trim().length} chars > ${COMMIT_SUPERSEDE_LONG_BODY_RATIO}x old_text ${oldLen}; score ${c.score.toFixed(3)} < strict ${COMMIT_SUPERSEDE_LONG_BODY_STRICT})`,
-                            });
+                            skip(c, `long-body partial match (content ${c.content.trim().length} chars > ${COMMIT_SUPERSEDE_LONG_BODY_RATIO}x old_text ${oldLen}; score ${c.score.toFixed(3)} < strict ${COMMIT_SUPERSEDE_LONG_BODY_STRICT})`);
                             continue;
                         }
-                        targets.push({ id: c.id, kind: c.kind, stability: c.stability });
+                        chosen.push(c);
                     }
                 }
+                // At most COMMIT_SUPERSEDE_MAX_TARGETS per call, highest score first
+                // (`all` is score-sorted, so `chosen` is too). Previously one call could
+                // decay up to 10 rows (top 5 concepts + top 5 memories).
+                for (const c of chosen.slice(COMMIT_SUPERSEDE_MAX_TARGETS))
+                    skip(c, `target_cap: at most ${COMMIT_SUPERSEDE_MAX_TARGETS} targets per correction`);
+                for (const c of chosen.slice(0, COMMIT_SUPERSEDE_MAX_TARGETS))
+                    targets.push({ id: c.id, kind: c.kind, stability: c.stability });
             }
         }
         catch (e) {

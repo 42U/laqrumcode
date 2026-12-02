@@ -172,6 +172,19 @@ async function main() {
   // RETURN at the end of the COMMIT block surfaces the created memory id
   // back to the client; SurrealDB's transaction semantics return the result
   // of the last RETURN statement in the block.
+  // Soul v2 keeps its history (and the checksummed snapshot of the original
+  // soul) in soul_history; deleting the soul row under it would orphan that
+  // record and break rollback. Refuse unless explicitly forced.
+  if (!process.argv.includes("--force-with-history")) {
+    const hist = await db.query(`SELECT count() AS n FROM soul_history GROUP ALL`).catch(() => [[]]);
+    const n = Number(hist?.[0]?.[0]?.n ?? 0);
+    if (n > 0) {
+      console.error(`[reset-soul] refusing: soul_history holds ${n} row(s) (soul v2 / migration snapshot). ` +
+        `Use scripts/rollback-soul-v2.mjs to go back to the legacy soul, or pass --force-with-history to delete anyway.`);
+      await db.close().catch(() => {});
+      process.exit(2);
+    }
+  }
   console.log(`\n[reset-soul] === ARCHIVE + DELETE (single transaction) ===`);
   let archiveMemoryId = null;
   let soulDeleted = 0, maturityDeleted = 0, graduationDeleted = 0;

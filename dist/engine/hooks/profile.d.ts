@@ -31,14 +31,17 @@ export declare function _resetProfileCacheForTests(): void;
 /**
  * Seed/refresh the Tier-0 core_memory directive that surfaces the active
  * hook profile to the agent every turn. Called from SessionStart after
- * seedCognitiveBootstrap. Idempotent: deletes any prior profile directive
- * (matched by its stable prefix) before inserting the current one, so a
- * profile change picks up on the next session.
+ * seedCognitiveBootstrap. Idempotent: an active row with the same text is left
+ * as it is; otherwise any prior profile directive (matched by its stable tag)
+ * is archived and the current one inserted, so a profile change picks up on
+ * the next session.
  */
 export declare function seedHookProfileDirective(store: {
     isAvailable(): boolean;
     queryExec(sql: string, b?: Record<string, unknown>): Promise<unknown>;
     createCoreMemory(text: string, category: string, priority: number, tier: number): Promise<unknown>;
+    /** Optional for minimal callers; without it the row is always replaced. */
+    queryFirst?<T>(sql: string, b?: Record<string, unknown>): Promise<T[]>;
 }, registeredGates?: readonly {
     id: string;
     profiles: readonly string[];

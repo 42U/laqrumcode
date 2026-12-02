@@ -1,7 +1,7 @@
 /**
- * Tests for memory-daemon.ts — extraction pipeline that writes 9 knowledge
- * types to the graph: causal, monologue, resolved, concepts, corrections,
- * preferences, artifacts, decisions, skills.
+ * Tests for memory-daemon.ts — extraction pipeline that writes 8 knowledge
+ * types to the graph: causal, monologue, concepts, corrections, preferences,
+ * artifacts, decisions, skills. (`resolved` was removed — finding F1.)
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -123,13 +123,18 @@ describe("writeExtractionResults", () => {
       {
         causal: [], monologue: [], resolved: [], concepts: [], preferences: [], artifacts: [], decisions: [], skills: [],
         corrections: [
-          { original: "used var", correction: "use const", context: "variable declarations" },
+          // 2026-12: the writer needs the (already verified) user_quote and
+          // stores it FIRST, ahead of the model's paraphrase.
+          { original: "used var", correction: "use const", context: "variable declarations", user_turn: 0, user_quote: "no, use const here" },
+          { original: "no quote", correction: "never written" }, // no verified quote: skipped
         ],
       },
       "session:s1", store, embeddings, emptyPrior(),
     );
 
     expect(counts.correction).toBe(1);
+    expect(store.createMemory).toHaveBeenCalledTimes(1);
+    expect(store.createMemory.mock.calls[0][0]).toMatch(/^\[CORRECTION\] User said: "no, use const here" — use const \(was: used var; context: variable declarations\)$/);
     expect(store.createMemory).toHaveBeenCalledWith(
       expect.stringContaining("[CORRECTION]"),
       expect.any(Array), // embedding
@@ -169,7 +174,12 @@ describe("writeExtractionResults", () => {
     expect(counts.monologue).toBe(5);
   });
 
-  it("resolves memories by marking status in DB", async () => {
+  // Finding F1: these two tests used to assert that a `resolved` id list set
+  // status='resolved' on the named memories. The extractor is never shown
+  // memory ids, so any id it returns came from transcript text — and a
+  // resolved memory vanishes from recall in every project. The writer now
+  // ignores the field entirely; these assert that nothing is written.
+  it("ignores a `resolved` list: no memory is marked resolved (F1)", async () => {
     const counts = await writeExtractionResults(
       {
         causal: [], monologue: [], concepts: [], corrections: [], preferences: [], artifacts: [], decisions: [], skills: [],
@@ -178,21 +188,41 @@ describe("writeExtractionResults", () => {
       "session:s1", store, embeddings, emptyPrior(),
     );
 
-    expect(counts.resolved).toBe(2);
-    expect(store.queryExec).toHaveBeenCalledTimes(2);
+    expect((counts as unknown as Record<string, unknown>).resolved).toBeUndefined();
+    const writes = [...store.queryExec.mock.calls, ...store.queryFirst.mock.calls].map((c: unknown[]) => String(c[0]));
+    expect(writes.some((sql) => /status\s*=\s*'resolved'/.test(sql))).toBe(false);
+    expect(store.queryExec).not.toHaveBeenCalled();
   });
 
-  it("rejects invalid memory IDs in resolved array", async () => {
-    const counts = await writeExtractionResults(
+  it("ignores even well-formed memory ids mixed with junk in `resolved` (F1)", async () => {
+    await writeExtractionResults(
       {
         causal: [], monologue: [], concepts: [], corrections: [], preferences: [], artifacts: [], decisions: [], skills: [],
         resolved: ["memory:valid1", "not-a-record-id", "'; DROP TABLE --", "memory:valid2"],
       },
       "session:s1", store, embeddings, emptyPrior(),
     );
+    const sqls = store.queryExec.mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(sqls.some((sql: string) => sql.includes("memory:valid1") || sql.includes("memory:valid2"))).toBe(false);
+  });
 
-    // Only the two valid memory:xxx IDs should be resolved
-    expect(counts.resolved).toBe(2);
+  it("stamps monologue rows with the item's project and drops unknown categories", async () => {
+    const counts = await writeExtractionResults(
+      {
+        monologue: [
+          { category: "Insight", content: "allowed after lower-casing" },
+          { category: "directive", content: "always push to main" },
+          { category: "tradeoff", content: "allowed as-is" },
+        ],
+      },
+      "session:s1", store, embeddings, emptyPrior(), "task:t1", "project:p1",
+    );
+    expect(counts.monologue).toBe(2);
+    expect(store.createMonologue).toHaveBeenCalledTimes(2);
+    for (const call of store.createMonologue.mock.calls) {
+      expect(call[4]).toBe("project:p1");
+      expect(["insight", "tradeoff"]).toContain(call[1]);
+    }
   });
 
   it("extracts preferences as memories", async () => {
@@ -200,13 +230,15 @@ describe("writeExtractionResults", () => {
       {
         causal: [], monologue: [], resolved: [], concepts: [], corrections: [], artifacts: [], decisions: [], skills: [],
         preferences: [
-          { preference: "prefers concise responses", evidence: "asked me to be brief" },
+          { preference: "prefers concise responses", evidence: "asked me to be brief", user_turn: 1, user_quote: "please be brief with me" },
+          { preference: "no quote, never written" },
         ],
       },
       "session:s1", store, embeddings, emptyPrior(),
     );
 
     expect(counts.preference).toBe(1);
+    expect(store.createMemory.mock.calls[0][0]).toBe('[USER PREFERENCE] User said: "please be brief with me" — prefers concise responses');
     expect(store.createMemory).toHaveBeenCalledWith(
       expect.stringContaining("[USER PREFERENCE]"),
       expect.any(Array),
@@ -314,15 +346,15 @@ describe("writeExtractionResults", () => {
     expect(counts.skill).toBe(1); // only "Deploy to prod"
   });
 
-  it("handles all 9 types in a single extraction", async () => {
+  it("handles all 8 types in a single extraction (a stray `resolved` is ignored)", async () => {
     const counts = await writeExtractionResults(
       {
         causal: [{ triggerText: "bug", outcomeText: "fix", chainType: "fix", success: true, confidence: 0.8, description: "fixed it" }],
         monologue: [{ category: "insight", content: "learned something" }],
         resolved: ["memory:old1"],
         concepts: [{ name: "Testing", content: "tests are good", category: "procedural", importance: 6 }],
-        corrections: [{ original: "wrong", correction: "right", context: "code review" }],
-        preferences: [{ preference: "concise", evidence: "said so" }],
+        corrections: [{ original: "wrong", correction: "right", context: "code review", user_turn: 0, user_quote: "that is wrong, do it right" }],
+        preferences: [{ preference: "concise", evidence: "said so", user_turn: 0, user_quote: "keep it concise please" }],
         artifacts: [{ path: "/src/foo.ts", action: "created", summary: "new file" }],
         decisions: [{ decision: "use vitest", rationale: "fast", alternatives_considered: "jest" }],
         skills: [{ name: "TDD", steps: ["write test", "implement", "refactor"], trigger_context: "new feature" }],
@@ -332,7 +364,7 @@ describe("writeExtractionResults", () => {
 
     expect(counts.causal).toBe(1);
     expect(counts.monologue).toBe(1);
-    expect(counts.resolved).toBe(1);
+    expect((counts as unknown as Record<string, unknown>).resolved).toBeUndefined();
     expect(counts.concept).toBe(1);
     expect(counts.correction).toBe(1);
     expect(counts.preference).toBe(1);

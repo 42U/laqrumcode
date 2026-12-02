@@ -7,11 +7,12 @@
  * /api/ui/* that wraps SurrealStore reads — it never mutates the graph and
  * never binds anything but 127.0.0.1.
  *
- * Auth reuses the same secret as the hook API (src/http-api.ts authToken),
- * presented by the browser as an HttpOnly cookie. The cookie is minted via a
- * SINGLE-USE, 60s nonce (`POST /ui/mint` with the Bearer master token →
- * /ui/auth?nonce=…), so the master token never appears in a URL, the opener's
- * argv, or browser history (LAQ-SEC-001).
+ * Auth: the launcher exchanges a SINGLE-USE, 60s nonce (`POST /ui/mint`,
+ * authenticated by an HMAC proof in both directions) for a browser session
+ * via /ui/auth?nonce=…. The session id reaches the page in the redirect's URL
+ * fragment and is presented as an Authorization header — there is no cookie,
+ * and the master hook-API token never appears in a URL, argv, browser history
+ * or on the wire (LAQ-SEC-001, LAQ-SEC-011).
  *
  * The server is inert until the frontend is built: if dist/ui/index.html is
  * absent it logs once and skips binding. Start is EADDRINUSE-tolerant so the
@@ -28,16 +29,19 @@ import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, normalize, extname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { timingSafeEqual, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { GlobalPluginState } from "./engine/state.js";
 import { log } from "./engine/log.js";
 import { isLoopbackHost } from "./shared/net.js";
+import { PROOF_LABEL, parseHmacAuth, proofHex, safeEqual } from "./shared/auth-proof.js";
 
 let uiServer: HttpServer | null = null;
 
 /** dist/ui/ at runtime (this module compiles to dist/ui-server.js). */
 const UI_ASSET_DIR = fileURLToPath(new URL("./ui/", import.meta.url));
 
+/** Legacy cookie name. No longer set or honoured (see UiSessions); the name
+ *  is kept only so a stale cookie from an older daemon can be expired. */
 const COOKIE = "laqrumcode_ui";
 
 const MIME: Record<string, string> = {
@@ -78,9 +82,30 @@ export function uiPort(): number {
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 function constantTimeEq(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  // Byte lengths, not character counts: timingSafeEqual throws on buffers of
+  // different length, which a multi-byte cookie of matching .length produced.
+  return safeEqual(a, b);
 }
+
+/** Response headers for everything the UI serves (LAQ-SEC-016).
+ *
+ *  The UI renders stored graph content — text that originally came from
+ *  arbitrary web pages, files and tool output. Preact escapes it, and the CSP
+ *  is the backstop if an HTML sink is ever introduced: no inline or remote
+ *  script, no remote connections, no framing. `style-src 'unsafe-inline'`
+ *  is required by the component styles and cannot execute code.
+ *  `no-store` keeps graph content out of the browser's disk cache, and
+ *  `no-referrer` keeps UI URLs (search terms, record ids) out of Referer. */
+const SECURITY_HEADERS: Record<string, string> = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "cache-control": "no-store",
+  "content-security-policy":
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; " +
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
 
 // ── one-time auth mint nonces (LAQ-SEC-001) ─────────────────────────────────
 //
@@ -128,22 +153,70 @@ export function _resetAuthNonces(): void {
   mintNonces.clear();
 }
 
-function cookieToken(req: IncomingMessage): string | null {
-  const raw = req.headers.cookie;
-  if (!raw) return null;
-  for (const part of raw.split(";")) {
-    const i = part.indexOf("=");
-    if (i < 0) continue;
-    if (part.slice(0, i).trim() === COOKIE) return decodeURIComponent(part.slice(i + 1).trim());
+/**
+ * LAQ-SEC-011: browser sessions for the read-only UI — no cookies.
+ *
+ * History of this credential:
+ *  - <= 0.9.0: an HttpOnly cookie holding the master hook-API token.
+ *  - first fix: a cookie holding a separate UI-only secret.
+ * Both share one flaw: a cookie is scoped to a HOST, not a port, so the
+ * browser attaches it to requests for every other service on 127.0.0.1 —
+ * another user's web server on a shared host, a dev server, a tool's
+ * dashboard — and whoever receives it can read the whole graph through this
+ * UI. There is no cookie attribute that scopes to a port.
+ *
+ * So the session is no longer something the browser sends on its own. The
+ * one-time nonce is exchanged (GET /ui/auth) for a random session id that is
+ * handed to the page in the URL FRAGMENT of the redirect — never transmitted
+ * to any server — and the page keeps it in sessionStorage, which IS
+ * origin-scoped (scheme + host + port), sending it only as an explicit
+ * `Authorization: Bearer` header on its own /api/ui/* calls. That also makes
+ * the API immune to cross-site request forgery: another origin cannot attach
+ * the header.
+ *
+ * Sessions are per handler (= per daemon start), expire server-side, and are
+ * bounded in number; each launcher run gets its own.
+ */
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_UI_SESSIONS = 16;
+
+class UiSessions {
+  private readonly byId = new Map<string, number>(); // id → expiry epoch-ms
+
+  private prune(now: number): void {
+    for (const [id, exp] of this.byId) if (exp <= now) this.byId.delete(id);
   }
-  return null;
+
+  issue(now: number = Date.now()): string {
+    this.prune(now);
+    while (this.byId.size >= MAX_UI_SESSIONS) {
+      // Map iterates in insertion order: drop the oldest.
+      const oldest = this.byId.keys().next().value as string;
+      this.byId.delete(oldest);
+    }
+    const id = randomBytes(32).toString("hex");
+    this.byId.set(id, now + SESSION_TTL_MS);
+    return id;
+  }
+
+  /** Constant-time membership test (scan every live session). */
+  has(candidate: string, now: number = Date.now()): boolean {
+    this.prune(now);
+    let ok = false;
+    for (const id of this.byId.keys()) if (constantTimeEq(id, candidate)) ok = true;
+    return ok;
+  }
 }
 
-function authed(req: IncomingMessage, token: string): boolean {
-  // Cookie (browser) or Authorization: Bearer (curl/tests) — same secret.
-  const bearer = req.headers.authorization?.replace(/^Bearer\s+/i, "");
-  const presented = bearer || cookieToken(req);
-  return !!presented && constantTimeEq(presented, token);
+/** Who is calling: the master token (launcher, curl, tests), a browser
+ *  session, or nobody. Credentials are accepted ONLY as an explicit
+ *  Authorization header — never from a cookie. */
+function identify(req: IncomingMessage, masterToken: string, sessions: UiSessions): "master" | "session" | null {
+  const header = req.headers.authorization;
+  if (!header || !/^Bearer\s+/i.test(header)) return null;
+  const presented = header.replace(/^Bearer\s+/i, "");
+  if (constantTimeEq(presented, masterToken)) return "master";
+  return sessions.has(presented) ? "session" : null;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -151,16 +224,17 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": buf.length,
-    // The UI is same-origin; deny embedding + sniffing defensively.
-    "x-content-type-options": "nosniff",
-    "x-frame-options": "DENY",
+    ...SECURITY_HEADERS,
   });
   res.end(buf);
 }
 
 /** Resolve a URL path under the asset dir, rejecting traversal. Returns null on escape. */
 function resolveAsset(urlPath: string): string | null {
-  const clean = decodeURIComponent(urlPath.split("?")[0]).replace(/^\/ui\/?/, "");
+  let clean: string;
+  // A malformed %-escape throws; treat it as an escape attempt (403).
+  try { clean = decodeURIComponent(urlPath.split("?")[0]).replace(/^\/ui\/?/, ""); } catch { return null; }
+  if (clean.includes("\0")) return null;
   const target = normalize(join(UI_ASSET_DIR, clean || "index.html"));
   // Must stay within UI_ASSET_DIR (normalize collapses ../).
   if (target !== UI_ASSET_DIR.replace(/\/$/, "") && !target.startsWith(UI_ASSET_DIR.endsWith(sep) ? UI_ASSET_DIR : UI_ASSET_DIR + sep)) {
@@ -172,20 +246,20 @@ function resolveAsset(urlPath: string): string | null {
 async function serveStatic(res: ServerResponse, urlPath: string): Promise<void> {
   let file = resolveAsset(urlPath);
   if (!file) {
-    res.writeHead(403);
+    res.writeHead(403, SECURITY_HEADERS);
     res.end("Forbidden");
     return;
   }
   // SPA fallback: unknown non-asset routes serve index.html.
   if (!existsSync(file)) {
     if (extname(file)) {
-      res.writeHead(404);
+      res.writeHead(404, SECURITY_HEADERS);
       res.end("Not found");
       return;
     }
     file = join(UI_ASSET_DIR, "index.html");
     if (!existsSync(file)) {
-      res.writeHead(404);
+      res.writeHead(404, SECURITY_HEADERS);
       res.end("Not found");
       return;
     }
@@ -195,11 +269,11 @@ async function serveStatic(res: ServerResponse, urlPath: string): Promise<void> 
     res.writeHead(200, {
       "content-type": MIME[extname(file)] || "application/octet-stream",
       "content-length": data.length,
-      "x-content-type-options": "nosniff",
+      ...SECURITY_HEADERS,
     });
     res.end(data);
   } catch {
-    res.writeHead(500);
+    res.writeHead(500, SECURITY_HEADERS);
     res.end("Read error");
   }
 }
@@ -325,17 +399,22 @@ async function listDirectives(state: GlobalPluginState): Promise<unknown> {
 }
 
 /** Self-authored identity: active identity_chunk rows + the distinct version
- *  history (soul evolution). Embedding is projected out. */
+ *  history, plus the soul v2 document (body, recent observations, state) and
+ *  its recent history (soul_history, newest 50; the legacy snapshot's JSON is
+ *  never shipped). Embedding is projected out. */
 async function soulView(state: GlobalPluginState): Promise<unknown> {
-  const [chunkRes, verRes] = await state.store.queryBatch<Record<string, unknown>>([
+  const [chunkRes, verRes, soulRes, histRes] = await state.store.queryBatch<Record<string, unknown>>([
     `SELECT meta::id(id) AS id, source, chunk_index, text, importance, identity_version, (active ?? true) AS active
        FROM identity_chunk WHERE (active ?? true) = true
        ORDER BY source ASC, chunk_index ASC`,
     `SELECT identity_version, count() AS chunks FROM identity_chunk
        WHERE (active ?? true) = true AND identity_version != NONE
        GROUP BY identity_version`,
+    `SELECT format, migration_state, version, body, entries, overflow, consolidation, updated_at FROM soul:laqrumbrain`,
+    `SELECT meta::id(id) AS id, kind, version, chars, work_id, integration_note, omitted, errors, pinned, created_at
+       FROM soul_history ORDER BY created_at DESC LIMIT 50`,
   ]);
-  return { chunks: chunkRes ?? [], versions: verRes ?? [] };
+  return { chunks: chunkRes ?? [], versions: verRes ?? [], soul: soulRes?.[0] ?? null, history: histRes ?? [] };
 }
 
 async function listSessions(state: GlobalPluginState, limit: number, offset: number): Promise<unknown> {
@@ -455,52 +534,75 @@ async function handleApi(state: GlobalPluginState, url: URL, res: ServerResponse
  * arbitrary: only pathname + search params are read.
  */
 export function uiRequestHandler(state: GlobalPluginState, authToken: string): (req: IncomingMessage, res: ServerResponse) => void {
+  // LAQ-SEC-011: browser sessions live with the handler (= one daemon start).
+  const sessions = new UiSessions();
+  const plain = (res: ServerResponse, status: number, text: string, extra: Record<string, string> = {}) => {
+    res.writeHead(status, { "content-type": "text/plain; charset=utf-8", ...SECURITY_HEADERS, ...extra });
+    res.end(text);
+  };
   return (req, res) => {
     // LAQ-SEC-006: DNS-rebinding defense-in-depth — a rebound hostname reaches
     // this loopback listener carrying the attacker's Host. Reject before any
     // auth handling. (All data routes are token-gated regardless.)
     if (!isLoopbackHost(req.headers.host)) {
-      res.writeHead(403, { "content-type": "text/plain" });
-      res.end("Forbidden: non-loopback Host");
+      plain(res, 403, "Forbidden: non-loopback Host");
       return;
     }
     const url = new URL(req.url || "/", "http://127.0.0.1");
-    // Public: the one-time cookie-mint endpoint. LAQ-SEC-001: accepts ONLY a
+    // Public: the one-time session exchange. LAQ-SEC-001: accepts ONLY a
     // single-use minted nonce — never the master token — so nothing secret
-    // survives in argv/history after the launch handshake.
+    // survives in argv/history after the launch handshake. LAQ-SEC-011: the
+    // session id travels in the redirect's FRAGMENT (not sent to any server)
+    // and no cookie is set; a stale cookie from an older daemon is expired.
     if (url.pathname === "/ui/auth") {
+      if (req.method !== "GET") { plain(res, 405, "GET only"); return; }
       const nonce = url.searchParams.get("nonce") || "";
       if (!consumeAuthNonce(nonce)) {
-        res.writeHead(401, { "content-type": "text/plain" });
-        res.end("bad or expired nonce — re-run `node scripts/open-ui.mjs`"); return;
+        plain(res, 401, "bad or expired nonce — re-run `node scripts/open-ui.mjs`");
+        return;
       }
       res.writeHead(302, {
-        "set-cookie": `${COOKIE}=${encodeURIComponent(authToken)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400`,
-        location: "/ui/",
+        ...SECURITY_HEADERS,
+        "set-cookie": `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+        location: `/ui/#s=${sessions.issue()}`,
       });
       res.end(); return;
     }
-    // Everything else requires the cookie/bearer.
-    if (!authed(req, authToken)) {
-      if (url.pathname.startsWith("/api/")) { sendJson(res, 401, { error: "unauthorized" }); return; }
-      res.writeHead(401, { "content-type": "text/plain" });
-      res.end("Unauthorized — open laqrumcode via `node scripts/open-ui.mjs`."); return;
-    }
-    // LAQ-SEC-001: the launcher (authed via Bearer above) mints its one-time
-    // browser nonce here. The only non-GET route; everything below stays
-    // read-only.
+    // LAQ-SEC-011: the launcher mints its one-time browser nonce here. It
+    // authenticates by PROOF, not by sending the token: the UI port is derived
+    // from the uid, so another local user can be the one listening on it, and
+    // a Bearer header would hand them the hook-API secret. With
+    // `Authorization: LaqHmac <nonce>.<HMAC(token, label, nonce)>` nothing
+    // secret crosses, and our reply carries a proof over the minted nonce so
+    // the launcher can tell this server from an impostor before it opens a
+    // browser at the URL. (Bearer MASTER is still accepted for older
+    // launchers. A browser session can NOT mint: a leaked session must not be
+    // able to renew itself.)
     if (url.pathname === "/ui/mint") {
-      if (req.method !== "POST") { res.writeHead(405); res.end("POST only"); return; }
+      if (req.method !== "POST") { plain(res, 405, "POST only"); return; }
+      const hmac = parseHmacAuth(req.headers.authorization);
+      const hmacOk = !!hmac && safeEqual(hmac.proof, proofHex(authToken, PROOF_LABEL.uiMintRequest, hmac.nonce));
+      if (!hmacOk && identify(req, authToken, sessions) !== "master") { sendJson(res, 401, { error: "unauthorized" }); return; }
       const nonce = mintAuthNonce();
       if (nonce === null) { sendJson(res, 429, { error: "too many outstanding nonces — retry shortly" }); return; }
-      sendJson(res, 200, { nonce, ttl_ms: NONCE_TTL_MS });
+      const body: Record<string, unknown> = { nonce, ttl_ms: NONCE_TTL_MS };
+      if (hmacOk) body.proof = proofHex(authToken, PROOF_LABEL.uiMintResponse, hmac!.nonce, nonce);
+      sendJson(res, 200, body);
       return;
     }
-    if (req.method !== "GET") { res.writeHead(405); res.end("read-only"); return; }
-    if (url.pathname.startsWith("/api/ui/")) { void handleApi(state, url, res); return; }
+    // Everything below is read-only.
+    if (req.method !== "GET") { plain(res, 405, "read-only"); return; }
+    // Data: master token or a live browser session, as an Authorization header.
+    if (url.pathname.startsWith("/api/")) {
+      if (identify(req, authToken, sessions) === null) { sendJson(res, 401, { error: "unauthorized" }); return; }
+      if (url.pathname.startsWith("/api/ui/")) { void handleApi(state, url, res); return; }
+      sendJson(res, 404, { error: "unknown endpoint" }); return;
+    }
+    // The app shell (HTML/JS/CSS) is the public open-source bundle and holds
+    // no data; it must load before the page can present its session.
     if (url.pathname === "/ui" || url.pathname.startsWith("/ui/")) { void serveStatic(res, url.pathname); return; }
-    if (url.pathname === "/") { res.writeHead(302, { location: "/ui/" }); res.end(); return; }
-    res.writeHead(404); res.end("Not found");
+    if (url.pathname === "/") { res.writeHead(302, { ...SECURITY_HEADERS, location: "/ui/" }); res.end(); return; }
+    plain(res, 404, "Not found");
   };
 }
 

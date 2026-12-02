@@ -79,6 +79,19 @@ export declare function __getSupervisorState(): {
     shuttingDown: boolean;
     restartsInWindow: number;
 };
+/** Degraded state of the managed-SurrealDB supervisor, read from memory.
+ *  While the database is down nothing can be read from it (the maintenance_runs
+ *  row cannot even be written), so memory_health and the hook output use this. */
+export interface SupervisorStatus {
+    degraded: boolean;
+    degradedSince: number | null;
+    nextRetryAt: number | null;
+    slowRetries: number;
+    lastReason: string;
+}
+export declare function getSupervisorStatus(): SupervisorStatus;
+/** One-paragraph notice for hook output while degraded, else null. */
+export declare function supervisorDegradedNotice(now?: number): string | null;
 /** Resolve the plugin root from this file's compiled location.
  *
  *  Three runtime layouts to handle:
@@ -219,6 +232,22 @@ export declare function buildExternalCredChain(args: {
  * `procRoot` is injected so tests can point at a fixture tree instead of the
  * real kernel /proc (which can't be faked cross-platform / in CI).
  */
+/**
+ * Owner UID of the socket LISTENING on loopback `port`, read straight from the
+ * uid column of /proc/net/tcp.
+ *
+ * This is the reliable source. The fd-scan below can only see OUR OWN
+ * processes — another user's /proc/<pid>/fd is unreadable — so for exactly the
+ * case the owner guard exists for (someone else's listener) it returned null,
+ * and null was treated as "allow" on the external ports. The socket table is
+ * world-readable and carries the owning uid for every socket.
+ *
+ * We dial 127.0.0.1, so the listener that will actually answer is the IPv4
+ * loopback bind if there is one, else the IPv4 wildcard bind. IPv6 rows are
+ * ignored (a different listener can hold [::1]:port).
+ * Returns null when the file is unavailable or has no such listener.
+ */
+export declare function listenerUidFromProcNet(port: number, procRoot?: string): number | null;
 export declare function findListenerUidViaProc(port: number, procRoot?: string): number | null;
 /** Find an existing laqrumcode SurrealDB that the bootstrap should reuse instead
  *  of spawning a duplicate. Probes a list of candidate ports, fingerprints the
@@ -255,6 +284,9 @@ export declare function findExistingLaqrumcodeSurreal(cacheDir: string, managedP
     user: string;
     pass: string;
 } | null>;
+/** Environment for the managed SurrealDB child: the credential, plus only the
+ *  few variables a process needs to run at all. @internal Exported for tests. */
+export declare function managedSurrealEnv(user: string, pass: string, base?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
 /** Spawn (and supervise) the managed SurrealDB child. Exported for the C1/C2
  *  supervision regression test, which drives spawn → exit → respawn/cap without
  *  standing up the full bootstrap; production callers reach it via bootstrap(). */

@@ -94,7 +94,10 @@ describe("K51: memory backfill heals with the persisted embed target, not full t
       // Pre-fix: `let target = row.text;`. The fix must coalesce the persisted
       // target with text. We require an explicit `?? row.text` (or
       // `?? row?.text`) so the common NONE case still heals via text.
-      expect(backfillBody).toMatch(/row\.embedding_target\s*\?\?\s*row\??\.?text/);
+      // Review 2026-12 finding 9: a BLANK embedding_target also falls back to
+      // the text (embed() rejects blank input), so the coalesce is written as
+      // a trim check — `embedding_target.trim() ? embedding_target : row.text`.
+      expect(backfillBody).toMatch(/row\.embedding_target\s*\?\?\s*row\??\.?text|row\.embedding_target\.trim\(\)\s*\?\s*row\.embedding_target\s*:\s*row\.text/);
     });
 
     it("still embeds the resolved `target` (heal path intact)", () => {

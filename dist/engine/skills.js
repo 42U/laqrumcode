@@ -10,7 +10,7 @@
  */
 import { swallow, safeId } from "./errors.js";
 import { assertRecordId } from "./surreal.js";
-import { stripStructuralTags } from "./sanitize.js";
+import { renderStoredText } from "./sanitize.js";
 // --- Supersession ---
 /**
  * After saving a new skill, fade similar existing skills above similarity
@@ -20,6 +20,10 @@ import { stripStructuralTags } from "./sanitize.js";
  * routinely cleared the 0.82 cosine threshold and unrelated skills nuked each
  * other (verified 2026-05-17: dockex-docker-build had wrongly deactivated
  * laqrumcode-health, extract-pdf-gems, and laqrumcode-backup-semantic).
+ *
+ * Never a shipped seed row, nor a reconcile fork of one (forked_from_seed):
+ * commitSkill already refuses seed names, this is the second guard, and a
+ * fork holds a hand-edited body the boot reconcile moved aside on purpose.
  */
 export async function supersedeOldSkills(newSkillId, newName, newEmb, store) {
     if (!newEmb.length || !newName || !store.isAvailable())
@@ -30,6 +34,8 @@ export async function supersedeOldSkills(newSkillId, newName, newEmb, store) {
        WHERE id != type::record($sid)
          AND name = $newName
          AND (active = NONE OR active = true)
+         AND (source IS NONE OR source != 'seed')
+         AND forked_from_seed IS NONE
          AND embedding != NONE AND array::len(embedding) > 0
        ORDER BY score DESC LIMIT 5`, { vec: newEmb, sid: newSkillId, newName });
         for (const row of rows) {
@@ -146,6 +152,11 @@ export async function findRelevantSkills(queryVec, limit = 3, store, opts) {
         // Over-fetch a candidate pool (>= limit) so the novelty gate has room to
         // reach past a dense near-dup cluster and still find `limit` distinct skills.
         const poolSize = Math.min(Math.max(limit * 5, 24), 48);
+        // Reconcile forks of shipped skills (forked_from_seed) are never offered:
+        // they hold an older or hand-edited body nobody vetted, and before the
+        // backfill embedded the new seed row a fork was the ONLY match for its
+        // topic (review 2026-12, finding 4). They stay in the table, readable by
+        // name and listed by introspect (seed_skill_forks).
         // COSINE_GUARD_OK: read-only retrieval ranking (no destructive op on this SELECT) — MMR-diversified below; skills are a flat namespace with no name/category identity axis to scope by.
         const rows = await store.queryFirst(`SELECT id, name, description, preconditions, steps, postconditions,
               success_count AS successCount, failure_count AS failureCount,
@@ -153,6 +164,7 @@ export async function findRelevantSkills(queryVec, limit = 3, store, opts) {
               vector::similarity::cosine(embedding, $vec) AS score
        FROM skill
        WHERE embedding != NONE AND array::len(embedding) > 0 AND (active = NONE OR active = true)
+         AND forked_from_seed IS NONE
        ORDER BY score DESC LIMIT $lim`, { vec: queryVec, lim: poolSize });
         // Relevance gate only (unchanged from pre-MMR). Embedding may be absent in
         // edge cases (backfill lag, test mocks); default to [] so cosineSim returns
@@ -236,8 +248,10 @@ export function formatSkillContext(skills) {
     // stripStructuralTags, so a skill name/description/step authored (or
     // extracted) with a forged <active_directives> block would render live in the
     // injected context. Done per-field rather than on the assembled string so the
-    // <skill_context> wrapper below survives.
-    const clean = (v) => stripStructuralTags(String(v ?? ""));
+    // <skill_context> wrapper below survives. renderStoredText also neutralizes
+    // speaker labels and indents line breaks, so a step cannot start a forged
+    // "### name (5/5 successful)" header or a "USER:" line.
+    const clean = (v) => renderStoredText(String(v ?? ""));
     const lines = skills.map((s) => {
         const total = s.successCount + s.failureCount;
         const rate = total > 0 ? `${s.successCount}/${total} successful` : "new";

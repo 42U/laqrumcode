@@ -6,6 +6,7 @@ import type { SurrealStore } from "./surreal.js";
 import { swallow } from "./errors.js";
 import { log } from "./log.js";
 import { IpcErrorCode } from "../shared/ipc-types.js";
+import { redactForWrite } from "./write-guard.js";
 
 /** M2(a): thrown by embed() when the bounded embed FIFO is full (backpressure).
  *  Carries a JSON-RPC error `code` in the RETRYABLE family (DAEMON_RESTARTING,
@@ -45,6 +46,17 @@ export interface EmbeddingDiagnostics {
    *  means the embedder is underwater (queue wait), not slow per-item. */
   embedQueueDepth: number;
   embedQueueDepthMax: number;
+}
+
+/** A vector cosine similarity can be computed against: every component finite
+ *  and a non-zero norm. A zero vector makes every cosine NaN. */
+export function isUsableVector(vec: readonly number[]): boolean {
+  let sumSq = 0;
+  for (const x of vec) {
+    if (!Number.isFinite(x)) return false;
+    sumSq += x * x;
+  }
+  return sumSq > 0 && Number.isFinite(sumSq);
 }
 
 export class EmbeddingService {
@@ -152,7 +164,7 @@ export class EmbeddingService {
       if (
         Array.isArray(vec) &&
         vec.length === this.config.dimensions &&
-        vec.every(Number.isFinite)
+        isUsableVector(vec)
       ) {
         this.l2Hits++;
         return vec;
@@ -226,6 +238,11 @@ export class EmbeddingService {
 
   async embed(text: string): Promise<number[]> {
     if (!this.ready || !this.ctx) throw new Error("Embeddings not initialized");
+    // Never compute a vector from a secret (write-guard.ts). The write paths
+    // redact before they embed; this also covers every other caller — recall
+    // queries, backfills of rows stored before redaction — and keeps such
+    // vectors out of the persisted L2 cache, which is keyed by the text hash.
+    text = redactForWrite(text);
     // Cache hits bypass the breaker — the breaker protects the COMPUTE path;
     // refusing to serve a warm cache during an open window (the old behavior)
     // only amplified outages.
@@ -348,6 +365,15 @@ export class EmbeddingService {
           `embed() produced a ${vec.length}-dim vector but the index/model dimension is ${expectedDim}` +
           ` — rejecting poison vector (check EMBED_MODEL_PATH / GGUF integrity). Row left un-embedded for backfill.`,
         );
+      }
+      // Soak finding 11: whitespace-only text embeds to an all-zero vector. It
+      // passes the dimension check, but every cosine against it is NaN, which
+      // poisons ranking wherever it lands. Reject it (and any non-finite
+      // component) the same way — never cached, never persisted; the caller's
+      // degrade path stores the row un-embedded. Not recorded as a health
+      // error: it is a property of the input text, not of the model.
+      if (!isUsableVector(vec)) {
+        throw new Error("embed() produced a zero-norm or non-finite vector (blank/whitespace input?) — rejected, row left un-embedded");
       }
       if (this.cache.size >= this.maxCacheSize) {
         this.cache.delete(this.cache.keys().next().value!);

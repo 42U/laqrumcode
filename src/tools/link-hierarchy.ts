@@ -51,6 +51,8 @@ async function findOrCreateConcept(
   embeddings: EmbeddingService,
   name: string,
   source: string,
+  /** Calling session's project, stamped on a newly created concept. */
+  projectId?: string,
 ): Promise<{ id: string; reused: boolean; nearMiss?: { id: string; score: number } }> {
   // T1: exact content match, case-insensitive, trimmed.
   try {
@@ -91,7 +93,7 @@ async function findOrCreateConcept(
         // T3: create — pass the precomputed vec, and surface the near-miss.
         const { id } = await commitKnowledge(
           { store, embeddings },
-          { kind: "concept", name, source, precomputedVec: vec },
+          { kind: "concept", name, source, precomputedVec: vec, projectId },
         );
         return {
           id: id || "",
@@ -103,13 +105,13 @@ async function findOrCreateConcept(
       swallow("linkHierarchy:findOrCreate", e);
     }
   }
-  const { id } = await commitKnowledge({ store, embeddings }, { kind: "concept", name, source });
+  const { id } = await commitKnowledge({ store, embeddings }, { kind: "concept", name, source, projectId });
   return { id: id || "", reused: false };
 }
 
 export async function handleLinkHierarchy(
   state: GlobalPluginState,
-  _session: SessionState,
+  session: SessionState,
   args: Record<string, unknown>,
 ): Promise<{ content: Array<{ type: "text"; text: string }> }> {
   const parent = String(args.parent ?? "").trim();
@@ -128,8 +130,8 @@ export async function handleLinkHierarchy(
   // Resolve both concepts: prefer reusing high-similarity existing rows over
   // upserting bare-name stubs that orphan the originals.
   const [parentRes, childRes] = await Promise.all([
-    findOrCreateConcept(store, embeddings, parent, source),
-    findOrCreateConcept(store, embeddings, child, source),
+    findOrCreateConcept(store, embeddings, parent, source, session.projectId || undefined),
+    findOrCreateConcept(store, embeddings, child, source, session.projectId || undefined),
   ]);
   const parentId = parentRes.id;
   const childId = childRes.id;

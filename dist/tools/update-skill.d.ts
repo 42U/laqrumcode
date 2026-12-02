@@ -17,6 +17,11 @@
  * `name` identifies the skill and is NOT mutable here — renaming a skill has
  * slash-command implications and is out of scope. At least one mutable field
  * (body, description, steps, preconditions, postconditions) must be provided.
+ *
+ * Shipped (seed) skill names are refused (any spelling normSkillName folds),
+ * as are reconcile forks of them (a "<shipped>-local[-N]" name, or a row with
+ * forked_from_seed), and the target must be the single active row with that
+ * name.
  */
 import type { GlobalPluginState, SessionState } from "../engine/state.js";
 type ToolResult = {
@@ -25,5 +30,5 @@ type ToolResult = {
         text: string;
     }>;
 };
-export declare function handleUpdateSkill(state: GlobalPluginState, _session: SessionState, args: Record<string, unknown>): Promise<ToolResult>;
+export declare function handleUpdateSkill(state: GlobalPluginState, _session: SessionState, rawArgs: Record<string, unknown>): Promise<ToolResult>;
 export {};

@@ -8,6 +8,9 @@
  * description) followed by the body. If the skill predates the body
  * field, falls back to assembling preconditions / steps / postconditions
  * into a synthetic body.
+ *
+ * Shipped (seed) skills are the exception: their body comes from the plugin's
+ * .claude-plugin/skills-seed.json, never from the DB (see seed-skills.ts).
  */
 import type { GlobalPluginState, SessionState } from "../engine/state.js";
 export declare function handleGetSkillBody(state: GlobalPluginState, _session: SessionState, args: Record<string, unknown>): Promise<{

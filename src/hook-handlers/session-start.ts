@@ -5,6 +5,8 @@
  * synthesizes wakeup briefing, runs deferred cleanup.
  */
 
+import { stripStructuralTags } from "../engine/sanitize.js";
+import { EXTRA_PARTS, awaitTurnPart, buildHookParts, claimPrimaryTurn, legacySessionNote, settleWakeupDelivery, turnKeyOf } from "../engine/hook-parts.js";
 import type { GlobalPluginState } from "../engine/state.js";
 import { makeHookOutput, type HookResponse } from "../http-api.js";
 import { seedIdentity } from "../engine/identity.js";
@@ -13,7 +15,7 @@ import { seedHookProfileDirective } from "../engine/hooks/profile.js";
 import { listGates } from "../engine/hooks/gate-registry.js";
 import { synthesizeWakeup } from "../engine/wakeup.js";
 import { runDeferredCleanup } from "../engine/deferred-cleanup.js";
-import { getSoul } from "../engine/soul.js";
+import { readSoulState, isSoulLive } from "../engine/soul-v2.js";
 import { hasMigratableFiles } from "../engine/workspace-migrate.js";
 import { swallow } from "../engine/errors.js";
 import { log } from "../engine/log.js";
@@ -21,11 +23,97 @@ import { assertRecordId } from "../engine/surreal.js";
 import { runBootstrapMaintenance } from "../engine/maintenance.js";
 import { checkStageTransition } from "../engine/soul.js";
 import { countActionablePendingWork } from "../tools/pending-work.js";
+import { autoDrainHandlesQueue } from "../daemon/auto-drain.js";
+import { ensureProjectForCwd } from "../engine/project-identity.js";
+import { supervisorDegradedNotice } from "../engine/bootstrap.js";
 
+/** The SessionStart note for queued work, used only when auto-drain is off
+ *  or unavailable. One item per subagent invocation: a subagent that loops
+ *  over several items reads all of their (untrusted) transcripts in one
+ *  context. */
+export function pendingWorkSessionNote(count: number): string {
+  return `[PENDING WORK — DRAIN NOW]\n${count} background item${count === 1 ? "" : "s"} waiting, and automatic background extraction is not running here (LAQRUMCODE_AUTO_DRAIN=0, or no claude binary was found). ` +
+    `Items older than 7 days are silently purged, so don't postpone. Process ONE item per subagent: spawn a laqrumcode:memory-extractor subagent (opus, run_in_background=true) with the prompt ` +
+    `"Process exactly one pending LaqrumCode work item: call fetch_pending_work to get it (if the result says it is delivered in N segments, call it again with segment 2 through N and read them all), then commit_work_results once with its work_id, then stop." ` +
+    `When it finishes, spawn a new one for the next item. Never have one subagent work through several items.`;
+}
+
+/** Label a SessionStart briefing part. One part needs no label. */
+function wrapSessionStartPart(body: string, index: number, total: number): string {
+  if (total <= 1) return body;
+  return `[laqrumcode session briefing — part ${index + 1} of ${total}; parts can arrive out of order, read all of them]\n\n${body}`;
+}
+
+/**
+ * SessionStart entry point. The briefing (handoff, previous session, identity,
+ * soul, pending work) is far larger than Claude Code's 10,000-character
+ * per-command hook limit, so it is delivered in parts — see engine/hook-parts.ts.
+ */
 export async function handleSessionStart(
   state: GlobalPluginState,
   payload: Record<string, unknown>,
 ): Promise<HookResponse> {
+  const sessionId = (payload.session_id as string) ?? "default";
+  const turn = claimPrimaryTurn(sessionId, "session-start", turnKeyOf(payload));
+  const startedAt = Date.now();
+  let parts: string[] = [];
+  let briefing: string | undefined;
+  let keptLines: number | null = null;
+  const onKept = (n: number) => { keptLines = n; };
+  try {
+    briefing = await computeSessionStartBriefing(state, payload);
+    parts = buildHookParts(briefing, {
+      maxParts: 1 + EXTRA_PARTS["session-start"],
+      wrap: wrapSessionStartPart,
+      encode: (w) => makeHookOutput("SessionStart", w),
+      onOverflow: (n, chars) => log.warn(`[session-start] briefing exceeded hook capacity: ${n} part(s) / ${chars} chars not delivered (session=${sessionId})`),
+      onKept,
+    });
+    // A session started with an older hooks.json has no "-part-N" commands:
+    // nothing would ever fetch parts 2..N. Detect that (no part command has
+    // asked for this turn) and put what fits, plus an honest note, in ours.
+    if (parts.length > 1 && (await turn.partCommands(1_500)) === 0) {
+      parts = buildHookParts(briefing, {
+      maxParts: 1,
+      wrap: wrapSessionStartPart,
+      encode: (w) => makeHookOutput("SessionStart", w),
+      onOverflow: (n, chars) => log.warn(`[session-start] briefing exceeded hook capacity: ${n} part(s) / ${chars} chars not delivered (session=${sessionId})`),
+        overflowNote: legacySessionNote,
+        onKept,
+      });
+    }
+    return makeHookOutput("SessionStart", parts[0]);
+  } finally {
+    turn.deliver(parts);
+    const session = typeof state.getSession === "function" ? state.getSession(sessionId) : undefined;
+    if (session?._wakeupInContext) {
+      const slow = Date.now() - startedAt > SESSION_START_DELIVERY_BUDGET_MS;
+      if (!settleWakeupDelivery(session, briefing, keptLines, slow)) {
+        log.warn(`[session-start] wakeup not confirmed delivered (${slow ? "hook ran past its client budget" : "dropped by the part splitter"}) — the next prompt carries it (session=${sessionId})`);
+      }
+    }
+  }
+}
+
+/** The hook proxy gives a SessionStart command 25 s before it fails open
+ *  (hooks/scripts/hook-proxy.cjs EVENT_TIMEOUTS_MS); past this much of it the
+ *  briefing may never have reached the session, so the wakeup is not counted
+ *  as delivered (a possible duplicate on the first prompt beats a lost one). */
+const SESSION_START_DELIVERY_BUDGET_MS = 20_000;
+
+/** Handler for the "-part-N" commands: part N+1 of the same briefing. */
+export function makeSessionStartPartHandler(index: number) {
+  return async (_state: GlobalPluginState, payload: Record<string, unknown>): Promise<HookResponse> => {
+    const sessionId = (payload.session_id as string) ?? "default";
+    const text = await awaitTurnPart(sessionId, "session-start", turnKeyOf(payload), index, 22_000);
+    return text ? makeHookOutput("SessionStart", text) : {};
+  };
+}
+
+async function computeSessionStartBriefing(
+  state: GlobalPluginState,
+  payload: Record<string, unknown>,
+): Promise<string | undefined> {
   const sessionId = (payload.session_id as string) ?? "default";
   const session = state.getOrCreateSession(sessionId, sessionId);
 
@@ -35,27 +123,51 @@ export async function handleSessionStart(
 
   // Schema is applied during store.initialize() — no separate call needed.
 
+  // An auto-drain child (tagged by hook-proxy) is not a conversation: its
+  // payload and commit are bound daemon-side to the work item, which carries
+  // its own project/task/session ids. Creating pillars for it minted a
+  // "drain-cwd" project plus a task and a session row on every launch (up to
+  // the daily cap), and its graduation check could acknowledge — consume — a
+  // celebration meant for the user's next real session.
+  const drainSession = payload.laqrumcode_drain_session === true;
+
   // Bootstrap 5-pillar nodes
   if (store.isAvailable()) {
-    try {
+    if (!drainSession) try {
       session.agentId = await store.ensureAgent("laqrumcode", "claude");
 
-      const cwd = (payload.cwd as string) ?? state.workspaceDir ?? process.cwd();
-      const projectName = cwd.split("/").pop() ?? "unknown";
-      session.projectId = await store.ensureProject(projectName);
+      // The session's own working directory, or the owner's explicit
+      // LAQRUMCODE_PROJECT_DIR (state.workspaceDir). Never the daemon's
+      // process.cwd(): the shared daemon's directory belongs to no session,
+      // and resolving it gave every cwd-less session the daemon's project
+      // (review 2026-12, finding 10). No cwd → no project, exactly like the
+      // lazy resolver (project-identity.ensureSessionProject), which scopes
+      // the session once a hook reports its cwd.
+      if (typeof payload.cwd === "string" && payload.cwd) session.cwd = payload.cwd;
+      const cwd = session.cwd || state.workspaceDir || "";
+      let projectName = "(no project)";
+      if (cwd) {
+        // Project identity is the repo root (root_key), not the directory
+        // basename — see engine/project-identity.ts. The name is display-only.
+        const { projectId, root } = await ensureProjectForCwd(store, cwd);
+        projectName = root.name;
+        session.projectId = projectId;
 
-      // T5: pillar wiring failures were silent for their entire life (the
-      // linkToProject no-op shipped invisibly for months) — warn from now on.
-      await store.linkAgentToProject(session.agentId, session.projectId)
-        .catch(e => swallow.warn("sessionStart:linkAgentToProject", e));
+        // T5: pillar wiring failures were silent for their entire life (the
+        // linkToProject no-op shipped invisibly for months) — warn from now on.
+        await store.linkAgentToProject(session.agentId, session.projectId)
+          .catch(e => swallow.warn("sessionStart:linkAgentToProject", e));
+      }
 
-      session.taskId = await store.createTask(`Session in ${projectName}`, session.projectId);
+      session.taskId = await store.createTask(`Session in ${projectName}`, session.projectId || undefined);
       await store.linkAgentToTask(session.agentId, session.taskId)
         .catch(e => swallow.warn("sessionStart:linkAgentToTask", e));
-      await store.linkTaskToProject(session.taskId, session.projectId)
-        .catch(e => swallow.warn("sessionStart:linkTaskToProject", e));
+      if (session.projectId) {
+        await store.linkTaskToProject(session.taskId, session.projectId)
+          .catch(e => swallow.warn("sessionStart:linkTaskToProject", e));
+      }
 
-      session.surrealSessionId = await store.createSession(session.agentId, session.sessionId, session.projectId);
+      session.surrealSessionId = await store.createSession(session.agentId, session.sessionId, session.projectId || undefined);
       // Loud-fail if createSession resolved to an empty string. SurrealDB
       // returning NONE that gets coerced silently leaves this field empty
       // and downstream commits (commit:subagent:*:derived_from_session_fallback)
@@ -89,13 +201,16 @@ export async function handleSessionStart(
         }>(`SELECT * FROM graduation_event WHERE acknowledged = false ORDER BY created_at DESC LIMIT 1`);
         if (gradEvents.length > 0) {
           const evt = gradEvents[0];
-          const soul = await getSoul(store);
+          const soul = await readSoulState(store).catch(() => null);
           if (soul) {
+            // A note only, never the content: the soul is rendered once, in
+            // <self_knowledge> (R5).
             session._graduationCelebration = {
               qualityScore: evt.quality_score,
               volumeScore: evt.volume_score,
-              soulSummary: "Working style: " + soul.working_style.join("; ") +
-                "\nSelf-observations: " + soul.self_observations.join("; "),
+              soulSummary: isSoulLive(soul)
+                ? `Soul v${soul.version} created (${soul.body.length} chars); it is in the self_knowledge block.`
+                : "Soul document created.",
             };
             // Mark as acknowledged
             try {
@@ -115,8 +230,7 @@ export async function handleSessionStart(
       }
 
       // Check for migratable workspace files
-      session._hasMigratableFiles = await hasMigratableFiles(cwd)
-        .catch(() => false);
+      session._hasMigratableFiles = cwd ? await hasMigratableFiles(cwd).catch(() => false) : false;
     } catch (e) {
       swallow.warn("sessionStart:bootstrap", e);
     }
@@ -143,8 +257,10 @@ export async function handleSessionStart(
   }
 
   // Synthesize wakeup briefing (async, result cached for UserPromptSubmit)
-  if (store.isAvailable() && embeddings.isAvailable()) {
-    session._wakeupPromise = synthesizeWakeup(store, session.sessionId)
+  // (Not for an unattended extraction session: it gets no briefing, and must
+  // not consume a project's handoff file.)
+  if (store.isAvailable() && embeddings.isAvailable() && payload.laqrumcode_drain_session !== true) {
+    session._wakeupPromise = synthesizeWakeup(store, session.sessionId, state.config.paths.cacheDir, session.cwd, session.projectId || undefined)
       .catch(e => { swallow("sessionStart:wakeup", e); return null; });
   }
 
@@ -174,35 +290,50 @@ export async function handleSessionStart(
     }
   }
 
-  // Surface pending_work backlog so the assistant knows to drain. The queue
-  // is consumer-pull (subagents call fetch_pending_work) and items are
-  // silently GC'd after 7d if not processed (issue #5). Lowered threshold
-  // from `>= 5` to `>= 1` so small backlogs don't sit invisible on short
-  // sessions and quietly age out. Imperative copy so the assistant treats
-  // it as a directive, not info. user-prompt-submit also surfaces this on
-  // every first turn — both paths together close the visibility gap that
-  // the original `>= 5` threshold opened.
+  // Surface the pending_work backlog — but ONLY when nothing drains it in the
+  // background. With auto-drain running, every item gets its own fresh
+  // extractor process (one item per process, so one item's untrusted
+  // transcript can never steer the extraction of another); asking this
+  // session to drain as well would bring back exactly the one-context-many-
+  // items pattern that design removes. When auto-drain is off
+  // (LAQRUMCODE_AUTO_DRAIN=0) or unavailable (no claude binary), the
+  // conversation's own model is the only drainer, and items older than 7 days
+  // are purged (issue #5), so the note is imperative — and asks for one item
+  // per subagent invocation for the same isolation reason.
   let pendingNote: string | null = null;
-  if (store.isAvailable()) {
+  if (store.isAvailable() && !autoDrainHandlesQueue()) {
     try {
-      // Actionable count, not raw queue depth. W2-04 added the active filter so
-      // soft-archived rows stopped triggering phantom drains; this is the next
-      // layer (2026-06-18): session-end ALWAYS enqueues causal_graduate +
-      // soul_evolve regardless of eligibility, and those self-complete empty
-      // when drained. countActionablePendingWork runs the builders' own global
-      // eligibility probes so the banner only fires when a drain would yield
-      // real knowledge — fixing the recurring "DRAIN NOW, N items → empty
-      // drain" report.
+      // Actionable count, not raw queue depth: session-end ALWAYS enqueues
+      // causal_graduate + soul_evolve regardless of eligibility, and those
+      // self-complete empty when drained. countActionablePendingWork runs the
+      // builders' own global eligibility probes so the banner only fires when
+      // a drain would yield real knowledge (2026-06-18 empty-drain fix).
       const count = await countActionablePendingWork(store);
       if (count >= 1) {
-        pendingNote = `[PENDING WORK — DRAIN NOW]\n${count} background item${count === 1 ? "" : "s"} waiting. Items older than 7 days are silently purged, so don't postpone. Spawn a laqrumcode:memory-extractor subagent (opus, run_in_background=true) and have it loop fetch_pending_work → commit_work_results until empty. Light types (reflection, handoff_note) can run inline.`;
+        pendingNote = pendingWorkSessionNote(count);
       }
     } catch (e) {
       swallow("sessionStart:pendingWorkCheck", e);
     }
   }
 
-  const parts = [wakeupText, pendingNote].filter((p): p is string => !!p);
-  const additionalContext = parts.join("\n\n") || undefined;
-  return makeHookOutput("SessionStart", additionalContext);
+  // The wakeup is delivered on ONE channel: here, in the SessionStart
+  // briefing, which has its own hook capacity and arrives before the first
+  // prompt. It counts as delivered only once handleSessionStart has confirmed
+  // its lines were kept by the part splitter and the hook answered in time;
+  // otherwise the first prompt (or the next, if that drops it too) carries
+  // it (context-assembler.ts), so it is never lost and normally never doubled.
+  const wakeupClean = wakeupText ? stripStructuralTags(wakeupText) : null;
+  if (wakeupClean && payload.laqrumcode_drain_session !== true) session._wakeupInContext = wakeupClean;
+
+  // The briefing is built from STORED text (previous-session turns, handoff
+  // notes, monologues). Like every other injection of stored text it must go
+  // through the sanitiser: without it a past turn that quoted a
+  // </system-reminder> or a task-notification frame came back verbatim here.
+  // An unattended extraction session gets no briefing at all (see the same
+  // guard in user-prompt-submit.ts): its "previous session" is usually the
+  // very transcript it is about to be handed as untrusted data.
+  if (payload.laqrumcode_drain_session === true) return undefined;
+  const parts = [supervisorDegradedNotice(), wakeupClean, pendingNote].filter((p): p is string => !!p);
+  return parts.join("\n\n") || undefined;
 }

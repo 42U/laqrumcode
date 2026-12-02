@@ -16,13 +16,34 @@
  */
 
 import { Socket, createConnection } from "node:net";
+import { StringDecoder } from "node:string_decoder";
 import {
   IpcErrorCode,
   PROTOCOL_VERSION,
   type IpcMethod,
   type MetaHandshakeResponse,
+  type MetaChallengeResponse,
 } from "../shared/ipc-types.js";
 import { readDaemonToken } from "./daemon-spawn.js";
+import { PROOF_LABEL, newNonce, proofHex, safeEqual } from "../shared/auth-proof.js";
+
+/** LAQ-SEC-010 escape hatch: allow a TCP client to fall back to the legacy
+ *  raw-token handshake against a daemon that does not implement
+ *  meta.challenge (<= 0.9.0). OFF by default — "method not found" is exactly
+ *  what a port squatter would answer, so honoring it silently would undo the
+ *  mutual authentication. Set for ONE launch only when an old daemon you
+ *  trust is still running and cannot be restarted. */
+export function legacyTcpDaemonAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.LAQRUMCODE_ALLOW_LEGACY_TCP_DAEMON === "1";
+}
+
+/** What a verified challenge yields: the material for the client's own proof. */
+export interface VerifiedChallenge {
+  token: string;
+  clientNonce: string;
+  serverNonce: string;
+  port: number;
+}
 
 interface PendingRequest {
   id: number;
@@ -67,12 +88,22 @@ export class IpcError extends Error {
   }
 }
 
+/** The only methods a TCP client may send before its peer is verified: the
+ *  authentication exchange, and the liveness probe (which carries no data). */
+const PRE_VERIFY_METHODS: ReadonlySet<string> = new Set(["meta.challenge", "meta.handshake", "meta.health"]);
+
 export class IpcClient {
   private socket: Socket | null = null;
   private buffer = "";
+  private decoder = new StringDecoder("utf8");
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
   private connected = false;
+  /** LAQ-SEC-010: true once THIS socket's peer has been authenticated as our
+   *  daemon (mutual handshake completed on it). Reset whenever the socket
+   *  goes away. Only meaningful on TCP — a Unix socket is authenticated by
+   *  the filesystem. */
+  private peerVerified = false;
   private connecting: Promise<void> | null = null;
   private readonly defaultTimeoutMs: number;
   private readonly log: NonNullable<IpcClientOpts["log"]>;
@@ -120,14 +151,80 @@ export class IpcClient {
         sock.removeListener("error", onError);
         this.socket = sock;
         this.connected = true;
+        this.buffer = "";
+        this.decoder = new StringDecoder("utf8"); // fresh per connection
         sock.on("data", (c) => this.onData(c));
-        sock.on("close", () => this.onClose());
+        // Only the CURRENT socket's close resets state: a late close event from
+        // a socket we already replaced must not un-verify its successor.
+        sock.on("close", () => { if (this.socket === sock) this.onClose(); });
         sock.on("error", (err) => this.log.warn(`[ipc-client] socket error: ${err.message}`));
         resolve();
       };
       sock.once("error", onError);
       sock.once("connect", onConnect);
     });
+  }
+
+  /** True when this client talks to the daemon over loopback TCP. */
+  get isTcp(): boolean {
+    return !this.opts.socketPath;
+  }
+
+  /**
+   * LAQ-SEC-010 — authenticate the DAEMON before trusting it (TCP transport).
+   *
+   * Sends meta.challenge with a fresh nonce and verifies the returned proof
+   * against the per-user token in our own 0600 file. Resolves with the
+   * material for our half of the handshake; throws IpcError(DAEMON_UNTRUSTED)
+   * when the peer cannot prove it holds the token — no token file (no daemon
+   * of ours has bound TCP), a wrong/missing proof, "no auth required" (a
+   * genuine TCP daemon always requires it), or a peer that does not implement
+   * the method. In every one of those cases NOTHING secret has been sent:
+   * the nonce is random and the token never leaves this process.
+   *
+   * Returns null only on the opt-in legacy path (legacyTcpDaemonAllowed).
+   */
+  async challengeDaemon(tokenOverride?: string, timeoutMs?: number): Promise<VerifiedChallenge | null> {
+    const port = this.opts.tcpPort as number;
+    const token = tokenOverride ?? readDaemonToken();
+    if (!token) {
+      throw new IpcError(
+        IpcErrorCode.DAEMON_UNTRUSTED,
+        `no daemon token file — the process on TCP port ${port} is not this user's laqrumcode daemon (a daemon writes its token when it binds)`,
+      );
+    }
+    const clientNonce = newNonce();
+    let resp: MetaChallengeResponse;
+    try {
+      resp = await this.call<MetaChallengeResponse>("meta.challenge", { nonce: clientNonce }, timeoutMs);
+    } catch (e) {
+      const err = e as IpcError;
+      if (err.code === -32601) {
+        if (legacyTcpDaemonAllowed()) {
+          this.log.warn(`[ipc-client] daemon on TCP port ${port} lacks meta.challenge — proceeding UNAUTHENTICATED because LAQRUMCODE_ALLOW_LEGACY_TCP_DAEMON=1`);
+          return null;
+        }
+        throw new IpcError(
+          IpcErrorCode.DAEMON_UNTRUSTED,
+          `the process on TCP port ${port} cannot prove it is this user's laqrumcode daemon (no meta.challenge). ` +
+            `If an older laqrumcode daemon (<= 0.9.0) is still running, close the other Claude Code sessions so it exits ` +
+            `(or set LAQRUMCODE_ALLOW_LEGACY_TCP_DAEMON=1 for one launch); otherwise another local process is holding the port — ` +
+            `set LAQRUMCODE_DAEMON_PORT to a free port.`,
+        );
+      }
+      throw e;
+    }
+    const expected = typeof resp?.serverNonce === "string"
+      ? proofHex(token, PROOF_LABEL.daemon, clientNonce, resp.serverNonce, port)
+      : "";
+    if (!resp || resp.authRequired !== true || !expected || !safeEqual(resp.proof, expected)) {
+      throw new IpcError(
+        IpcErrorCode.DAEMON_UNTRUSTED,
+        `the process on TCP port ${port} failed laqrumcode daemon authentication (it does not hold this user's daemon token). ` +
+          `Another local process may be holding the port — set LAQRUMCODE_DAEMON_PORT to a free port.`,
+      );
+    }
+    return { token, clientNonce, serverNonce: resp.serverNonce as string, port };
   }
 
   /** Verify protocol compatibility. Throws if the daemon's protocol version
@@ -147,8 +244,38 @@ export class IpcClient {
     clientInfo?: { pid: number; version: string; sessionId: string },
     handshakeToken?: string,
   ): Promise<MetaHandshakeResponse> {
-    const params: { clientInfo?: typeof clientInfo; handshake?: string } = {};
+    const params: { clientInfo?: typeof clientInfo; handshake?: string; handshakeProof?: string } = {};
     if (clientInfo) params.clientInfo = clientInfo;
+    if (this.isTcp) {
+      // LAQ-SEC-010: over TCP the peer is whoever bound the port. Make it
+      // prove it holds the token FIRST, then answer with a proof of our own —
+      // the raw token is never sent. (`handshakeToken` overrides the token
+      // source: a test seam, and how a caller pins a specific secret.)
+      const verified = await this.challengeDaemon(handshakeToken);
+      if (verified) {
+        params.handshakeProof = proofHex(
+          verified.token, PROOF_LABEL.client, verified.serverNonce, verified.clientNonce, verified.port,
+        );
+      } else {
+        // Opt-in legacy path (see legacyTcpDaemonAllowed): raw token, as <= 0.9.0.
+        const legacy = handshakeToken ?? readDaemonToken() ?? undefined;
+        if (legacy) params.handshake = legacy;
+      }
+      const resp = await this.call<MetaHandshakeResponse>("meta.handshake", params);
+      if (resp.protocolVersion !== PROTOCOL_VERSION) {
+        throw new IpcError(
+          IpcErrorCode.PROTOCOL_VERSION_MISMATCH,
+          `daemon protocol v${resp.protocolVersion} != client v${PROTOCOL_VERSION} — restart required`,
+        );
+      }
+      // The peer proved itself (challenge verified above) and accepted our
+      // proof on this socket: tool traffic may now flow on it.
+      this.peerVerified = true;
+      return resp;
+    }
+    // ── Unix-socket transport ── the socket lives at 0600 in our own home, so
+    // the filesystem already authenticates the daemon to us; sending the raw
+    // token over it is safe.
     // S6/T2: auto-attach the per-user handshake token whenever it is readable,
     // REGARDLESS of transport. A daemon that bound TCP mints + enforces the token
     // on EVERY connection (it has no per-connection UDS/TCP discriminator), so a
@@ -172,7 +299,21 @@ export class IpcClient {
   /** Make an RPC call. Returns the daemon's `result` payload, or throws
    *  IpcError on JSON-RPC error / timeout / disconnect. */
   async call<T = unknown>(method: IpcMethod | string, params: unknown, timeoutMs?: number): Promise<T> {
-    if (!this.connected || !this.socket) {
+    if (this.isTcp && !PRE_VERIFY_METHODS.has(method)) {
+      // LAQ-SEC-010: nothing but the authentication exchange itself may be
+      // written to a TCP socket whose peer has not been verified. This is
+      // what closes the RECONNECT hole: after the daemon dies, the old code
+      // silently re-dialed the port on the next call and sent the tool
+      // payload as its first line — to whoever had bound the port by then —
+      // without any challenge. Surface it as DAEMON_RESTARTING instead, which
+      // the relay answers by reconnecting AND re-running the full handshake.
+      if (!this.connected || !this.socket || !this.peerVerified) {
+        throw new IpcError(
+          IpcErrorCode.DAEMON_RESTARTING,
+          `connection to the daemon is not established/authenticated (${method}) — reconnect and handshake required`,
+        );
+      }
+    } else if (!this.connected || !this.socket) {
       await this.connect();
     }
     const id = this.nextId++;
@@ -205,6 +346,7 @@ export class IpcClient {
     }
     this.socket = null;
     this.connected = false;
+    this.peerVerified = false;
     // Reject any pending requests — caller's promises shouldn't hang.
     for (const p of this.pending.values()) {
       if (p.timer) clearTimeout(p.timer);
@@ -216,7 +358,9 @@ export class IpcClient {
   // ── Internal: data + lifecycle handlers ─────────────────────────
 
   private onData(chunk: Buffer): void {
-    this.buffer += chunk.toString("utf8");
+    // Decoder, not chunk.toString(): a multi-byte character split across two
+    // chunks must not be decoded as two replacement characters.
+    this.buffer += this.decoder.write(chunk);
     // Mirror the server-side 8MB cap. A malformed or runaway daemon sending
     // an endless line without newline would otherwise grow client buffer
     // without bound, exhausting RAM in the long-lived MCP client process.
@@ -263,6 +407,7 @@ export class IpcClient {
   private onClose(): void {
     this.connected = false;
     this.socket = null;
+    this.peerVerified = false;
     // Reject in-flight requests — daemon's gone, caller should reconnect
     // and retry rather than wait for responses that will never come.
     for (const p of this.pending.values()) {

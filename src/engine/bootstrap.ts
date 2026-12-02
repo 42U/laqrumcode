@@ -138,6 +138,15 @@ const SUPERVISOR_WINDOW_MS = 60_000;
  *  at 8s. A floor of >0 prevents a tight respawn loop from pegging a CPU even
  *  before the crash-loop cap trips. */
 const SUPERVISOR_BACKOFF_MS = [500, 1_000, 2_000, 4_000, 8_000];
+/** After the crash-loop cap trips, ONE respawn is attempted per interval for
+ *  the rest of the process's life. The fast path above gives up quickly (a
+ *  corrupt store must not fork-bomb), but a transient cause (disk full, a port
+ *  briefly taken) used to leave memory dead until the daemon happened to
+ *  restart — weeks on a host with a permanently open session. */
+const SUPERVISOR_SLOW_RETRY_MS = 15 * 60_000;
+/** A slow-retry child that stays up this long counts as recovered: degraded is
+ *  cleared and the crash-loop window reset. Same span as the window itself. */
+const SUPERVISOR_STABLE_MS = SUPERVISOR_WINDOW_MS;
 
 const supervisorState = {
   /** Set true ONLY by shutdownManagedSurreal({force}) (intentional teardown) so
@@ -161,7 +170,26 @@ const supervisorState = {
   store: null as SupervisorStore | null,
   /** Pending backoff timer, so shutdown can cancel a scheduled respawn. */
   timer: null as ReturnType<typeof setTimeout> | null,
+  /** Degraded mode: the next slow-retry respawn. */
+  slowTimer: null as ReturnType<typeof setTimeout> | null,
+  /** Degraded mode: armed after a slow-retry spawn; fires when it stayed up. */
+  stableTimer: null as ReturnType<typeof setTimeout> | null,
+  /** Slow-retry respawns attempted since the cap tripped (reset on recovery). */
+  slowRetries: 0,
+  /** When degraded was entered / when the next slow retry is due (ms epoch). */
+  degradedSince: null as number | null,
+  nextRetryAt: null as number | null,
+  lastReason: "",
 };
+
+function clearSupervisorTimers(): void {
+  for (const k of ["timer", "slowTimer", "stableTimer"] as const) {
+    const t = supervisorState[k];
+    if (t) clearTimeout(t);
+    supervisorState[k] = null;
+  }
+  supervisorState.nextRetryAt = null;
+}
 
 /** Wire the SurrealStore the supervisor uses to surface a DEGRADED state via a
  *  maintenance_runs error row (memory_health then goes RED). Called by
@@ -182,21 +210,25 @@ function armSupervisorForFreshSpawn(): void {
   supervisorState.degraded = false;
   supervisorState.exitTimes = [];
   supervisorState.respawning = false;
-  if (supervisorState.timer) { clearTimeout(supervisorState.timer); supervisorState.timer = null; }
+  supervisorState.slowRetries = 0;
+  supervisorState.degradedSince = null;
+  clearSupervisorTimers();
 }
 
 /** Test-only: reset the supervisor between cases (module state is process-wide).
  *  Cancels any pending respawn timer so a leftover timer can't fire across
  *  tests. Not used in production. */
 export function __resetSupervisorForTest(): void {
-  if (supervisorState.timer) clearTimeout(supervisorState.timer);
+  clearSupervisorTimers();
   supervisorState.shuttingDown = false;
   supervisorState.degraded = false;
   supervisorState.exitTimes = [];
   supervisorState.respawning = false;
   supervisorState.params = null;
   supervisorState.store = null;
-  supervisorState.timer = null;
+  supervisorState.slowRetries = 0;
+  supervisorState.degradedSince = null;
+  supervisorState.lastReason = "";
   managedSurreal = null;
 }
 
@@ -212,6 +244,39 @@ export function __getSupervisorState(): {
     shuttingDown: supervisorState.shuttingDown,
     restartsInWindow: supervisorState.exitTimes.length,
   };
+}
+
+/** Degraded state of the managed-SurrealDB supervisor, read from memory.
+ *  While the database is down nothing can be read from it (the maintenance_runs
+ *  row cannot even be written), so memory_health and the hook output use this. */
+export interface SupervisorStatus {
+  degraded: boolean;
+  degradedSince: number | null;
+  nextRetryAt: number | null;
+  slowRetries: number;
+  lastReason: string;
+}
+
+export function getSupervisorStatus(): SupervisorStatus {
+  return {
+    degraded: supervisorState.degraded,
+    degradedSince: supervisorState.degradedSince,
+    nextRetryAt: supervisorState.nextRetryAt,
+    slowRetries: supervisorState.slowRetries,
+    lastReason: supervisorState.lastReason,
+  };
+}
+
+/** One-paragraph notice for hook output while degraded, else null. */
+export function supervisorDegradedNotice(now = Date.now()): string | null {
+  const st = getSupervisorStatus();
+  if (!st.degraded) return null;
+  const next = st.nextRetryAt != null ? `next automatic restart attempt in ~${Math.max(1, Math.ceil((st.nextRetryAt - now) / 60_000))} min` : "an automatic restart attempt is in progress";
+  return (
+    "[laqrumcode] WARNING: the memory database (managed SurrealDB) is DOWN — it crashed repeatedly and " +
+    `laqrumcode stopped restarting it rapidly; ${next}. Memory recall and saving are unavailable until it ` +
+    "recovers. Tell the user; details are in ~/.laqrumcode/cache/daemon.log."
+  );
 }
 
 /** Surface a managed-child supervision failure LOUDLY (C2). Writes a
@@ -271,8 +336,16 @@ function registerUnexpectedExit(now = Date.now()): { crashLoop: boolean } {
  *  respawn with backoff, or trip the crash-loop cap and degrade. Async only so
  *  the awaited respawn settles; all throws are contained. */
 async function onManagedChildExit(reason: string): Promise<void> {
-  // Intentional teardown or already-degraded → do nothing (never respawn).
-  if (supervisorState.shuttingDown || supervisorState.degraded) return;
+  // Intentional teardown → do nothing (never respawn).
+  if (supervisorState.shuttingDown) return;
+  // Degraded: no fast respawn — only the slow retry. A slow-retry child that
+  // dies before it proved stable just schedules the next attempt.
+  if (supervisorState.degraded) {
+    supervisorState.lastReason = reason;
+    if (supervisorState.stableTimer) { clearTimeout(supervisorState.stableTimer); supervisorState.stableTimer = null; }
+    scheduleSlowRetry();
+    return;
+  }
   // No captured params → not a child whose lifecycle we own (reuse / external).
   if (!supervisorState.params) return;
   // Idempotency: a respawn already scheduled/in-flight swallows duplicate events
@@ -281,12 +354,17 @@ async function onManagedChildExit(reason: string): Promise<void> {
 
   const { crashLoop } = registerUnexpectedExit();
   if (crashLoop) {
-    // C2: STOP. Mark degraded, surface loudly, do NOT respawn, do NOT touch data.
+    // C2: STOP fast respawning. Mark degraded, surface loudly, do NOT touch
+    // data — then fall back to one slow retry per SUPERVISOR_SLOW_RETRY_MS.
     supervisorState.degraded = true;
+    supervisorState.degradedSince = Date.now();
+    supervisorState.lastReason = reason;
     surfaceSupervisorDegraded(
       `managed SurrealDB child exited >= ${SUPERVISOR_MAX_RESTARTS} times within ` +
-        `${SUPERVISOR_WINDOW_MS / 1000}s (last: ${reason}); crash-loop cap tripped`,
+        `${SUPERVISOR_WINDOW_MS / 1000}s (last: ${reason}); crash-loop cap tripped — ` +
+        `retrying once every ${SUPERVISOR_SLOW_RETRY_MS / 60_000} min`,
     );
+    scheduleSlowRetry();
     return;
   }
 
@@ -332,6 +410,56 @@ async function onManagedChildExit(reason: string): Promise<void> {
     return;
   }
   supervisorState.respawning = false;
+}
+
+/** Degraded mode: arm the next slow-retry respawn (one pending at a time). */
+function scheduleSlowRetry(): void {
+  if (supervisorState.shuttingDown || !supervisorState.params) return;
+  if (supervisorState.slowTimer) return;
+  supervisorState.nextRetryAt = Date.now() + SUPERVISOR_SLOW_RETRY_MS;
+  supervisorState.slowTimer = setTimeout(() => {
+    supervisorState.slowTimer = null;
+    void attemptSlowRetry();
+  }, SUPERVISOR_SLOW_RETRY_MS);
+  // Like the fast backoff: a pending retry never keeps the process alive.
+  supervisorState.slowTimer.unref?.();
+}
+
+/** Degraded mode: one respawn. Recovery is declared only once the child has
+ *  stayed up SUPERVISOR_STABLE_MS; an earlier exit routes back through
+ *  onManagedChildExit, which schedules the next attempt. Never throws. */
+async function attemptSlowRetry(): Promise<void> {
+  supervisorState.nextRetryAt = null;
+  if (supervisorState.shuttingDown || !supervisorState.degraded || !supervisorState.params) return;
+  supervisorState.slowRetries++;
+  const p = supervisorState.params;
+  log.warn(`[bootstrap] managed SurrealDB supervisor DEGRADED — slow-retry respawn attempt ${supervisorState.slowRetries}`);
+  try {
+    const respawn = spawnManagedSurreal(p.binPath, p.dataDir, p.port, p.user, p.pass, p.cacheDir);
+    await respawn;
+  } catch (e) {
+    log.error(`[bootstrap] managed SurrealDB slow-retry respawn failed: ${(e as Error).message}`);
+    supervisorState.lastReason = `respawn-failed (${(e as Error).message})`;
+    scheduleSlowRetry();
+    return;
+  }
+  if (supervisorState.shuttingDown || !supervisorState.degraded) return;
+  if (supervisorState.stableTimer) clearTimeout(supervisorState.stableTimer);
+  supervisorState.stableTimer = setTimeout(() => {
+    supervisorState.stableTimer = null;
+    if (supervisorState.shuttingDown || !supervisorState.degraded) return;
+    // A slow retry already scheduled means the child died meanwhile.
+    if (supervisorState.slowTimer) return;
+    log.warn(
+      `[bootstrap] managed SurrealDB recovered after ${supervisorState.slowRetries} slow-retry attempt(s) — ` +
+        `supervisor back to normal (fast respawn re-armed)`,
+    );
+    supervisorState.degraded = false;
+    supervisorState.degradedSince = null;
+    supervisorState.exitTimes = [];
+    supervisorState.slowRetries = 0;
+  }, SUPERVISOR_STABLE_MS);
+  supervisorState.stableTimer.unref?.();
 }
 
 /** Resolve the plugin root from this file's compiled location.
@@ -541,7 +669,10 @@ async function ensureNpmDeps(
   // On Windows, npm is actually npm.cmd — Node's execFile won't resolve .cmd
   // files without shell mode (per child_process docs). Without this flag,
   // bootstrap silently hangs or errors on every Windows install.
-  await execFileAsync("npm", ["ci", "--omit=dev", "--prefix", pluginDir], {
+  // --ignore-scripts: no dependency install script runs on the user's machine
+  // (the only production one is node-llama-cpp's postinstall, which can build
+  // from source; the prebuilt binary loads without it).
+  await execFileAsync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--prefix", pluginDir], {
     env: { ...process.env, npm_config_yes: "true" },
     maxBuffer: 200 * 1024 * 1024, // npm output for native deps can be chatty
     shell: process.platform === "win32",
@@ -1090,7 +1221,42 @@ async function canAuthSurreal(url: string, user: string, pass: string): Promise<
  * `procRoot` is injected so tests can point at a fixture tree instead of the
  * real kernel /proc (which can't be faked cross-platform / in CI).
  */
+/**
+ * Owner UID of the socket LISTENING on loopback `port`, read straight from the
+ * uid column of /proc/net/tcp.
+ *
+ * This is the reliable source. The fd-scan below can only see OUR OWN
+ * processes — another user's /proc/<pid>/fd is unreadable — so for exactly the
+ * case the owner guard exists for (someone else's listener) it returned null,
+ * and null was treated as "allow" on the external ports. The socket table is
+ * world-readable and carries the owning uid for every socket.
+ *
+ * We dial 127.0.0.1, so the listener that will actually answer is the IPv4
+ * loopback bind if there is one, else the IPv4 wildcard bind. IPv6 rows are
+ * ignored (a different listener can hold [::1]:port).
+ * Returns null when the file is unavailable or has no such listener.
+ */
+export function listenerUidFromProcNet(port: number, procRoot = "/proc"): number | null {
+  let text: string;
+  try { text = readFileSync(join(procRoot, "net/tcp"), "utf-8"); } catch { return null; }
+  let wildcardUid: number | null = null;
+  for (const line of text.split(/\r?\n/).slice(1)) {
+    // sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 10 || cols[3] !== "0A") continue;
+    const sep = cols[1].lastIndexOf(":");
+    if (sep < 0 || parseInt(cols[1].slice(sep + 1), 16) !== port) continue;
+    if (!/^\d+$/.test(cols[7])) continue;
+    const host = cols[1].slice(0, sep).toUpperCase();
+    if (host === "0100007F") return Number(cols[7]); // 127.0.0.1 — the exact bind we dial
+    if (host === "00000000") wildcardUid = Number(cols[7]);
+  }
+  return wildcardUid;
+}
+
 export function findListenerUidViaProc(port: number, procRoot = "/proc"): number | null {
+  const direct = listenerUidFromProcNet(port, procRoot);
+  if (direct !== null) return direct;
   const wantInodes = new Set<string>();
   for (const file of ["net/tcp", "net/tcp6"]) {
     let text: string;
@@ -1313,8 +1479,46 @@ export async function findExistingLaqrumcodeSurreal(
   const ourUid = typeof process.getuid === "function" ? process.getuid() : null;
 
   for (const port of candidates) {
-    // Cheap alive-check first to avoid burning the 3s isLaqrumcodeSurreal
-    // timeout on dead ports.
+    // ── Owner guard — BEFORE anything is sent to the port ──────────────────
+    // (2026-12 audit.) The probe below presents our database credential as
+    // HTTP Basic auth. It used to run FIRST, with the owner check afterwards
+    // and "owner unknown" allowed on 8000/8042 — so any local user who bound
+    // one of those ports received the managed credential (the root user of
+    // our real database) on every daemon start, and by answering with a
+    // plausible table list was then adopted AS the database: every stored
+    // turn sent to them, and whatever "directives" they chose served back.
+    //
+    // A listener is trusted when it belongs to us, or to root. Root-owned
+    // covers the usual shared setups (a Docker-published port is held by
+    // docker-proxy) and concedes nothing: root can already read our files.
+    // Any other uid, or an owner we cannot determine, is refused — except on
+    // our own managed ports while we hold a live pid file for the child we
+    // spawned there (a squatter cannot hold a port our live child is bound to).
+    // To use a database this cannot vouch for, name it explicitly with
+    // SURREAL_URL, which bypasses discovery altogether.
+    if (ourUid !== null) {
+      const ownerUid = resolveOwnerUid(port);
+      if (ownerUid !== null && ownerUid !== ourUid && ownerUid !== 0) {
+        log.warn(
+          `[bootstrap] port ${port} is held by a process of uid ${ownerUid} (we are uid ${ourUid}) — ` +
+            `not probing it and not sending credentials (GH #13). Set SURREAL_URL to use it deliberately.`,
+        );
+        continue;
+      }
+      if (ownerUid === null && !(managedSurfacePorts.has(port) && ourLivePid !== null)) {
+        // Either nothing is listening, or we cannot tell who is. Say so only
+        // when something actually answers, to keep a normal boot quiet.
+        log.debug(`[bootstrap] port ${port}: listener owner unknown — skipping (no credentials sent)`);
+        continue;
+      }
+    } else if (!(managedSurfacePorts.has(port) && ourLivePid !== null)) {
+      // No uid model (Windows): there is no owner to check, so only our own
+      // live managed child is eligible. External databases need SURREAL_URL.
+      continue;
+    }
+
+    // Cheap alive-check to avoid burning the 3s isLaqrumcodeSurreal timeout
+    // on dead ports.
     try {
       const ok = await fetch(`http://127.0.0.1:${port}/health`, {
         signal: AbortSignal.timeout(1_500),
@@ -1336,30 +1540,6 @@ export async function findExistingLaqrumcodeSurreal(
     if (!winner) {
       log.debug(`[bootstrap] port ${port} responds but isn't a laqrumcode DB (or no candidate credential authenticates) — skipping`);
       continue;
-    }
-
-    // GH #13 owner guard. Only enforced on POSIX (ourUid !== null).
-    if (ourUid !== null) {
-      const ownerUid = resolveOwnerUid(port);
-      if (ownerUid !== null && ownerUid !== ourUid) {
-        log.warn(
-          `[bootstrap] port ${port} hosts a laqrumcode DB owned by uid ${ownerUid} ` +
-            `(we are uid ${ourUid}) — refusing to connect to another user's graph (GH #13).`,
-        );
-        continue;
-      }
-      if (ownerUid === null && managedSurfacePorts.has(port)) {
-        // Owner unknown on one of our managed-surface ports. Be conservative:
-        // only adopt it if we hold a live pid file for our own managed surreal.
-        if (ourLivePid === null) {
-          log.warn(
-            `[bootstrap] port ${port} hosts a laqrumcode DB but its owner UID could ` +
-              `not be determined and we hold no pid file for it — skipping to avoid ` +
-              `cross-user attach (GH #13).`,
-          );
-          continue;
-        }
-      }
     }
 
     // If this is one of our managed-surface ports and we have a live pid file,
@@ -1386,6 +1566,18 @@ async function writeSurrealPidFile(cacheDir: string, pid: number): Promise<void>
   await mkdir(cacheDir, { recursive: true });
   try { chmodSync(cacheDir, 0o700); } catch {}
   await writeFile(join(cacheDir, SURREAL_PID_FILENAME), String(pid), "utf-8");
+}
+
+/** Environment for the managed SurrealDB child: the credential, plus only the
+ *  few variables a process needs to run at all. @internal Exported for tests. */
+export function managedSurrealEnv(user: string, pass: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of ["PATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "SystemRoot", "USER", "LOGNAME"]) {
+    if (base[k] !== undefined) env[k] = base[k];
+  }
+  env.SURREAL_USER = user;
+  env.SURREAL_PASS = pass;
+  return env;
 }
 
 /** Spawn (and supervise) the managed SurrealDB child. Exported for the C1/C2
@@ -1415,7 +1607,15 @@ export async function spawnManagedSurreal(
     ],
     {
       detached: true,
-      env: { ...process.env, SURREAL_USER: user, SURREAL_PASS: pass },
+      // An ALLOWLISTED environment. The child used to inherit everything the
+      // daemon had — which is whatever the session that started the daemon
+      // had — and SurrealDB reads its whole configuration from SURREAL_*
+      // variables: SURREAL_UNAUTHENTICATED, SURREAL_CAPS_ALLOW_ALL,
+      // SURREAL_CAPS_ALLOW_GUESTS … A project's settings `env`, a direnv
+      // file from an unrelated SurrealDB project or a wrapper script could
+      // thereby switch authentication off on a database every local user can
+      // reach, and the child is detached, so it stayed that way.
+      env: managedSurrealEnv(user, pass),
       // When detached, ignore stdio entirely — leaving pipes open creates a
       // back-channel that prevents the parent from cleanly exiting and
       // disowning the child. With ignore, the child becomes a true daemon.
@@ -1756,10 +1956,7 @@ export function shutdownManagedSurreal(opts?: { force?: boolean }): void {
   //  - force: we SIGTERM the child ourselves; the resulting 'exit' must not loop.
   // Cancel any backoff timer already counting down toward a respawn.
   supervisorState.shuttingDown = true;
-  if (supervisorState.timer) {
-    clearTimeout(supervisorState.timer);
-    supervisorState.timer = null;
-  }
+  clearSupervisorTimers();
   if (!opts?.force) {
     if (managedSurreal && !managedSurreal.killed) {
       log.debug(

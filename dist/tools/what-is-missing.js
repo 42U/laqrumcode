@@ -16,7 +16,7 @@
  * volunteers "what you might be forgetting," a memory tool waits to be
  * asked.
  */
-import { swallow, safeId } from "../engine/errors.js";
+import { swallow, safeId, RECORD_ID_RE } from "../engine/errors.js";
 import { clamp } from "../engine/math.js";
 import { stripStructuralTags } from "../engine/sanitize.js";
 /** High-frequency low-content tokens that auto-extraction has dumped into
@@ -83,6 +83,9 @@ async function collectGraphNeighbors(state, seedIds) {
     // Result: gaps_found was 0 even on dense graph topics.
     const neighborIds = new Set();
     for (const sid of seedIds) {
+        // Interpolated below: only ever a plain `table:key` record id.
+        if (!RECORD_ID_RE.test(sid))
+            continue;
         try {
             const rows = await state.store.queryFirst(`SELECT array::distinct(array::flatten([
            ->broader->concept,
@@ -107,6 +110,8 @@ async function collectGraphNeighbors(state, seedIds) {
     // arrays is finicky across versions; one-by-one is correct and small.
     const collected = [];
     for (const id of neighborIds) {
+        if (!RECORD_ID_RE.test(id))
+            continue;
         try {
             const rows = await state.store.queryFirst(`SELECT id, content FROM ${id}`).catch(() => []);
             const r = rows[0];
@@ -168,7 +173,8 @@ export async function handleWhatIsMissing(state, _session, args) {
         .filter(n => !seedIds.has(n.id) && n.content && !isLowQualityGap(n.content))
         .slice(0, gapLimit);
     // 4. Compose suggested recall queries so the caller can pull full content.
-    const suggestedRecalls = gaps.slice(0, 5).map(g => g.content.slice(0, 80));
+    // Stored concept text: sanitised like the previews below (it was raw).
+    const suggestedRecalls = gaps.slice(0, 5).map(g => stripStructuralTags(g.content.slice(0, 80)));
     return {
         content: [{
                 type: "text",

@@ -97,6 +97,7 @@ Extending the vocabulary: add to `edge-vocabulary.ts`, update this doc, update e
 ## Known architecture quirks
 
 - **Context injection is framed as `<system-reminder>`** (phase 1 upgrade). Claude attends to it as authoritative.
+- **Directives lead the injection** (2026-09-24). `GRAPH PILLARS`, then `<active_directives>` (Tier 0) and `<session_directives>` (Tier 1) verbatim — in full on the first prompt, after compaction, after any `core_memory` change and every 10 prompts; a one-line `ACTIVE DIRECTIVES:` reminder otherwise. Nothing is truncated; an over-budget tier omits whole entries and renders a `[BUDGET NOTICE]` naming them. `core_memory get <id>` returns any entry in full. Tier-0 rules are admitted up to 60,000 chars and rendered up to 70,000; tier 1 up to 20,000 (both checked at write time). After the directives, once per context window (first prompt, after compaction), comes the non-binding `<self_knowledge>` block: the soul v2 document (≤10,000 chars), never a tier-0 row.
 - **Recall returns a `GRAPH NEIGHBORS` section** alongside primary hits (phase 2 upgrade). Read both.
 - **Context starts with a `RETRIEVAL RATIONALE` preamble** (phase 2 upgrade) showing which keywords drove retrieval.
 - **Concept writes accept optional `provenance`** (phase 3 upgrade): `{session_id, turn_id, skill_name, source_kind}`.

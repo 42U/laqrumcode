@@ -13,7 +13,16 @@ import type { GlobalPluginState, SessionState } from "./engine/state.js";
  * Flow: classifyIntent → vectorSearch → graphExpand → WMR/ACAN scoring
  *       → dedup → budgetTrim → formatContextMessage → extract text
  */
-export declare function assembleContextString(state: GlobalPluginState, session: SessionState, userPrompt: string): Promise<string | undefined>;
+export interface AssembleOptions {
+    /** Include the system section (pillars, tier 0/1 directives,
+     *  <self_knowledge>). Default true. PostCompact passes false: its ONE hook
+     *  command is previewed past 10,000 chars, so the static sections go out in
+     *  full on the next prompt instead (post-compact.ts). */
+    systemSection?: boolean;
+    /** Offer the wakeup briefing when it is still owed. Default true. */
+    wakeup?: boolean;
+}
+export declare function assembleContextString(state: GlobalPluginState, session: SessionState, userPrompt: string, opts?: AssembleOptions): Promise<string | undefined>;
 /**
  * Ingest a user or assistant message into the graph database.
  * Embeds the text and stores it as a turn record with relations.

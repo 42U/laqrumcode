@@ -33,8 +33,8 @@ async function readSchemaVersion() {
   }
 }
 
-const URL = process.env.SURREAL_URL || "ws://127.0.0.1:8000/rpc";
-import { resolveScriptCred } from "./surreal-cred.mjs";
+const URL = resolveScriptUrl(); // explicit SURREAL_URL, or the default only when its listener is ours/root's
+import { resolveScriptCred, resolveScriptUrl } from "./surreal-cred.mjs";
 const { user: USER, pass: PASS } = resolveScriptCred();
 const NS = process.env.SURREAL_NS || "laqrum";
 const DB = process.env.SURREAL_DB || "memory";
@@ -50,7 +50,7 @@ const NODE_TABLES = [
   "monologue", "skill", "reflection", "retrieval_outcome",
   "orchestrator_metrics", "orchestrator_metrics_daily",
   "causal_chain", "compaction_checkpoint", "subagent",
-  "memory_utility_cache", "soul", "graduation_event",
+  "memory_utility_cache", "soul", "soul_history", "graduation_event",
   "maturity_stage", "pending_work", "turn_score",
   "embedding_cache", "maintenance_runs", "turn_archive",
 ];
@@ -94,30 +94,42 @@ function rowToJsonLine(row) {
   return JSON.stringify(norm);
 }
 
+/** Rows per fetch. A whole-table `SELECT *` on a large table (tens of
+ *  thousands of rows carrying 1024-float embeddings) is one multi-hundred-MB
+ *  websocket message: it can drop the connection, and everything after it then
+ *  failed while the run still reported success (2026-12). */
+const BATCH = Number(process.env.LAQRUMCODE_BACKUP_BATCH) > 0 ? Math.floor(Number(process.env.LAQRUMCODE_BACKUP_BATCH)) : 500;
+
 async function dumpTable(db, table) {
+  let stream = null;
   try {
-    const rows = await db.query(`SELECT * FROM ${table}`);
-    const rs = Array.isArray(rows[0]) ? rows[0] : [];
-    if (rs.length === 0) return { table, count: 0, file: null };
+    // Ids first (small), then rows by id in bounded batches.
+    const idRes = await db.query(`SELECT VALUE id FROM ${table}`);
+    const ids = Array.isArray(idRes[0]) ? idRes[0] : [];
+    if (ids.length === 0) return { table, count: 0, expected: 0, file: null };
     const file = join(OUTDIR, `${table}.jsonl`);
-    // Stream row-by-row. A single `rs.map(...).join("\n")` concatenates the whole
-    // table into ONE string, which throws "Invalid string length" past V8's
-    // ~512MB max-string cap — silently dropping wide/large tables (e.g.
-    // retrieval_outcome, ~3.4k wide rows) from the backup. Streaming never holds
-    // more than one line in a string, so any table size exports. Output is
-    // byte-identical (one JSON object + "\n" per row).
-    const stream = createWriteStream(file, { encoding: "utf8", mode: 0o600 }); // LAQ-SEC-003: graph dump — owner-only
+    stream = createWriteStream(file, { encoding: "utf8", mode: 0o600 }); // LAQ-SEC-003: graph dump — owner-only
     const done = new Promise((res, rej) => { stream.on("error", rej); stream.on("finish", res); });
-    for (const r of rs) {
-      if (!stream.write(rowToJsonLine(r) + "\n")) {
-        await new Promise((res) => stream.once("drain", res));
+    let count = 0;
+    for (let i = 0; i < ids.length; i += BATCH) {
+      const res = await db.query(`SELECT * FROM array::flatten([$ids])`, { ids: ids.slice(i, i + BATCH) });
+      const rs = Array.isArray(res[0]) ? res[0] : [];
+      for (const r of rs) {
+        if (!r) continue;
+        if (!stream.write(rowToJsonLine(r) + "\n")) {
+          await new Promise((res2) => stream.once("drain", res2));
+        }
+        count++;
       }
     }
     stream.end();
     await done;
-    return { table, count: rs.length, file };
+    // A row deleted between the id read and its fetch is not an error; fewer
+    // rows than ids by more than that is reported by the caller.
+    return { table, count, expected: ids.length, file };
   } catch (e) {
-    return { table, count: 0, file: null, error: String(e?.message ?? e) };
+    try { stream?.destroy(); } catch { /* best-effort */ }
+    return { table, count: 0, expected: null, file: null, error: String(e?.message ?? e) };
   }
 }
 
@@ -129,9 +141,11 @@ async function main() {
   await mkdir(OUTDIR, { recursive: true, mode: 0o700 }); // LAQ-SEC-003: full-graph backup dir — owner-only
 
   const db = new Surreal();
-  await db.connect(URL);
-  await db.signin({ username: USER, password: PASS });
-  await db.use({ namespace: NS, database: DB });
+  // Credentials are given to connect() (not a separate signin) so the client
+  // re-authenticates if the websocket reconnects mid-run. With a bare
+  // signin, a reconnect continued ANONYMOUSLY and every later table failed
+  // with "Anonymous access not allowed".
+  await db.connect(URL, { namespace: NS, database: DB, authentication: { username: USER, password: PASS } });
 
   const results = { nodes: [], edges: [] };
   for (const t of NODE_TABLES) {
@@ -177,6 +191,21 @@ async function main() {
 
   console.log(`\nWrote ${metadata.totals.total_rows} total rows to ${OUTDIR}`);
   await db.close();
+
+  // A backup that is missing tables must never look like a success. Before
+  // 2026-12 per-table errors were printed and the run still exited 0.
+  const all = [...results.nodes, ...results.edges];
+  const failed = all.filter((r) => r.error);
+  // "table not defined" on an install that predates a table is not a failure.
+  const realFailures = failed.filter((r) => !/does not exist|not found|not defined/i.test(r.error));
+  const short = all.filter((r) => !r.error && r.expected != null && r.count < r.expected - Math.max(5, Math.ceil(r.expected * 0.001)));
+  if (realFailures.length > 0 || short.length > 0) {
+    console.error(`\nBACKUP INCOMPLETE — do not rely on it:`);
+    for (const r of realFailures) console.error(`  ${r.table}: ${r.error}`);
+    for (const r of short) console.error(`  ${r.table}: exported ${r.count} of ${r.expected} rows`);
+    process.exit(2);
+  }
+  console.log("Backup complete: every table exported without error.");
 }
 
 main().catch(e => { console.error("backup-jsonl failed:", e); process.exit(1); });

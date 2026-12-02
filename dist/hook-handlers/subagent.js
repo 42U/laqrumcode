@@ -18,6 +18,7 @@
  */
 import { swallow, isUniqueViolation } from "../engine/errors.js";
 import { log } from "../engine/log.js";
+import { redactForWrite } from "../engine/write-guard.js";
 /**
  * SurrealDB UNIQUE-index violation detection — see isUniqueViolation in
  * src/engine/errors.ts for the full detector. Agent 1's schema added UNIQUE
@@ -141,7 +142,7 @@ export async function handleSubagentStop(state, payload) {
            outcome = $outcome,
            result_summary = $result`, {
                 outcome,
-                result: resultText.slice(0, 500),
+                result: redactForWrite(resultText.slice(0, 500)),
             });
             // UPDATE landed — now it's safe to drop the stash entry. A second
             // SubagentStop for this tool_use_id would have re-tried via the
@@ -182,7 +183,7 @@ export async function handleSubagentStop(state, payload) {
                             parent_session_id: sessionId,
                             agent_type: agentType || "unknown",
                             outcome,
-                            result_summary: resultText.slice(0, 500),
+                            result_summary: redactForWrite(resultText.slice(0, 500)), // model output: same redaction as every other stored text
                             description: "orphan stop (no matching spawn)",
                             correlation_key: corrKey,
                             // W2-21 (2026-06-10): schema contract (schema.surql:779-787) —

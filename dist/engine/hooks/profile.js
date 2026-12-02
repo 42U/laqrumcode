@@ -61,9 +61,10 @@ export function _resetProfileCacheForTests() {
 /**
  * Seed/refresh the Tier-0 core_memory directive that surfaces the active
  * hook profile to the agent every turn. Called from SessionStart after
- * seedCognitiveBootstrap. Idempotent: deletes any prior profile directive
- * (matched by its stable prefix) before inserting the current one, so a
- * profile change picks up on the next session.
+ * seedCognitiveBootstrap. Idempotent: an active row with the same text is left
+ * as it is; otherwise any prior profile directive (matched by its stable tag)
+ * is archived and the current one inserted, so a profile change picks up on
+ * the next session.
  */
 export async function seedHookProfileDirective(store, registeredGates) {
     if (!store.isAvailable())
@@ -97,6 +98,30 @@ export async function seedHookProfileDirective(store, registeredGates) {
         `daemon restart required.`;
     // Stable marker so we can dedupe across daemon restarts.
     const tagged = `${directive}\n[kc_hook_profile_v1]`;
+    // Unchanged profile → nothing to write. This ran on EVERY SessionStart and
+    // used to archive + recreate the row each time, so tier 0 accumulated one
+    // archived copy per session forever (R6). Now the row is replaced only when
+    // its text actually changes (profile or gate set changed); a duplicate
+    // active copy left by an older daemon is archived, keeping exactly one.
+    let active = null;
+    try {
+        if (!store.queryFirst)
+            throw new Error("no read access");
+        active = await store.queryFirst(`SELECT id, text FROM core_memory
+         WHERE text CONTAINS '[kc_hook_profile_v1]' AND (active = true OR active IS NONE)`);
+    }
+    catch {
+        active = null; // unknown: fall through to the replace path below
+    }
+    const keep = active?.find((r) => r.text === tagged);
+    if (keep) {
+        const extra = active.filter((r) => r !== keep).map((r) => String(r.id)).filter((id) => /^core_memory:[A-Za-z0-9_]+$/.test(id));
+        if (extra.length > 0) {
+            await store.queryExec(`UPDATE core_memory SET active = false, archived_at = time::now(), archive_reason = 'hook_profile_duplicate'
+           WHERE id IN [${extra.join(", ")}] AND (active = true OR active IS NONE)`).catch(() => { });
+        }
+        return;
+    }
     try {
         // v0.7.93 append-only: was DELETE — now soft-archives prior hook-profile
         // directives. New one inserts fresh; readers filter on active.

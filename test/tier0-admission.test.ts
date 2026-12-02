@@ -10,8 +10,12 @@
  * stopped loading. One pre-existing overflow closed tier 0 to writes forever,
  * with a reason that was not true. Separately, only `add` was checked, so the
  * same budget was bypassable by adding a short entry and updating it long.
+ *
+ * 2026-09-24: entries are rendered verbatim (no per-item cap) against a budget
+ * sized to hold them, so an entry's cost is its full length and priority only
+ * orders admission. The fixtures below overflow the NEW budget deliberately.
  */
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect } from "vitest";
 import {
   createCoreMemoryToolDef,
   checkTier0Admission,
@@ -21,12 +25,19 @@ import {
   calcBudgets,
   getTier0BudgetChars,
   getTier1BudgetChars,
+  getTier0AdmissionCap,
   DEFAULT_CONTEXT_WINDOW,
 } from "../src/engine/graph-context.js";
 import { GlobalPluginState, SessionState } from "../src/engine/state.js";
 import type { CoreMemoryEntry } from "../src/engine/surreal.js";
 
-const TIER0_BUDGET = getTier0BudgetChars(calcBudgets(DEFAULT_CONTEXT_WINDOW));
+// Soul v2 (R4): writes are admitted against TIER0_ADMISSION_CAP (60k), below
+// the 70k render ceiling; the fixtures fill and overflow the admission cap.
+const TIER0_BUDGET = getTier0AdmissionCap();
+void getTier0BudgetChars(calcBudgets(DEFAULT_CONTEXT_WINDOW));
+const BIG = 4_000; // per-entry size that makes 40 entries overflow the budget
+const FILL = 700;
+const FRAMING = 6;
 
 function entry(id: string, priority: number, chars: number, tier = 0): CoreMemoryEntry {
   return { id, text: "x".repeat(chars), category: "rules", priority, tier, active: true };
@@ -35,7 +46,18 @@ function entry(id: string, priority: number, chars: number, tier = 0): CoreMemor
 /** A tier-0 set big enough that the renderer is already dropping entries. */
 function overflowingSet(): CoreMemoryEntry[] {
   const rows: CoreMemoryEntry[] = [];
-  for (let i = 0; i < 40; i++) rows.push(entry(`core_memory:pre${i}`, 60, 700));
+  for (let i = 0; i < 40; i++) rows.push(entry(`core_memory:pre${i}`, 60, BIG));
+  return rows;
+}
+
+/** Fill tier 0 with `chars`-sized entries until nothing else of that size fits. */
+function fillTo(priority: number, chars: number, seed: CoreMemoryEntry[] = []): CoreMemoryEntry[] {
+  const rows = [...seed];
+  let used = seed.reduce((s, e) => s + e.text.length + FRAMING, 0);
+  while (used + chars + FRAMING <= TIER0_BUDGET) {
+    rows.push(entry(`core_memory:f${rows.length}`, priority, chars));
+    used += chars + FRAMING;
+  }
   return rows;
 }
 
@@ -70,8 +92,8 @@ describe("checkTier0Admission — pre-existing overflow is not blamed on the can
     const baseline = applyCoreBudgetVerbose([...existing], TIER0_BUDGET);
     expect(baseline.dropped.length).toBeGreaterThan(0); // precondition: already broken
 
-    // A p99 candidate sorts above the p60 incumbents, so it displaces nobody
-    // that was still loading — it consumes slack the tail was never reaching.
+    // A tiny p99 candidate sorts above the p60 incumbents and fits in the slack
+    // between the last admitted entry and the budget, so it displaces nobody.
     const v = checkTier0Admission(existing, entry("(pending admission)", 99, 20));
     expect(v.ok).toBe(true);
     expect(v.evicted).toEqual([]);
@@ -80,41 +102,26 @@ describe("checkTier0Admission — pre-existing overflow is not blamed on the can
   });
 
   it("still refuses when the candidate genuinely displaces a loading entry", () => {
-    // Exactly fills the budget, so anything added must push someone out.
-    const existing: CoreMemoryEntry[] = [];
-    let used = 0;
-    for (let i = 0; used + 706 <= TIER0_BUDGET; i++) {
-      existing.push(entry(`core_memory:fit${i}`, 60, 700));
-      used += 706;
-    }
-    const baseline = applyCoreBudgetVerbose([...existing], TIER0_BUDGET);
-    expect(baseline.dropped).toEqual([]); // precondition: nothing dropped yet
+    const existing = fillTo(60, FILL); // exactly full
+    expect(applyCoreBudgetVerbose([...existing], TIER0_BUDGET).dropped).toEqual([]);
 
-    const v = checkTier0Admission(existing, entry("(pending admission)", 99, 700));
+    const v = checkTier0Admission(existing, entry("(pending admission)", 99, FILL));
     expect(v.ok).toBe(false);
     expect(v.reason).toBe("would_evict");
     expect(v.evicted.length).toBeGreaterThan(0);
     expect(v.preExistingDropped).toEqual([]);
   });
 
-  it("reports budget_full when the candidate cannot fit AFTER its per-item cap", () => {
-    // A single oversized entry is never budget_full on its own — the per-item
-    // cap truncates it to something that trivially fits. budget_full is only
-    // reachable when the tier is genuinely full and the candidate sorts last.
-    const rows: CoreMemoryEntry[] = [];
-    let used = 0;
-    while (used + 706 <= TIER0_BUDGET) {
-      rows.push(entry(`core_memory:f${rows.length}`, 90, 700));
-      used += 706;
-    }
-    const v = checkTier0Admission(rows, entry("(pending admission)", 10, 700));
+  it("reports budget_full when the tier is full and the candidate sorts last", () => {
+    const rows = fillTo(90, FILL);
+    const v = checkTier0Admission(rows, entry("(pending admission)", 10, FILL));
     expect(v.ok).toBe(false);
     expect(v.reason).toBe("budget_full");
     expect(v.preExistingDropped).toEqual([]);
   });
 
   it("on update, does not double-count the row being replaced", () => {
-    const existing = [entry("core_memory:a", 90, 2_000), entry("core_memory:b", 60, 700)];
+    const existing = [entry("core_memory:a", 90, 2_000), entry("core_memory:b", 60, FILL)];
     // Rewriting :a to the SAME size must be admissible — the old cost is gone.
     const v = checkTier0Admission(existing, entry("core_memory:a", 90, 2_000), "core_memory:a");
     expect(v.ok).toBe(true);
@@ -129,11 +136,12 @@ describe("core_memory add — refusal wording matches what actually happened", (
   });
 
   it("names only newly-evicted entries, and flags pre-existing overflow separately", async () => {
-    // 40 uniform entries against a budget that fits 31: 9 are already dropped.
-    // A p100 add consumes one more slot, so exactly ONE eviction is new.
+    // 40 uniform BIG entries against a budget that fits fewer: the tail is
+    // already dropped. A p100 add of the same size consumes one admission
+    // slot, so exactly ONE eviction is new.
     const tool = makeTool(overflowingSet());
     const res = await tool.execute("t", {
-      action: "add", tier: 0, text: "y".repeat(700), priority: 100,
+      action: "add", tier: 0, text: "y".repeat(BIG), priority: 100,
     });
     const d = res!.details as { error: boolean; reason: string; evicted: unknown[] };
     expect(d.reason).toBe("would_evict");
@@ -143,18 +151,8 @@ describe("core_memory add — refusal wording matches what actually happened", (
 });
 
 describe("core_memory update — routed through the same budget check", () => {
-  it("lets a priority raise through — under two-pass admission it cannot evict", async () => {
-    // Raising p50 -> p100 raises this entry's per-item CAP, but caps are only
-    // paid out of leftover slack (pass 2), never out of another entry's
-    // admission (pass 1). So the raise takes whatever room is spare and stops;
-    // nobody is pushed out, and there is nothing to refuse. Before the
-    // two-pass fix this same setup evicted the tail.
-    const rows = [entry("core_memory:a", 50, 5_000)];
-    let used = 803 + 6;
-    while (used + 706 <= TIER0_BUDGET) {
-      rows.push(entry(`core_memory:f${rows.length}`, 60, 700));
-      used += 706;
-    }
+  it("lets a priority raise through — cost is the text length, so a raise cannot evict", async () => {
+    const rows = fillTo(60, FILL, [entry("core_memory:a", 50, 5_000)]);
     expect(applyCoreBudgetVerbose([...rows], TIER0_BUDGET).dropped).toEqual([]);
 
     const written: Record<string, unknown>[] = [];
@@ -163,20 +161,13 @@ describe("core_memory update — routed through the same budget check", () => {
     expect((res!.details as { id?: string }).id).toBe("core_memory:a");
     expect(written).toHaveLength(1);
 
-    // And the raise still evicts nobody once applied.
     const after = rows.map((r) => (String(r.id) === "core_memory:a" ? { ...r, priority: 100 } : r));
     expect(applyCoreBudgetVerbose(after, TIER0_BUDGET).dropped).toEqual([]);
   });
 
   it("still refuses an update that moves a row INTO tier 0 when there is no room", async () => {
-    // The one remaining way an update can cost tier 0 a whole admission slot.
-    const rows: CoreMemoryEntry[] = [];
-    let used = 0;
-    while (used + 706 <= TIER0_BUDGET) {
-      rows.push(entry(`core_memory:f${rows.length}`, 90, 700));
-      used += 706;
-    }
-    rows.push(entry("core_memory:t1row", 10, 700, 1)); // currently tier 1
+    const rows = fillTo(90, FILL);
+    rows.push(entry("core_memory:t1row", 10, FILL, 1)); // currently tier 1
 
     const written: Record<string, unknown>[] = [];
     const tool = makeTool(rows, (f) => written.push(f));
@@ -185,10 +176,10 @@ describe("core_memory update — routed through the same budget check", () => {
     expect(written).toHaveLength(0);
   });
 
-  it("admits an oversized rewrite but the renderer still caps it", async () => {
-    // Documents the real bound: the store keeps the full text, the injected
-    // context never exceeds the per-item cap. An update is not an unbounded
-    // way to blow the budget — it is an unguarded way to evict the tail.
+  it("admits an oversized rewrite and the renderer keeps it WHOLE", async () => {
+    // The store keeps the full text and the injection renders all of it —
+    // there is no per-item cap any more. An update that would push OTHER
+    // entries out is what the budget check guards against, not size itself.
     const written: Record<string, unknown>[] = [];
     const tool = makeTool([entry("core_memory:a", 100, 200)], (f) => written.push(f));
     const res = await tool.execute("t", {
@@ -197,7 +188,19 @@ describe("core_memory update — routed through the same budget check", () => {
     expect((res!.details as { id?: string }).id).toBe("core_memory:a");
     expect((written[0].text as string).length).toBe(50_000);
     const rendered = applyCoreBudgetVerbose([entry("core_memory:a", 100, 50_000)], TIER0_BUDGET);
-    expect(rendered.kept[0].text.length).toBeLessThan(3_000);
+    expect(rendered.kept[0].text.length).toBe(50_000);
+    expect(rendered.truncated).toEqual([]);
+  });
+
+  it("refuses a rewrite that would grow past the budget and push the tail out", async () => {
+    const rows = fillTo(60, FILL, [entry("core_memory:a", 100, 200)]);
+    const written: Record<string, unknown>[] = [];
+    const tool = makeTool(rows, (f) => written.push(f));
+    const res = await tool.execute("t", {
+      action: "update", id: "core_memory:a", text: "z".repeat(200 + 2 * (FILL + FRAMING)),
+    });
+    expect((res!.details as { reason?: string }).reason).toBe("would_evict");
+    expect(written).toHaveLength(0);
   });
 
   it("allows a rewrite that stays inside the budget", async () => {
@@ -213,39 +216,57 @@ describe("core_memory update — routed through the same budget check", () => {
   it("does not block an update that moves a row OUT of tier 0", async () => {
     const written: Record<string, unknown>[] = [];
     const tool = makeTool([entry("core_memory:a", 100, 200)], (f) => written.push(f));
+    // Rewritten for soul v2: tier 1 now has its own write-time admission
+    // (20k), so the moved text must fit tier 1 — the tier-0 cap is not what
+    // decides. (It used to move a 50k text, which tier 1 now refuses.)
     const res = await tool.execute("t", {
-      action: "update", id: "core_memory:a", text: "z".repeat(50_000), tier: 1,
+      action: "update", id: "core_memory:a", text: "z".repeat(15_000), tier: 1,
     });
     expect((res!.details as { id?: string }).id).toBe("core_memory:a");
   });
 
-  it("leaves a priority raise budget-checked too, not just text growth", async () => {
-    // Raising priority raises the entry's own per-item cap, so it can grow the
-    // rendered cost without the text changing at all.
-    const rows = [entry("core_memory:a", 50, 5_000), entry("core_memory:b", 40, 700)];
-    const v = checkTier0Admission(rows, { ...rows[0], priority: 100 }, "core_memory:a");
-    expect(v.usedChars).toBeGreaterThan(
-      applyCoreBudgetVerbose([...rows], TIER0_BUDGET).usedChars,
-    );
+  it("tier-1 add is admitted against the tier-1 budget (new in soul v2: it had no write-time check)", async () => {
+    const tool = makeTool([entry("core_memory:t1", 50, 15_000, 1)]);
+    const refused = await tool.execute("t", { action: "add", text: "y".repeat(6_000), tier: 1 });
+    expect((refused!.details as { reason?: string }).reason).toBe("budget_full");
+    const ok = await tool.execute("t", { action: "add", text: "y".repeat(4_000), tier: 1 });
+    expect((ok!.details as { id?: string }).id).toBe("core_memory:new");
+  });
+
+  it("the 'persona' category is reserved like 'soul'", async () => {
+    const tool = makeTool([]);
+    const r = await tool.execute("t", { action: "add", text: "be nice", category: "persona", tier: 0 });
+    expect((r!.details as { reason?: string }).reason).toBe("reserved_category");
+  });
+
+  it("refuses to move a text into tier 1 that tier 1 could not render (tier-1 admission)", async () => {
+    const tool = makeTool([entry("core_memory:a", 100, 200)]);
+    const res = await tool.execute("t", {
+      action: "update", id: "core_memory:a", text: "z".repeat(50_000), tier: 1,
+    });
+    expect((res!.details as { reason?: string }).reason).toBe("budget_full");
+    expect(res!.content[0].text).toMatch(/^Tier 1 budget full/);
+  });
+
+  it("charges text growth, not priority", () => {
+    const rows = [entry("core_memory:a", 50, 5_000), entry("core_memory:b", 40, FILL)];
+    const base = applyCoreBudgetVerbose([...rows], TIER0_BUDGET).usedChars;
+    const raised = checkTier0Admission(rows, { ...rows[0], priority: 100 }, "core_memory:a");
+    expect(raised.usedChars).toBe(base);
+    const grown = checkTier0Admission(rows, { ...rows[0], text: "x".repeat(6_000) }, "core_memory:a");
+    expect(grown.usedChars).toBe(base + 1_000);
   });
 });
 
-describe("tier 1 shares the priority-scaled cap deliberately", () => {
-  it("gives a p100 session directive the same room a p100 tier-0 directive gets", () => {
-    const t1 = applyCoreBudgetVerbose(
-      [entry("core_memory:t1", 100, 5_000, 1)],
-      getTier1BudgetChars(calcBudgets(DEFAULT_CONTEXT_WINDOW)),
-    );
+describe("tier 1 renders verbatim under its own budget", () => {
+  it("gives a session directive its full text, same as tier 0", () => {
+    const t1 = applyCoreBudgetVerbose([entry("core_memory:t1", 100, 5_000, 1)], getTier1BudgetChars(calcBudgets(DEFAULT_CONTEXT_WINDOW)));
     const t0 = applyCoreBudgetVerbose([entry("core_memory:t0", 100, 5_000)], TIER0_BUDGET);
-    expect(t1.kept[0].text.length).toBe(t0.kept[0].text.length);
-    expect(t1.kept[0].text.length).toBeGreaterThan(803); // not the old flat cap
+    expect(t1.kept[0].text.length).toBe(5_000);
+    expect(t0.kept[0].text.length).toBe(5_000);
   });
 
   it("still holds each tier to its own separate budget", () => {
-    expect(getTier1BudgetChars(calcBudgets(DEFAULT_CONTEXT_WINDOW)))
-      .not.toBe(TIER0_BUDGET);
+    expect(getTier1BudgetChars(calcBudgets(DEFAULT_CONTEXT_WINDOW))).not.toBe(TIER0_BUDGET);
   });
 });
-
-// Silence unused-import lint if vi is not otherwise referenced.
-void vi;

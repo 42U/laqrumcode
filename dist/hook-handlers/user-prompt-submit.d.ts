@@ -10,6 +10,10 @@
  */
 import type { GlobalPluginState } from "../engine/state.js";
 import { type HookResponse } from "../http-api.js";
+/** The UserPromptSubmit note for queued work, used only when auto-drain is off
+ *  or unavailable. One item per subagent invocation, so no single context
+ *  reads several items' untrusted transcripts. */
+export declare function pendingWorkPromptNote(pendingCount: number): string;
 /** Wrap raw laqrumcode context in a system-reminder block. Claude Code's harness
  * gives system-reminder blocks higher attention weight than plain injected
  * text — empirically the plain-text injection was hitting ~10% retrieval
@@ -29,4 +33,14 @@ import { type HookResponse } from "../http-api.js";
 /** @internal Exported for test — the section tags it must NOT eat are the
  *  whole point of the injection format. */
 export declare function wrapMemoryContext(raw: string | undefined | null): string;
+/** Wrap part `index` of `total` for delivery. @internal Exported for tests. */
+export declare function wrapContextPart(body: string, index: number, total: number): string;
+/**
+ * UserPromptSubmit entry point. Computes this turn's context once, splits it
+ * into parts that each fit under Claude Code's 10,000-character per-command
+ * hook limit (see engine/hook-parts.ts), returns part 1 and hands the rest to
+ * the "-part-N" commands registered in hooks.json.
+ */
 export declare function handleUserPromptSubmit(state: GlobalPluginState, payload: Record<string, unknown>): Promise<HookResponse>;
+/** Handler for the "-part-N" commands: part N+1 of the same turn, or nothing. */
+export declare function makeUserPromptPartHandler(index: number): (_state: GlobalPluginState, payload: Record<string, unknown>) => Promise<HookResponse>;

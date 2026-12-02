@@ -79,9 +79,11 @@ describe("shouldRunCheck", () => {
 
 describe("parseCheckResponse", () => {
   it("parses valid JSON with all fields", () => {
-    // parseCheckResponse uses a non-greedy \{[\s\S]*?\} regex that matches
-    // from the first { to the nearest }. For nested JSON, this captures an
-    // incomplete object. Use flat arrays to avoid nested braces.
+    // Final review N2: parseCheckResponse now uses the shared index-based
+    // extractModelJson (whole text, fence, first-to-last span); the lazy
+    // \{[\s\S]*?\} regex this comment used to describe (nearest "}", so
+    // nested objects broke) is gone. Nested input is covered in
+    // fix-final-review.test.ts.
     const input = JSON.stringify({
       directives: [],
       grades: [],
@@ -132,10 +134,8 @@ describe("parseCheckResponse", () => {
   });
 
   it("filters out directives with invalid types", () => {
-    // The non-greedy regex in parseCheckResponse captures { to the nearest }.
-    // Nested objects (inside arrays) produce braces that break the match.
-    // In production this works because structured output returns clean JSON
-    // and the regex hits the top-level object. For testing, use flat structures.
+    // (Written for the old lazy regex, which could not read nested objects;
+    // the flat input still exercises the type filter.)
     const input = `{"directives":[],"grades":[],"sessionContinuity":"new_topic","preferences":[]}`;
     const result = parseCheckResponse(input);
     expect(result).not.toBeNull();
@@ -263,15 +263,19 @@ describe("buildSystemPrompt", () => {
     expect(prompt).toContain("corrections");
   });
 
-  it("includes resolved field description when hasRetrievedMemories is true", () => {
+  // Finding F1: these used to assert that hasRetrievedMemories=true offered a
+  // `resolved` field (memory ids to mark resolved) and false offered `[]`.
+  // The field is gone from the prompt in both cases — the extractor is never
+  // given memory ids, so it must not be invited to name any.
+  it("never offers a `resolved` field, even when hasRetrievedMemories is true", () => {
     const prompt = buildSystemPrompt(false, true, { conceptNames: [], artifactPaths: [], skillNames: [] });
-    expect(prompt).toContain("RETRIEVED MEMORIES");
-    expect(prompt).toContain("FULLY addressed");
+    expect(prompt).not.toContain('"resolved"');
+    expect(prompt).not.toContain("RETRIEVED MEMORIES");
   });
 
-  it("uses empty resolved array when hasRetrievedMemories is false", () => {
+  it("never offers a `resolved` field when hasRetrievedMemories is false", () => {
     const prompt = buildSystemPrompt(false, false, { conceptNames: [], artifactPaths: [], skillNames: [] });
-    expect(prompt).toContain('"resolved": [],');
+    expect(prompt).not.toContain('"resolved"');
     expect(prompt).not.toContain("RETRIEVED MEMORIES");
   });
 

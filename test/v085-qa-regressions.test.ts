@@ -6,7 +6,7 @@
  * production change deleted, which is worse than no test at all.
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { applyCoreBudgetVerbose } from "../src/engine/graph-context.js";
+import { applyCoreBudgetVerbose, getTier0BudgetChars } from "../src/engine/graph-context.js";
 import { stripStructuralTags, stripReminderWrapper } from "../src/engine/sanitize.js";
 import { resolveSessionId } from "../src/mcp-client/index.js";
 import { createCoreMemoryToolDef } from "../src/engine/tools/core-memory.js";
@@ -14,13 +14,17 @@ import { GlobalPluginState, SessionState } from "../src/engine/state.js";
 import { SurrealStore } from "../src/engine/surreal.js";
 import type { CoreMemoryEntry } from "../src/engine/surreal.js";
 
-// ── B3: admission at the base cap, upgrades only from slack ─────────────────
+// ── B3 (rewritten 2026-09-24): directives render verbatim — no caps at all ──
+//
+// v0.8.5 replaced a flat 800-char guillotine with a priority-scaled cap and a
+// two-pass fit. 2026-09-24 removed truncation entirely: a rule cut mid-clause
+// is one the model cannot follow, and on the founder's install the cap was
+// still slicing every rule and dropping three per turn. These guards pin the
+// new contract and FAIL on revert to any per-item cap.
 
-describe("core-memory budget: a priority-scaled cap must never cost another entry its slot", () => {
-  const BUDGET = 22_165; // the real tier-0 budget at a 200k context window
-
-  /** Shaped like the live 25-entry tier-0 set that exposed this: high
-   *  priorities, most entries well over the 800-char base cap. */
+describe("core-memory budget: entries are rendered whole or omitted whole", () => {
+  /** Shaped like the live 25-entry tier-0 set: high priorities, most entries
+   *  well over the old 800-char cap. */
   function liveShapedSet(): CoreMemoryEntry[] {
     const priorities = [100, 98, 98, 97, 96, 96, 96, 96, 95, 95, 95, 95, 95, 95,
       95, 94, 93, 90, 90, 90, 90, 88, 85, 82, 70];
@@ -31,47 +35,42 @@ describe("core-memory budget: a priority-scaled cap must never cost another entr
     }));
   }
 
-  it("keeps every entry that fits at the base cap, rather than dropping the tail", () => {
-    const r = applyCoreBudgetVerbose(liveShapedSet(), BUDGET);
-    // Single-pass admission charged each entry its SCALED cap up front, so the
-    // high-priority head ate the budget and the tail fell out entirely.
+  it("keeps every entry of a live-shaped set, untouched, at the default budget", () => {
+    const r = applyCoreBudgetVerbose(liveShapedSet(), getTier0BudgetChars());
     expect(r.dropped).toEqual([]);
     expect(r.kept).toHaveLength(25);
-    expect(r.usedChars).toBeLessThanOrEqual(BUDGET);
+    expect(r.kept.every((e, i) => e.text.length === (i === 24 ? 129 : 1_200))).toBe(true);
+    expect(r.truncated).toEqual([]);
   });
 
-  it("never drops a low-priority entry to fund a high-priority upgrade", () => {
-    const rows: CoreMemoryEntry[] = [
-      { id: "core_memory:hi", text: "h".repeat(5_000), category: "rules", priority: 100, tier: 0, active: true },
-      { id: "core_memory:lo", text: "l".repeat(300), category: "rules", priority: 10, tier: 0, active: true },
-    ];
-    // Budget fits both at the base cap, but not hi's full 2400-char cap.
-    const budget = (803 + 6) + (300 + 6) + 200;
-    const r = applyCoreBudgetVerbose(rows, budget);
-    expect(r.dropped).toEqual([]);
-    expect(r.kept.map((e) => e.id)).toContain("core_memory:lo");
-    // hi took the spare 200 as a partial upgrade instead of evicting lo.
-    const hi = r.kept.find((e) => e.id === "core_memory:hi")!;
-    expect(hi.text.length).toBeGreaterThan(803);
-    expect(r.usedChars).toBeLessThanOrEqual(budget);
-  });
-
-  it("still gives a high-priority entry more room when the slack is there", () => {
+  it("never shortens a high-priority entry — it renders in full", () => {
     const rows: CoreMemoryEntry[] = [
       { id: "core_memory:hi", text: "h".repeat(5_000), category: "rules", priority: 100, tier: 0, active: true },
     ];
     const r = applyCoreBudgetVerbose(rows, 1_000_000);
-    expect(r.kept[0].text.length).toBe(2_403); // 2400 + "..."
+    expect(r.kept[0].text.length).toBe(5_000);
+    expect(r.kept[0].text.endsWith("...")).toBe(false);
   });
 
-  it("drops only when even the base cap does not fit, and reports it", () => {
+  it("a budget that fits both entries at full length keeps both at full length", () => {
+    const rows: CoreMemoryEntry[] = [
+      { id: "core_memory:hi", text: "h".repeat(5_000), category: "rules", priority: 100, tier: 0, active: true },
+      { id: "core_memory:lo", text: "l".repeat(300), category: "rules", priority: 10, tier: 0, active: true },
+    ];
+    const r = applyCoreBudgetVerbose(rows, (5_000 + 6) + (300 + 6) + 200);
+    expect(r.dropped).toEqual([]);
+    expect(r.kept.map((e) => [e.id, e.text.length])).toEqual([["core_memory:hi", 5_000], ["core_memory:lo", 300]]);
+  });
+
+  it("drops a whole entry only when it does not fit, and reports it", () => {
     const rows: CoreMemoryEntry[] = [
       { id: "core_memory:a", text: "a".repeat(900), category: "rules", priority: 90, tier: 0, active: true },
       { id: "core_memory:b", text: "b".repeat(900), category: "rules", priority: 80, tier: 0, active: true },
     ];
-    const r = applyCoreBudgetVerbose(rows, 900); // room for one
-    expect(r.kept).toHaveLength(1);
-    expect(r.dropped.map((d) => d.id)).toEqual(["core_memory:b"]);
+    const r = applyCoreBudgetVerbose(rows, 910); // room for one, whole
+    expect(r.kept.map((e) => e.id)).toEqual(["core_memory:a"]);
+    expect(r.kept[0].text.length).toBe(900);
+    expect(r.dropped).toEqual([{ id: "core_memory:b", priority: 80, chars: 900 }]);
   });
 });
 
@@ -147,7 +146,7 @@ describe("core_memory update: id lookup must survive RecordId objects", () => {
     }] as CoreMemoryEntry[];
     // Fill the budget so any real check must refuse the tier-move-in below.
     let used = 206;
-    for (let i = 0; used + 706 <= 22_165; i++, used += 706) {
+    for (let i = 0; used + 706 <= getTier0BudgetChars(); i++, used += 706) {
       rows.push({
         id: recordId(`core_memory:f${i}`) as unknown as string,
         text: "f".repeat(700), category: "rules", priority: 95, tier: 0, active: true,

@@ -631,6 +631,14 @@ DEFINE FIELD IF NOT EXISTS superseded_by ON skill TYPE option<record<skill>>;
 DEFINE FIELD IF NOT EXISTS last_used ON skill TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS created_at ON skill TYPE datetime DEFAULT time::now();
 DEFINE INDEX IF NOT EXISTS skill_vec_idx ON skill FIELDS embedding HNSW DIMENSION 1024 DIST COSINE TYPE F32 EFC 200 M 16;
+-- 2026-12 shipped-skill reconcile (maintenance.seedSkillsFromJson). Declared
+-- for documentation; the table is SCHEMALESS and legacy rows stay NONE.
+-- seed_sha256: content hash of the shipped body a source='seed' row was
+-- written from (an unmodified copy is upgraded in place, an edited one forked).
+-- forked_from_seed: on a "<name>-local" fork, the shipped name whose locally
+-- edited body it preserves. No UNIQUE index on name: legacy duplicates exist.
+DEFINE FIELD IF NOT EXISTS seed_sha256 ON skill TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS forked_from_seed ON skill TYPE option<string>;
 DEFINE INDEX IF NOT EXISTS skill_active_idx ON skill FIELDS active;
 
 DEFINE TABLE IF NOT EXISTS skill_from_task TYPE RELATION IN skill OUT task;
@@ -775,6 +783,12 @@ DEFINE INDEX IF NOT EXISTS monologue_vec_idx ON monologue FIELDS embedding HNSW 
 -- `timestamp` (ORDER BY timestamp DESC, WHERE timestamp > $since). Without it
 -- those were unindexed full scans/sorts over a forever-growing table.
 DEFINE INDEX IF NOT EXISTS monologue_timestamp_idx ON monologue FIELDS timestamp;
+-- Monologue traces are scoped to the project whose session produced them; the
+-- wake-up briefing and retrieval read only the current project's rows (legacy
+-- rows without a project_id simply stop rendering — they are not rewritten).
+-- SCHEMAFULL table, so the field must be declared; option<> keeps old rows valid.
+DEFINE FIELD IF NOT EXISTS project_id ON monologue TYPE option<string>;
+DEFINE INDEX IF NOT EXISTS monologue_project_idx ON monologue FIELDS project_id;
 
 -- Fibonacci resurfacing: proactive memory that fades over time
 -- Memories flagged as surfaceable get a next_surface_at timestamp.
@@ -809,6 +823,89 @@ DEFINE FIELD IF NOT EXISTS revisions.*.change ON soul TYPE string;
 DEFINE FIELD IF NOT EXISTS revisions.*.rationale ON soul TYPE string;
 DEFINE FIELD IF NOT EXISTS created_at ON soul TYPE datetime DEFAULT time::now();
 DEFINE FIELD IF NOT EXISTS updated_at ON soul TYPE datetime DEFAULT time::now();
+-- Soul v2 (engine/soul-v2.ts): one consolidated prose body plus a few recent
+-- entries, rendered once into <self_knowledge>. Every field below is option<>
+-- with no DEFAULT: a row written by the pre-v2 code (or updated by it after a
+-- code rollback) stays valid, and the legacy arrays above are never touched by
+-- the v2 code. The caps are ASSERTed so no writer can exceed them; the daemon
+-- validates (and rejects) before it writes, so these only fire on a bug.
+-- format: NONE/1 = legacy; 2 = v2. migration_state: NONE (never migrated),
+-- 'pending' (snapshot taken, waiting for the consolidation), 'done',
+-- 'rolled_back' (scripts/rollback-soul-v2.mjs), 'snapshot_stale' (the commit
+-- was refused: a snapshotted legacy row changed after the snapshot; the legacy
+-- soul stays live until the operator re-snapshots). OVERWRITE so the widened
+-- ASSERT lands on installs that already defined the field; every existing
+-- value is in the new list, so re-validation cannot fail.
+DEFINE FIELD IF NOT EXISTS format ON soul TYPE option<int>;
+DEFINE FIELD OVERWRITE migration_state ON soul TYPE option<string>
+  ASSERT $value = NONE OR $value IN ['pending', 'done', 'rolled_back', 'snapshot_stale'];
+DEFINE FIELD IF NOT EXISTS version ON soul TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS body ON soul TYPE option<string>
+  ASSERT $value = NONE OR string::len($value) <= 10000;
+DEFINE FIELD IF NOT EXISTS previous_body ON soul TYPE option<string>
+  ASSERT $value = NONE OR string::len($value) <= 10000;
+DEFINE FIELD IF NOT EXISTS entries ON soul TYPE option<array<object>>;
+DEFINE FIELD IF NOT EXISTS entries.*.id ON soul TYPE string;
+DEFINE FIELD IF NOT EXISTS entries.*.text ON soul TYPE string ASSERT string::len($value) <= 400;
+DEFINE FIELD IF NOT EXISTS entries.*.evidence ON soul TYPE array<string>;
+DEFINE FIELD IF NOT EXISTS entries.*.work_id ON soul TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS entries.*.created_at ON soul TYPE option<string>;
+-- At most ONE staged entry waiting for a consolidation (the R3 input is
+-- exactly the current document plus this one entry).
+DEFINE FIELD IF NOT EXISTS overflow ON soul TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS overflow.id ON soul TYPE string;
+DEFINE FIELD IF NOT EXISTS overflow.text ON soul TYPE string ASSERT string::len($value) <= 400;
+DEFINE FIELD IF NOT EXISTS overflow.evidence ON soul TYPE array<string>;
+DEFINE FIELD IF NOT EXISTS overflow.work_id ON soul TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS overflow.created_at ON soul TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS consolidation ON soul TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS consolidation.state ON soul TYPE string ASSERT $value IN ['idle', 'pending'];
+DEFINE FIELD IF NOT EXISTS consolidation.mode ON soul TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS consolidation.failures ON soul TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS consolidation.next_attempt_after ON soul TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS consolidation.last_error ON soul TYPE option<string>;
+-- Replaces updated_at as the "experience already considered" watermark.
+DEFINE FIELD IF NOT EXISTS experience_watermark ON soul TYPE option<datetime>;
+
+-- Soul history: every accepted / rejected update and every version of the
+-- body, for forensics and content rollback. Never embedded, never searched.
+-- Retention (maintenance.ts pruneSoulHistory, through the gcHardDelete
+-- keystone): pinned rows forever, otherwise the newest 300.
+-- kind: 'migration_refused' = a migration commit refused because the
+-- snapshot went stale; 'pre_remigration' = the v2 body and entries pinned by
+-- migrate-soul-v2.mjs before a re-migration after a rollback. OVERWRITE for
+-- the widened list (a superset: existing rows re-validate).
+DEFINE TABLE IF NOT EXISTS soul_history SCHEMAFULL;
+DEFINE FIELD OVERWRITE kind ON soul_history TYPE string
+  ASSERT $value IN ['legacy_original', 'generated', 'entry_accepted', 'entry_rejected', 'consolidated', 'consolidation_rejected', 'migration_refused', 'pre_remigration'];
+DEFINE FIELD IF NOT EXISTS version ON soul_history TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS text ON soul_history TYPE option<string>
+  ASSERT $value = NONE OR string::len($value) <= 10000;
+DEFINE FIELD IF NOT EXISTS sha256 ON soul_history TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS chars ON soul_history TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS work_id ON soul_history TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS evidence ON soul_history TYPE option<array<string>>;
+DEFINE FIELD IF NOT EXISTS errors ON soul_history TYPE option<array<string>>;
+DEFINE FIELD IF NOT EXISTS integration_note ON soul_history TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS omitted ON soul_history TYPE option<array<string>>;
+-- legacy_original only: the untouched pre-v2 soul, as canonical JSON strings
+-- (strings, not objects, so the checksum is over exactly what is stored).
+DEFINE FIELD IF NOT EXISTS legacy_json ON soul_history TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS legacy_core_memory_json ON soul_history TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS legacy_core_memory_ids ON soul_history TYPE option<array<string>>;
+DEFINE FIELD IF NOT EXISTS legacy_render ON soul_history TYPE option<string>;
+-- legacy_original: sha256 of each snapshotted row's text, so the migration
+-- commit can refuse when a row changed after the snapshot.
+DEFINE FIELD IF NOT EXISTS legacy_core_memory_shas ON soul_history TYPE option<array<object>>;
+DEFINE FIELD IF NOT EXISTS legacy_core_memory_shas.*.id ON soul_history TYPE string;
+DEFINE FIELD IF NOT EXISTS legacy_core_memory_shas.*.sha256 ON soul_history TYPE string;
+-- pre_remigration: the entries and staged entry as canonical JSON (the body
+-- is in text).
+DEFINE FIELD IF NOT EXISTS entries_json ON soul_history TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS pinned ON soul_history TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS created_at ON soul_history TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS soul_history_created_idx ON soul_history FIELDS created_at;
+DEFINE INDEX IF NOT EXISTS soul_history_pinned_idx ON soul_history FIELDS pinned;
 
 -- Maturity stage: tracks stage transitions for progress notifications
 DEFINE TABLE IF NOT EXISTS maturity_stage SCHEMALESS;
@@ -844,10 +941,14 @@ DEFINE FIELD IF NOT EXISTS payload ON pending_work TYPE option<object>;
 -- OVERWRITE so the ASSERT lands on existing installs whose field was created
 -- before the enum guard. Without the ASSERT, a typo'd status ("pendng",
 -- "processsing") gets stored silently and the work item never gets picked
--- up by fetch_pending_work — the queue grows zombies. The four-value set
--- mirrors the lifecycle the daemon actually drives: pending → processing
--- → (completed | failed). If new statuses get added in code, update both
--- sides; the ASSERT will reject a CREATE/UPDATE with an unknown value.
+-- up by fetch_pending_work — the queue grows zombies. The set mirrors the
+-- lifecycle the daemon actually drives: pending → processing → committing
+-- → (completed | failed), plus 'parked': an item claimed MAX_WORK_ATTEMPTS
+-- times without a commit (crash, refusal, timeout) is set aside instead of
+-- being retried forever (pending-work.ts). Parked rows are never served and
+-- never deleted; scripts/unpark-work.mjs returns them to the queue. If new
+-- statuses get added in code, update both sides; the ASSERT will reject a
+-- CREATE/UPDATE with an unknown value.
 --
 -- UPGRADE CONTRACT: applying this OVERWRITE on a live DB runs the ASSERT
 -- against every existing pending_work row. Pre-0.7.x installs may carry
@@ -865,7 +966,7 @@ DEFINE FIELD IF NOT EXISTS payload ON pending_work TYPE option<object>;
 -- operator to pre-run predeploy-dedup.mjs (which wedges the daemon in degraded
 -- mode until a human runs it), normalize legacy/out-of-enum/NULL statuses HERE,
 -- before the OVERWRITE+ASSERT below evaluates against existing rows. Any row
--- whose status is not in the five-value enum (or IS NONE) is moved to the safe
+-- whose status is not in the six-value enum (or IS NONE) is moved to the safe
 -- terminal bucket 'failed' — pending_work is the daemon work QUEUE (telemetry-
 -- ish), and 'failed' is a benign terminal state, so NO content is lost (the C2
 -- principle: data-preserving, never a content DELETE). This mirrors the
@@ -878,15 +979,15 @@ DEFINE FIELD IF NOT EXISTS payload ON pending_work TYPE option<object>;
 -- status NOT IN [...] OR status IS NONE` returns 0 across production installs
 -- for two release cycles (same closure horizon as the predeploy script).
 LET $pw_bad_status_count = (SELECT count() FROM pending_work
-  WHERE status NOT IN ['pending', 'processing', 'committing', 'completed', 'failed']
+  WHERE status NOT IN ['pending', 'processing', 'committing', 'completed', 'failed', 'parked']
      OR status IS NONE GROUP ALL)[0].count ?? 0;
 IF $pw_bad_status_count > 0 THEN
   UPDATE pending_work SET status = 'failed'
-    WHERE status NOT IN ['pending', 'processing', 'committing', 'completed', 'failed']
+    WHERE status NOT IN ['pending', 'processing', 'committing', 'completed', 'failed', 'parked']
        OR status IS NONE;
 END;
 DEFINE FIELD OVERWRITE status ON pending_work TYPE string
-  ASSERT $value IN ['pending', 'processing', 'committing', 'completed', 'failed']
+  ASSERT $value IN ['pending', 'processing', 'committing', 'completed', 'failed', 'parked']
   DEFAULT 'pending';
 DEFINE FIELD IF NOT EXISTS priority ON pending_work TYPE int DEFAULT 5;
 DEFINE FIELD IF NOT EXISTS created_at ON pending_work TYPE datetime DEFAULT time::now();
@@ -907,6 +1008,25 @@ DEFINE FIELD IF NOT EXISTS processing_started_at ON pending_work TYPE option<dat
 -- another drainer — the C1 case) is correctly discarded. option<string> so
 -- pre-K41 rows (token IS NONE) coerce cleanly under RETURN AFTER.
 DEFINE FIELD IF NOT EXISTS committing_token ON pending_work TYPE option<string>;
+-- Retry bound. `attempts` counts how many times the item was handed to an
+-- extractor (NONE on rows written before this field = 0). Stale recovery and
+-- the auto-drain's post-exit revert park an item once it reaches the bound
+-- (status 'parked', with parked_at / parked_reason) instead of re-queueing it.
+-- `drain_session` is the auto-drain session the row is bound to while it is
+-- being processed, so a late commit from a finished child cannot complete a
+-- row that has since been re-claimed by someone else.
+DEFINE FIELD IF NOT EXISTS attempts ON pending_work TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS parked_reason ON pending_work TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS parked_at ON pending_work TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS drain_session ON pending_work TYPE option<string>;
+-- Attempts the auto-drain gave back for failures outside the item (non-zero
+-- exit, an API error on the CLI's stderr). Bounded (MAX_DRAIN_REFUNDS) so an
+-- item that itself makes the CLI fail is still parked (final review N1).
+DEFINE FIELD IF NOT EXISTS refunds ON pending_work TYPE option<int>;
+-- When an operator last requeued a parked item (scripts/unpark-work.mjs). The
+-- 7-day purge measures age from it when present, so an item requeued after
+-- sitting parked for a week is not archived before it is drained.
+DEFINE FIELD IF NOT EXISTS requeued_at ON pending_work TYPE option<datetime>;
 -- v0.7.95 append-only: pending_work formerly DELETE'd dupes + 7d-stale rows;
 -- now soft-archived via active=false + archived_at + archive_reason. Readers
 -- (fetch_pending_work, status_breakdown) filter `(active = true OR active IS NONE)`.
@@ -1091,6 +1211,28 @@ DEFINE FIELD OVERWRITE superseded_by ON concept TYPE option<record>;
 -- 441); archive_reason annotates why a concept was marked inactive.
 DEFINE FIELD IF NOT EXISTS archive_reason ON concept TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS embedding_target_truncated ON concept TYPE option<bool>;
+
+-- ============================================================
+-- PROJECT IDENTITY + PROJECT SCOPE INDEXES
+-- ============================================================
+-- A project is identified by root_key = sha256 of the normalised real path of
+-- its git top-level (or cwd) — engine/project-identity.ts. `name` stays for
+-- display only. Legacy rows have root_key NONE and are claimed on first use.
+-- root_key is deliberately NOT UNIQUE: an index build that existing rows could
+-- violate would fail schema apply and wedge boot; uniqueness is enforced by the
+-- resolver (serialised per key, oldest row wins).
+DEFINE FIELD IF NOT EXISTS root_key ON project TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS root_path ON project TYPE option<string>;
+DEFINE INDEX IF NOT EXISTS project_root_key_idx ON project FIELDS root_key;
+DEFINE INDEX IF NOT EXISTS project_name_idx ON project FIELDS name;
+-- Non-unique project_id indexes for the project-scoped reads (previous-session
+-- lookup, handoff lookup, scoped retrieval). project_id is not declared on these
+-- SCHEMALESS tables (stored values predate any type), and indexing an
+-- undeclared field is fine — absent reads as NONE.
+DEFINE INDEX IF NOT EXISTS turn_project_idx ON turn FIELDS project_id;
+DEFINE INDEX IF NOT EXISTS session_project_idx ON session FIELDS project_id;
+DEFINE INDEX IF NOT EXISTS memory_project_idx ON memory FIELDS project_id;
+DEFINE INDEX IF NOT EXISTS concept_project_idx ON concept FIELDS project_id;
 
 -- ============================================================
 -- ARTIFACT DEDUP SEAL (defense in depth)

@@ -91,7 +91,9 @@ describe("K41 — commit CAS is idempotent across one withRetry re-fire", () => 
 
   it("WHERE accepts a row already in 'committing' carrying THIS token (own-retry win)", () => {
     // The own-CAS-succeeded-but-response-lost case must NOT be discarded.
-    expect(fn).toMatch(/status = "processing" OR \(status = "committing" AND committing_token = \$tok\)/);
+    // 2026-12 (rev-b finding 7): the unbound branch also requires
+    // drain_session IS NONE on the "processing" side.
+    expect(fn).toMatch(/\(status = "processing" AND drain_session IS NONE\) OR \(status = "committing" AND committing_token = \$tok\)/);
   });
 
   it("schema declares committing_token as option<string>", () => {

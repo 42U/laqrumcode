@@ -1,9 +1,10 @@
 /**
  * H1 — single-generation log rotation, called at OPEN time (not per-write).
  *
- * daemon.log (daemon-spawn.ts) and auto-drain.log (auto-drain.ts) are opened
- * with O_APPEND and inherited by long-lived detached children, so they grow
- * FOREVER on the common single-host install that never restarts for weeks.
+ * daemon.log (daemon-spawn.ts) and auto-drain.log / auto-drain.stderr.log
+ * (auto-drain.ts) are opened with O_APPEND and inherited by long-lived
+ * detached children, so they grow FOREVER on the common single-host install
+ * that never restarts for weeks.
  * Nothing pruned them — only this comment's predecessor (the historical TODO
  * that lived here) acknowledged the gap.
  *
@@ -29,6 +30,24 @@
  */
 export declare const LOG_ROTATE_CAP_BYTES: number;
 export declare function rotateLogIfOversized(path: string, capBytes?: number): boolean;
+/**
+ * In-process trim of a log the CURRENT process writes through an inherited fd
+ * (the daemon's stdout/stderr are daemon.log, opened O_APPEND by whoever
+ * spawned it). rotateLogIfOversized only runs at spawn, so a daemon that stays
+ * up for weeks grew daemon.log without limit. Called periodically by the
+ * daemon.
+ *
+ * Copy-then-truncate, not rename: renaming would leave this process appending
+ * to the renamed file forever. Because every writer has the file open with
+ * O_APPEND, writes after the truncate land at the new end — no hole, no
+ * overwrite. The fd must be the SAME file as `path` (device + inode): a daemon
+ * started with stdout on a terminal, a pipe, or some other file is never
+ * touched. Bytes written between the copy and the truncate are lost — at most
+ * one check interval's worth on a log that is already over the cap.
+ *
+ * Returns true if it trimmed. Never throws.
+ */
+export declare function trimInheritedLogIfOversized(path: string, capBytes?: number, fd?: number): boolean;
 export declare const log: {
     error: (...args: unknown[]) => void;
     warn: (...args: unknown[]) => void;

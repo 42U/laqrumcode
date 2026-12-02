@@ -8,6 +8,7 @@ import type { AgentMessage } from "./types.js";
 import type { SurrealStore, VectorSearchResult, CoreMemoryEntry } from "./surreal.js";
 import type { EmbeddingService } from "./embeddings.js";
 import type { SessionState } from "./state.js";
+import { renderStoredText } from "./sanitize.js";
 import type { LlamaRankingContext } from "node-llama-cpp";
 import type { ResourceProfile } from "./resource-tier.js";
 /** @internal test helper — reset breaker + queue state between cases. */
@@ -72,7 +73,9 @@ export declare function rerankResults<T extends {
     finalScore: number;
     crossScore?: number;
     band?: SalienceBand;
-}>(deduped: T[], queryText: string): Promise<T[]>;
+}>(deduped: T[], queryText: string, opts?: {
+    deadlineAt?: number;
+}): Promise<T[]>;
 /** @internal Exported for testing. */
 export interface Budgets {
     conversation: number;
@@ -108,20 +111,49 @@ export declare function deduplicateResults(ranked: ScoredResult[]): ScoredResult
 export declare function mmrReorder(ranked: ScoredResult[], lambda?: number): ScoredResult[];
 /** Context window assumed when a caller does not supply one. @internal */
 export declare const DEFAULT_CONTEXT_WINDOW = 200000;
+/** Write-time cap on the owner's tier-0 rules (core_memory add/update refuse
+ *  past it — R4: rules outgrowing what can be delivered are refused when
+ *  written, not dropped when rendered). Soul/persona rows are not rules and
+ *  are never counted. */
+export declare const TIER0_ADMISSION_CAP = 60000;
+/** Read-time ceiling: nothing below it is ever dropped. The 10K gap above the
+ *  admission cap absorbs rows that bypass admission (cognitive-bootstrap,
+ *  hooks/profile). LAQRUMCODE_TIER0_BUDGET_CHARS may lower it, never raise it:
+ *  the ceiling is what the hook capacity invariant (hook-parts.ts) reserves. */
+export declare const TIER0_RENDER_CEILING = 70000;
+/** Default (= maximum) tier-0 render budget. Kept under its old name for the
+ *  callers that import it. */
+export declare const DEFAULT_TIER0_BUDGET_CHARS = 70000;
+/** Tier-1 (session-pinned) render budget and ceiling; tier-1 writes are now
+ *  admitted against it too. Override downward with LAQRUMCODE_TIER1_BUDGET_CHARS. */
+export declare const TIER1_RENDER_CEILING = 20000;
+export declare const DEFAULT_TIER1_BUDGET_CHARS = 20000;
+/** The legacy (pre-migration) soul rows are rendered after the rules within
+ *  what tier 0 as a whole could hold before the v2 soul existed, so until the
+ *  owner migrates, the soul they see is exactly the one they saw — but it can
+ *  never push a rule out. Gone once the migration is committed. */
+export declare const LEGACY_SOUL_TIER0_TOTAL = 120000;
 /** @internal Exported so the core_memory tool can check admission against the
- * same budget the renderer actually enforces, instead of a separate entry count. */
-export declare function getTier0BudgetChars(budgets: Budgets): number;
+ * same budget the renderer actually enforces. The `budgets` argument is kept
+ * for callers that still pass it; the directive budgets are no longer a slice
+ * of the retrieval window — they are sized to hold the directives. */
+export declare function getTier0BudgetChars(_budgets?: Budgets): number;
 /** @internal */
-export declare function getTier1BudgetChars(budgets: Budgets): number;
+export declare function getTier1BudgetChars(_budgets?: Budgets): number;
+/** The tier-0 write-time cap actually in force: never above what renders. */
+export declare function getTier0AdmissionCap(): number;
+/** Whether a core_memory row belongs to the legacy soul (not a rule). */
+export declare function isSoulDirectiveRow(e: Pick<CoreMemoryEntry, "category">): boolean;
 export interface CoreBudgetResult {
     kept: CoreMemoryEntry[];
-    /** Entries dropped wholesale because the budget was exhausted. */
+    /** Entries omitted WHOLE because the budget was exhausted. */
     dropped: {
         id: string;
         priority: number;
         chars: number;
     }[];
-    /** Entries that were injected but cut short by the per-item cap. */
+    /** Always empty since 2026-09-24 — entries are never truncated. Kept in the
+     *  result shape so existing callers that read it keep compiling. */
     truncated: {
         id: string;
         priority: number;
@@ -133,14 +165,71 @@ export interface CoreBudgetResult {
 }
 /**
  * Fit core-memory entries into a character budget, in the priority-DESC order
- * the store returns them.
- *
- * Returns what it had to drop and truncate rather than discarding that
- * silently. A directive that stops being injected, or is cut off mid-sentence,
- * is indistinguishable to the model from a directive that was never written,
- * so the loss has to be observable to somebody.
+ * the store returns them. Entries are admitted whole or not at all; nothing is
+ * shortened. Returns what it had to omit rather than discarding it silently —
+ * a directive that stops being injected is indistinguishable to the model from
+ * one that was never written, so the loss has to be observable.
  */
 export declare function applyCoreBudgetVerbose(entries: CoreMemoryEntry[], budgetChars: number): CoreBudgetResult;
+/**
+ * Render one tier as a tagged block: entries grouped by category, verbatim,
+ * followed by a BUDGET NOTICE naming every omitted entry when the tier did not
+ * fit. `tag` is the semantic XML tag the prompt templates tell the model to
+ * look for: `active_directives` for tier 0, `session_directives` for tier 1.
+ * @internal Exported for tests.
+ */
+export declare function renderTierBlock(tag: string, fit: CoreBudgetResult, allEntries: CoreMemoryEntry[]): string;
+/** How often (in user prompts) the full directive blocks are re-injected even
+ *  when nothing changed, so a long session never drifts far from a fresh copy.
+ *  0 = only when needed (first prompt, after compaction, after a core_memory
+ *  change); 1 = every prompt. Override with LAQRUMCODE_DIRECTIVES_REFRESH_TURNS. */
+export declare const DEFAULT_DIRECTIVES_REFRESH_TURNS = 10;
+export declare function resolveDirectivesRefreshTurns(env?: NodeJS.ProcessEnv): number;
+/**
+ * Decide whether this prompt gets the FULL directive blocks or the one-line
+ * reminder. Full delivery is due when either tier has not been delivered in
+ * this context window yet (first prompt; after PostCompact clears
+ * injectedSections; after a core_memory add/update/deactivate invalidates its
+ * tier) or when the refresh interval has elapsed. @internal
+ */
+export declare function directivesDue(session: SessionState, refreshTurns?: number): boolean;
+/**
+ * Build the directive section prepended to EVERY turn's injection, ahead of
+ * <recalled_memory>: the graph pillar ids, then either the full tagged blocks
+ * (verbatim rules, budget notice if over) or a one-line reminder pointing at
+ * the copy already in context. A full delivery marks both tiers injected and
+ * stamps the prompt sequence so the refresh interval can be measured. Until
+ * 2026-09-24 this section carried the tier-0 rules under a plain "CORE
+ * DIRECTIVES" heading every turn and pre-marked the tier injected, so the
+ * <active_directives> tag the prompt templates name was never emitted at all.
+ * @internal Exported for tests.
+ */
+export declare function buildDirectivesSection(session: SessionState, tier0: CoreMemoryEntry[] | null, tier1: CoreMemoryEntry[] | null, mode: "full" | "reminder", refreshTurns?: number, 
+/** "legacy": the pre-migration soul rows are still the live soul and are
+ *  rendered after the rules (never competing with them). "v2": the soul is
+ *  in <self_knowledge>; soul/persona rows never reach this block even if
+ *  something reactivates one. */
+soulMode?: "legacy" | "v2"): string | undefined;
+/** Whether the <self_knowledge> block goes out this prompt: not yet in this
+ *  context window (first prompt; PostCompact clears the flag), or the
+ *  optional periodic refresh (LAQRUMCODE_SOUL_REFRESH_TURNS, default 0 = off:
+ *  the soul is non-binding, so one copy per window is enough). @internal */
+export declare function selfKnowledgeDue(session: SessionState, refreshTurns?: number): boolean;
+/** The v2 soul as a <self_knowledge> block when due (R5: once per window, its
+ *  own clearly non-binding section, after the directives). @internal */
+export declare function buildSelfKnowledgeSection(session: SessionState, store: SurrealStore, refreshTurns?: number): Promise<string | undefined>;
+/**
+ * The one render step for a recalled item's stored text: strip structural
+ * tags, neutralize speaker labels inside the text, indent continuation lines
+ * under the item, and — for turns — prefix the speaker label taken from the
+ * `role` field. The label is added AFTER neutralizing, so it is the only live
+ * label on the item. Exported for the regression test.
+ */
+export declare function renderRecalledText(n: Pick<ScoredResult, "text" | "table" | "role">): string;
+/** Stored text made inert for a flat listing — now defined in sanitize.ts and
+ *  shared by every renderer of stored text (reflections, skills,
+ *  get_skill_body, the compaction summary); re-exported here for callers. */
+export { renderStoredText };
 export interface GraphTransformParams {
     messages: AgentMessage[];
     session: SessionState;

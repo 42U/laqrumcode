@@ -38,23 +38,45 @@ describe("drain spawn completeness invariant (v0.7.91)", () => {
 
   it("every spawn() call passes --plugin-dir", () => {
     const violations: Array<{ line: number; window: string }> = [];
+    let callSites = 0;
 
     for (let i = 0; i < lines.length; i++) {
       // Match `spawn(` that's a statement (not the import line and not a
       // method call like `child.spawn(`). The actual child-spawn calls in
       // this file are `const child = spawn(` or just `spawn(`.
-      if (!/^\s*(?:const\s+\w+\s*=\s*)?spawn\s*\(/.test(lines[i])) continue;
+      // 6a: the drain child is launched through the `drainSpawn` indirection
+      // (tests substitute a stand-in process), assigned to a `let child`
+      // declared above — so `child = drainSpawn(` is a claude spawn too.
+      if (!/^\s*(?:const\s+\w+\s*=\s*|\w+\s*=\s*)?(?:spawn|drainSpawn)\s*\(/.test(lines[i])) continue;
       // Skip the `function spawn(` definition if it ever appears (it doesn't here).
       if (/^\s*function\s+spawn\s*\(/.test(lines[i])) continue;
 
+      callSites++;
       // Slurp this line + next 30 lines as the call window.
       const window = lines.slice(i, Math.min(i + 30, lines.length)).join("\n");
 
-      if (!window.includes('"--plugin-dir"') && !window.includes("'--plugin-dir'")) {
+      const inline = window.includes('"--plugin-dir"') || window.includes("'--plugin-dir'");
+      // Since the 2026-11-30 audit the argv is produced by buildDrainArgs() (so
+      // the exact launch line is unit-testable). A spawn that takes its argv
+      // from that builder satisfies the invariant iff the BUILDER emits
+      // --plugin-dir fed from its pluginDir input, and the call site passes
+      // the module-level PLUGIN_DIR as that input.
+      let viaBuilder = false;
+      // The builder call may sit just above the spawn (the argv is computed
+      // first so it can be quoted for cmd.exe on win32), so look there too.
+      const around = lines.slice(Math.max(0, i - 15), Math.min(i + 30, lines.length)).join("\n");
+      if (around.includes("buildDrainArgs(") && /\bdrainArgs\b/.test(window)) {
+        const fnStart = lines.findIndex(l => /^\s*export\s+function\s+buildDrainArgs\s*\(/.test(l));
+        const fnBody = fnStart >= 0 ? lines.slice(fnStart, Math.min(fnStart + 40, lines.length)).join("\n") : "";
+        viaBuilder = /"--plugin-dir",\s*o\.pluginDir/.test(fnBody) && /pluginDir:\s*PLUGIN_DIR/.test(around);
+      }
+      if (!inline && !viaBuilder) {
         violations.push({ line: i + 1, window: window.slice(0, 400) });
       }
     }
 
+    // The check must actually see the drain launch, or it proves nothing.
+    expect(callSites, "no drain spawn call site found — the lint pattern is stale").toBeGreaterThanOrEqual(1);
     if (violations.length > 0) {
       const details = violations.map(v =>
         `  src/daemon/auto-drain.ts:${v.line}\n${v.window.split(/\r?\n/).map(l => "    " + l).join("\n")}`

@@ -13,6 +13,12 @@
 import { statSync } from "node:fs";
 import { swallow } from "../engine/errors.js";
 import { probeEmbeddingService } from "../engine/embeddings.js";
+import { getSupervisorStatus } from "../engine/bootstrap.js";
+import { MAX_WORK_ATTEMPTS } from "../engine/work-queue.js";
+import { readSoulState, isSoulLive, soulConsolidationStalled, SOUL_STALL_FAILURES, SOUL_WORK_TYPES, SOUL_DIRECTIVE_CATEGORIES, SOUL_RESNAPSHOT_HINT } from "../engine/soul-v2.js";
+import { TIER0_ADMISSION_CAP, isSoulDirectiveRow } from "../engine/graph-context.js";
+import { autoDrainHandlesQueue } from "../daemon/auto-drain.js";
+import { pendingWorkDrainSuggestion } from "../engine/observability.js";
 // v0.7.96 W2-6 dist-drift detection. The running daemon loads dist/ files at
 // startup and keeps them in memory. After `npm run build` lands a new
 // dist/, the daemon STILL runs the old code until restarted. The v0.7.96
@@ -29,6 +35,85 @@ try {
     }
 }
 catch { /* startup-time stat may fail in test contexts; drift detection silently disabled */ }
+/**
+ * Soul v2 state (engine/soul-v2.ts). Every soul failure mode is a freeze —
+ * the previous soul stays and nothing is lost — so the point of these lines is
+ * that a freeze is never silent.
+ */
+async function soulDiagnostics(state) {
+    const out = [];
+    try {
+        const soul = await readSoulState(state.store);
+        if (!soul)
+            return out;
+        if (soul.migrationState === "snapshot_stale") {
+            // Review finding 4: a commit was refused because a snapshotted legacy
+            // row changed after the snapshot. Never resolves on its own.
+            out.push({
+                severity: "warn", area: "soul",
+                message: "soul migration REFUSED: a legacy soul row changed after the migration snapshot, so its new content " +
+                    `was never consolidated. Nothing was archived and the legacy soul is still the live one. ${SOUL_RESNAPSHOT_HINT} ` +
+                    `(details: \`node scripts/migrate-soul-v2.mjs --status\`, soul_history kind 'migration_refused').` +
+                    (soul.consolidation?.last_error ? ` Last: ${soul.consolidation.last_error}` : ""),
+            });
+        }
+        else if (soul.format !== 2 || soul.migrationState === "rolled_back") {
+            out.push({
+                severity: "info", area: "soul",
+                message: "soul is in the legacy format: it is rendered as before but no longer evolves. Migrate it with " +
+                    "`node scripts/migrate-soul-v2.mjs` (dry run), then `--commit`.",
+            });
+        }
+        else if (soul.migrationState === "pending") {
+            out.push({
+                severity: "warn", area: "soul",
+                message: "soul migration is pending: the legacy soul stays in use until an opus extractor consolidates it " +
+                    "(soul_consolidate). Check that auto-drain is running.",
+            });
+        }
+        if (soulConsolidationStalled(soul)) {
+            out.push({
+                severity: "warn", area: "soul",
+                message: `soul consolidation stalled after ${soul.consolidation?.failures ?? SOUL_STALL_FAILURES} failures ` +
+                    `(last: ${soul.consolidation?.last_error ?? "unknown"}). The soul is frozen (unchanged, nothing lost); ` +
+                    "inspect soul_history, then retry with `node scripts/migrate-soul-v2.mjs --retry --commit`.",
+            });
+        }
+        else if (soul.consolidation?.state === "pending") {
+            out.push({
+                severity: "info", area: "soul",
+                message: `soul consolidation pending (${soul.consolidation.mode ?? "normal"}, ${soul.consolidation.failures ?? 0} failure(s) so far` +
+                    (soul.consolidation.next_attempt_after ? `, next attempt after ${soul.consolidation.next_attempt_after}` : "") + ").",
+            });
+        }
+        if (isSoulLive(soul)) {
+            // Soul/persona rows active beside the live v2 soul are never rendered
+            // (graph-context filters them from both tiers): e.g. one created after
+            // the migration snapshot. Say so rather than hide them silently.
+            const hidden = await state.store.queryFirst(`SELECT count() AS n FROM core_memory WHERE category IN $cats AND (active = true OR active IS NONE) GROUP ALL`, { cats: [...SOUL_DIRECTIVE_CATEGORIES] });
+            const n = Number(hidden[0]?.n ?? 0);
+            if (n > 0) {
+                out.push({
+                    severity: "info", area: "soul",
+                    message: `${n} active soul/persona core_memory row(s) are not rendered: the v2 soul (<self_knowledge>) replaced them. ` +
+                        "If one holds something you want kept, move it into a rule or deactivate it (`core_memory list`).",
+                });
+            }
+        }
+        const pendingSoul = await state.store.queryFirst(`SELECT count() AS n FROM pending_work WHERE status = "pending" AND (active = true OR active IS NONE) AND work_type IN $t GROUP ALL`, { t: [...SOUL_WORK_TYPES] }).catch(() => []);
+        if ((pendingSoul[0]?.n ?? 0) > 0 && !autoDrainHandlesQueue()) {
+            out.push({
+                severity: "warn", area: "soul",
+                message: "soul work is queued but only an opus extractor launched by auto-drain may run it, and auto-drain is " +
+                    "not running here (LAQRUMCODE_AUTO_DRAIN=0, or no claude binary). The soul is frozen until it is.",
+            });
+        }
+    }
+    catch (e) {
+        swallow("memoryHealth:soul", e);
+    }
+    return out;
+}
 async function probeEmbeddings(embeddings) {
     const probed = await probeEmbeddingService(embeddings);
     // memory-health omits the detail field on the "ok" path. Mapping `message`
@@ -51,6 +136,23 @@ async function countRow(state, sql) {
         swallow("memoryHealth:count", e);
         return null;
     }
+}
+/** The managed-SurrealDB supervisor's degraded flag, from in-memory state: when
+ *  the DB child is crash-looping, the maintenance_runs row that would normally
+ *  turn this report RED cannot be written, so it is reported directly. */
+function supervisorDiagnostic() {
+    const st = getSupervisorStatus();
+    if (!st.degraded)
+        return null;
+    const since = st.degradedSince != null ? new Date(st.degradedSince).toISOString() : "unknown";
+    const next = st.nextRetryAt != null ? new Date(st.nextRetryAt).toISOString() : "in progress";
+    return {
+        severity: "error",
+        area: "surreal_supervisor",
+        message: `managed SurrealDB is DEGRADED since ${since}: it crash-looped and fast respawning stopped ` +
+            `(last: ${st.lastReason || "unknown"}). Slow retries so far: ${st.slowRetries}; next attempt: ${next}. ` +
+            `The data dir has not been modified.`,
+    };
 }
 export async function handleMemoryHealth(state, _session, _args) {
     const diagnostics = [];
@@ -89,6 +191,7 @@ export async function handleMemoryHealth(state, _session, _args) {
             },
             diagnostics: [
                 { severity: "error", area: "connection", message: "SurrealDB store is not available." },
+                ...[supervisorDiagnostic()].filter((d) => d !== null),
             ],
         };
         return { content: [{ type: "text", text: JSON.stringify(report, null, 2) }] };
@@ -300,8 +403,36 @@ export async function handleMemoryHealth(state, _session, _args) {
     if (pending_work_count !== null && pending_work_count > 50) {
         diagnostics.push({
             severity: "warn", area: "pending_work",
-            message: `${pending_work_count} items in pending_work queue — subagent drainer may be slow`,
+            message: `${pending_work_count} items in pending_work queue — the drainer may be slow. ${pendingWorkDrainSuggestion(autoDrainHandlesQueue())}`,
         });
+    }
+    // 6b retry bound: items set aside after MAX_WORK_ATTEMPTS failed attempts
+    // are kept but never retried on their own — an operator has to look.
+    const parked = await countRow(state, "SELECT count() AS n FROM pending_work WHERE status = 'parked' AND (active = true OR active IS NONE) GROUP ALL");
+    if (parked !== null && parked > 0) {
+        diagnostics.push({
+            severity: "warn", area: "pending_work_parked",
+            message: `${parked} pending_work item${parked === 1 ? " is" : "s are"} PARKED: claimed ${MAX_WORK_ATTEMPTS} times without a commit (extractor crash, refusal or timeout), so ${parked === 1 ? "it is" : "they are"} no longer retried. Inspect, requeue or dismiss with: node scripts/unpark-work.mjs`,
+        });
+    }
+    diagnostics.push(...await soulDiagnostics(state));
+    // R4: the owner's tier-0 rules are admitted only up to TIER0_ADMISSION_CAP;
+    // being over it is only possible through writers that bypass admission
+    // (bootstrap seeding) or an env change, and means the margin to the render
+    // ceiling is being eaten.
+    try {
+        const t0 = await state.store.queryFirst(`SELECT text, category FROM core_memory WHERE active = true AND tier = 0`);
+        const rulesChars = t0.filter((r) => !isSoulDirectiveRow({ category: String(r.category ?? "") }))
+            .reduce((n, r) => n + String(r.text ?? "").length, 0);
+        if (rulesChars > TIER0_ADMISSION_CAP) {
+            diagnostics.push({
+                severity: "warn", area: "tier0_rules",
+                message: `active tier-0 rules total ${rulesChars} chars, over the ${TIER0_ADMISSION_CAP}-char admission cap (rows written around core_memory, or an env change). New rules are refused until it is below the cap; shorten or deactivate entries (core_memory list).`,
+            });
+        }
+    }
+    catch (e) {
+        swallow("memoryHealth:tier0", e);
     }
     // null < 100 would coerce to 0 < 100 = true and fire this spuriously on a
     // failed count — require both probes to have actually succeeded.
@@ -333,8 +464,18 @@ export async function handleMemoryHealth(state, _session, _args) {
             if (!latestByJob.has(r.job))
                 latestByJob.set(r.job, r); // first = newest (DESC)
         }
-        // Any job whose newest run errored → RED.
+        // Any job whose newest run errored → RED. 'partial' (the job completed
+        // but left rows for the owner to review, e.g. redactStoredSecrets_v1) →
+        // YELLOW: nothing is broken, but someone should look.
         for (const [job, row] of latestByJob) {
+            if ((row.status ?? "ok") === "partial") {
+                diagnostics.push({
+                    severity: "warn",
+                    area: "maintenance",
+                    message: `maintenance job "${job}" finished with rows left for review or retry (status 'partial'): ${row.error ?? "(no detail recorded)"}`,
+                });
+                continue;
+            }
             if ((row.status ?? "ok") === "error") {
                 diagnostics.push({
                     severity: "error",
@@ -411,6 +552,9 @@ export async function handleMemoryHealth(state, _session, _args) {
             swallow("memoryHealth:distMtime", e);
         }
     }
+    const supDiag = supervisorDiagnostic();
+    if (supDiag)
+        diagnostics.push(supDiag);
     // Overall status.
     let status = "green";
     if (diagnostics.some(d => d.severity === "error"))

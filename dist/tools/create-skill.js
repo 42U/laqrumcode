@@ -16,6 +16,11 @@
  * supersede or update directly for changes to an existing skill.
  */
 import { commitKnowledge } from "../engine/commit.js";
+import { isSeedName, isSeedForkName, seedForkRefusal } from "../engine/seed-skills.js";
+/** Skill names are slash-command identifiers. Shared with the causal_graduate
+ *  commit (pending-work.ts validateGraduationResult), so a synthesized skill is
+ *  named by the same rule as a hand-made one. */
+export const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
 export async function handleCreateSkill(state, session, args) {
     const name = typeof args.name === "string" ? args.name.trim() : "";
     const description = typeof args.description === "string" ? args.description.trim() : "";
@@ -30,6 +35,17 @@ export async function handleCreateSkill(state, session, args) {
     if (!body || body.trim().length < 20) {
         return errText("Error: `body` is required and must be at least 20 characters of markdown body.");
     }
+    // Names are slash-command identifiers: plain kebab-case only, so no Unicode
+    // or separator variant can look like a shipped skill's name.
+    if (!SKILL_NAME_RE.test(name)) {
+        return errText("Error: `name` must be kebab-case: lowercase letters, digits and hyphens, 2-64 characters, starting with a letter or digit.");
+    }
+    if (isSeedName(name)) {
+        return errText(`Error: "${name}" is the name of a skill shipped with laqrumcode and cannot be created or replaced. ` +
+            `Use another name (for example "my-${name}").`);
+    }
+    if (isSeedForkName(name))
+        return errText(`Error: ${seedForkRefusal(name)}`);
     const steps = Array.isArray(stepsArg) ? stepsArg : [];
     const existing = await state.store.queryFirst(`SELECT id FROM skill WHERE name = $name LIMIT 1`, { name });
     if (existing.length > 0) {
@@ -54,6 +70,9 @@ export async function handleCreateSkill(state, session, args) {
         source: "create_skill_tool",
         embeddingText: `${name}: ${description}\n\n${body}`,
         sessionId: session.sessionId,
+        // Record the authoring project (finding F2). Skills are still retrieved
+        // across projects; this only stops the row from being project-less.
+        projectId: session.projectId || undefined,
     });
     return {
         content: [{

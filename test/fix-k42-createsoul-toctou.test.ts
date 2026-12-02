@@ -18,12 +18,9 @@
 import { describe, it, expect, vi } from "vitest";
 import { createSoul } from "../src/engine/soul.js";
 
-const emptyDoc = {
-  working_style: [],
-  emotional_dimensions: [],
-  self_observations: [],
-  earned_values: [],
-} as any;
+// Soul v2: createSoul takes the validated body (a string), not the legacy
+// four-section document. The K42 semantics are unchanged.
+const emptyDoc = "I verify before acting and I keep my changes small.";
 
 describe("K42: createSoul TOCTOU idempotency", () => {
   it("resolves 'exists' (not throw) when CREATE loses the race but the soul exists", async () => {
@@ -73,6 +70,8 @@ describe("K42: createSoul TOCTOU idempotency", () => {
       queryExec: vi.fn(async () => {}),
     };
     await expect(createSoul(emptyDoc, store as any)).resolves.toBe("created");
-    expect(store.queryExec).toHaveBeenCalledOnce();
+    // One CREATE of the soul (the second queryExec is its pinned soul_history row).
+    const creates = store.queryExec.mock.calls.filter((c: unknown[]) => String(c[0]).includes("CREATE soul:laqrumbrain"));
+    expect(creates).toHaveLength(1);
   });
 });

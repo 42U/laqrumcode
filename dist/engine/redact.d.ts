@@ -24,9 +24,20 @@ export declare function redactSecrets(text: string, patterns?: RegExp[]): string
 /** Does any string leaf change under redaction? Cheap pre-check for callers
  *  that want to log when a redaction actually fired. */
 export declare function containsSecret(text: string, patterns?: RegExp[]): boolean;
-/** Should this project's content be skipped entirely (never stored)? Matches by
- *  exact id or substring so either the project id or a human name can be listed. */
-export declare function isIgnoredProject(projectId: string | undefined, cfg: PrivacyConfig): boolean;
+/** Should this project's content be skipped entirely (never stored)?
+ *
+ *  An `ignore_projects` entry matches the project's NAME (the session's
+ *  directory name), its full working directory, or its record id — exactly, or
+ *  as a whole path segment. The previous check compared entries only against
+ *  the record id (`project:<random>`), which never contains the name, so a
+ *  documented entry like "client-x-confidential" matched nothing and the
+ *  project was stored anyway; and it used substring matching, so a short entry
+ *  could match every id. */
+export declare function isIgnoredProject(project: string | undefined | {
+    id?: string;
+    name?: string;
+    cwd?: string;
+}, cfg: PrivacyConfig): boolean;
 /** Does an artifact path match an ignore_paths fragment? */
 export declare function isIgnoredPath(path: string | undefined, cfg: PrivacyConfig): boolean;
 /** Test-only: clear the module cache so a freshly-written privacy.json is read. */

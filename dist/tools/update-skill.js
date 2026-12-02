@@ -17,21 +17,65 @@
  * `name` identifies the skill and is NOT mutable here — renaming a skill has
  * slash-command implications and is out of scope. At least one mutable field
  * (body, description, steps, preconditions, postconditions) must be provided.
+ *
+ * Shipped (seed) skill names are refused (any spelling normSkillName folds),
+ * as are reconcile forks of them (a "<shipped>-local[-N]" name, or a row with
+ * forked_from_seed), and the target must be the single active row with that
+ * name.
  */
 import { swallow } from "../engine/errors.js";
 import { assertRecordId } from "../engine/surreal.js";
-export async function handleUpdateSkill(state, _session, args) {
+import { isSeedName, isSeedForkName, normSkillName, seedForkRefusal } from "../engine/seed-skills.js";
+import { identifierFields, redactDeep, redactForWrite, WriteGuardLimitError } from "../engine/write-guard.js";
+export async function handleUpdateSkill(state, _session, rawArgs) {
+    // Store backstop (write-guard.ts): the dispatcher already redacted these
+    // arguments; redact again so a direct caller cannot write a secret either.
+    // The embedding below is computed from the redacted values, so no vector
+    // of the unredacted text is ever stored. `name` is an identifier: never
+    // rewritten (a secret-shaped name is refused, not renamed).
+    let args;
+    try {
+        args = redactDeep(rawArgs ?? {}, undefined, { identifiers: identifierFields("update_skill") }).value;
+    }
+    catch (e) {
+        if (e instanceof WriteGuardLimitError)
+            return text(`Error: ${e.message}.`);
+        throw e;
+    }
     const name = typeof args.name === "string" ? args.name.trim() : "";
     if (!name)
         return text("Error: `name` is required to identify the skill to update.");
     const { store, embeddings } = state;
     if (!store.isAvailable())
         return text("Error: database unavailable. Cannot update skill.");
-    const existing = await store.queryFirst(`SELECT id, description, body FROM skill WHERE name = $name LIMIT 1`, { name });
+    // Shipped skills are not editable through the DB: their body is served from
+    // the plugin's seed file (seed-skills.ts), and a model that could rewrite
+    // the release or backup procedure here would steer every later session.
+    if (isSeedName(name)) {
+        return text(`Error: "${name}" is a skill shipped with laqrumcode and cannot be edited. ` +
+            `Create your own version with create_skill under another name (for example "my-${normSkillName(name)}").`);
+    }
+    // Nor are reconcile forks of shipped skills (by name shape, and by the
+    // row's forked_from_seed below): they are preserved copies.
+    if (isSeedForkName(name))
+        return text(`Error: ${seedForkRefusal(name)}`);
+    // Deterministic target: active rows only, newest first. skill.name has no
+    // UNIQUE index; with two active rows of this name, editing "one of them"
+    // would be a guess, so refuse and say which ids collide.
+    const existing = await store.queryFirst(`SELECT id, description, body, forked_from_seed, created_at FROM skill
+       WHERE name = $name AND (active = true OR active IS NONE)
+       ORDER BY created_at DESC LIMIT 5`, { name });
     if (existing.length === 0) {
-        return text(`Error: no skill named "${name}" exists. Use create_skill to author a new one.`);
+        return text(`Error: no active skill named "${name}" exists. Use create_skill to author a new one.`);
+    }
+    if (existing.length > 1) {
+        return text(`Error: ${existing.length} active skills are named "${name}" (${existing.map((r) => String(r.id)).join(", ")}); ` +
+            `refusing to guess which one to edit. Deactivate the duplicates first.`);
     }
     const cur = existing[0];
+    if (typeof cur.forked_from_seed === "string" && cur.forked_from_seed.length > 0) {
+        return text(`Error: ${seedForkRefusal(name)}`);
+    }
     // Build the SET clause from a FIXED whitelist of field names (no user input
     // in the clause strings — values are bound as params), tracking the final
     // description/body needed to recompute the embedding.
@@ -80,7 +124,9 @@ export async function handleUpdateSkill(state, _session, args) {
     let reEmbedded = false;
     if (embeddings.isAvailable()) {
         try {
-            const vec = await embeddings.embed(`${name}: ${finalDescription}\n\n${finalBody}`);
+            // Redacted as a whole: the unchanged field comes from the stored row,
+            // which may predate write-path redaction.
+            const vec = await embeddings.embed(redactForWrite(`${name}: ${finalDescription}\n\n${finalBody}`));
             if (vec?.length) {
                 setClauses.push("embedding = $vec");
                 params.vec = vec;

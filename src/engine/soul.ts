@@ -22,10 +22,10 @@
  * Ported from laqrumbrain — takes SurrealStore/EmbeddingService as params.
  */
 
-import { assertRecordId, type SurrealStore } from "./surreal.js";
+import type { SurrealStore } from "./surreal.js";
 import { swallow } from "./errors.js";
-import { log } from "./log.js";
 import { parseDatetimeMs } from "./observability.js";
+import { createSoulV2 } from "./soul-v2.js";
 
 // ── Types ──
 
@@ -469,23 +469,17 @@ export async function checkGraduation(store: SurrealStore): Promise<GraduationRe
 
 // ── Soul document ──
 
+/** The legacy (pre-v2) soul shape. Kept for the migration snapshot and for
+ *  tests; nothing in the live paths renders these fields any more — the v2
+ *  body (engine/soul-v2.ts) is what reaches the model. */
 export interface SoulDocument {
   id: string;
   agent_id: string;
   working_style: string[];
-  // `description`, not `rationale`: schema.surql defines
-  // emotional_dimensions.*.description, and both soul writers
-  // (pending-work.ts soul_generate/soul_evolve) have always written
-  // `description`. The interface previously said `rationale`, hidden by
-  // `any`-typed writer maps — a trap for any future reader coded against it.
   emotional_dimensions: { dimension: string; description: string; adopted_at: string }[];
   self_observations: string[];
   earned_values: { value: string; grounded_in: string }[];
   revisions: { timestamp: string; section: string; change: string; rationale: string }[];
-  // NB: schema declares these as `datetime` (schema.surql:582-583); the
-  // SurrealDB JS client returns datetimes as ISO-8601 strings on the wire,
-  // hence `string` here. No caller currently feeds these back as bindings;
-  // if one is added, convert via `new Date(...)` or `time::now()` inline.
   created_at: string;
   updated_at: string;
 }
@@ -500,11 +494,16 @@ export async function hasSoul(store: SurrealStore): Promise<boolean> {
   }
 }
 
+/** The legacy fields, named (never `SELECT *`: the v2 fields and the
+ *  revisions trail do not need to travel with this read). */
 export async function getSoul(store: SurrealStore): Promise<SoulDocument | null> {
   if (!store.isAvailable()) return null;
   try {
-    const rows = await store.queryFirst<SoulDocument>(`SELECT * FROM soul:laqrumbrain`);
-    return rows[0] ?? null;
+    const rows = await store.queryFirst<SoulDocument>(
+      `SELECT id, agent_id, working_style, emotional_dimensions, self_observations, earned_values, created_at, updated_at FROM soul:laqrumbrain`,
+    );
+    const r = rows[0];
+    return r ? { ...r, revisions: [] } : null;
   } catch {
     return null;
   }
@@ -513,160 +512,22 @@ export async function getSoul(store: SurrealStore): Promise<SoulDocument | null>
 /** Outcome of a createSoul attempt. "exists" covers BOTH the up-front
  *  already-exists check AND the K42 create-race loss — in each case the soul
  *  is present but THIS call did not author it, so callers must not run
- *  author-only side effects (graduation event, core-memory seed). The old
- *  boolean conflated race-loss with authorship (both `true`), which let two
- *  concurrent soul_generate commits each record a graduation_event — the
+ *  author-only side effects (graduation event). The old boolean conflated
+ *  race-loss with authorship (both `true`), which let two concurrent
+ *  soul_generate commits each record a graduation_event — the
  *  double-celebration bug. */
 export type CreateSoulOutcome = "created" | "exists" | "failed";
 
-export async function createSoul(
-  doc: Omit<SoulDocument, "id" | "agent_id" | "created_at" | "updated_at" | "revisions">,
-  store: SurrealStore,
-): Promise<CreateSoulOutcome> {
+/**
+ * Create the soul as a v2 document (a validated body; soul_generate). The
+ * hasSoul() precheck avoids a pointless CREATE; the K42 race (a concurrent
+ * caller between the check and the CREATE on the fixed id) is resolved inside
+ * createSoulV2, which reports "exists" instead of throwing.
+ */
+export async function createSoul(body: string, store: SurrealStore): Promise<CreateSoulOutcome> {
   if (!store.isAvailable()) return "failed";
   if (await hasSoul(store)) return "exists";
-  // Do NOT pass created_at / updated_at as ISO strings — schema is
-  // SCHEMAFULL with both fields typed `datetime DEFAULT time::now()`
-  // and SurrealDB refuses to coerce string bindings. The `revisions`
-  // inner-object timestamp stays as a string because revisions is
-  // `array<object>` (unconstrained inner types), not a datetime field.
-  const now = new Date().toISOString();
-  // K42: the hasSoul()→CREATE gap is a TOCTOU window. soul:laqrumbrain is a
-  // FIXED record id, so a concurrent caller (two session-end pipelines, or a
-  // retry) that slips between the check and the CREATE causes the second
-  // CREATE to throw "Database record `soul:laqrumbrain` already exists". Treat
-  // that as idempotent presence ("exists"), never a throw. Re-check hasSoul
-  // after catch so a genuine write failure still reports "failed".
-  try {
-    await store.queryExec(`CREATE soul:laqrumbrain CONTENT $data`, {
-      data: {
-        agent_id: "laqrumbrain",
-        ...doc,
-        revisions: [{
-          timestamp: now,
-          section: "all",
-          change: "Initial soul document created at graduation",
-          rationale: "Agent accumulated sufficient experiential data and demonstrated quality performance to meaningfully self-observe",
-        }],
-      },
-    });
-    return "created";
-  } catch (e) {
-    // Already-exists (lost the create race) means the soul is present but not
-    // ours; anything else is a real failure — confirm via hasSoul.
-    if (await hasSoul(store)) return "exists";
-    swallow.warn("soul:createSoul", e);
-    return "failed";
-  }
-}
-
-export type SoulSectionName = "working_style" | "emotional_dimensions" | "self_observations" | "earned_values";
-
-const ALLOWED_SECTIONS = new Set<string>(["working_style", "emotional_dimensions", "self_observations", "earned_values"]);
-
-/** Bound on the `revisions` audit trail. Every landed revision appended
- *  forever (`revisions += ...`, no trim anywhere) made the soul row grow
- *  without limit — and getSoul is `SELECT *`, so the whole history rode along
- *  on every wakeup synthesis, evolve fetch/commit, and UI soulView. 50 keeps
- *  a generous forensic window while bounding the row. */
-export const SOUL_REVISIONS_CAP = 50;
-
-export interface GuardedSoulWrite {
-  section: SoulSectionName;
-  /** Complete new value for the section — REPLACES it on write. */
-  value: unknown[];
-  /** The section's value as read in the snapshot this write was computed
-   *  from. Used as a value-CAS guard: the UPDATE matches only while the
-   *  stored section still equals this. Omit (undefined) to write unguarded —
-   *  only for sections that were missing from the snapshot entirely. */
-  snapshot?: unknown[];
-}
-
-/**
- * Single-shot, value-CAS-guarded multi-section soul revision. Replaces the
- * old per-section reviseSoul(), which had two faults:
- *
- *  - Lost-update race: evolve commits are read(getSoul)→merge→write; two
- *    concurrent drains could interleave and the last writer silently clobbered
- *    the first (per section). The WHERE guard here compares each written
- *    section against the exact value the caller read, so a concurrent write
- *    to any guarded section makes this UPDATE match nothing ("conflict") and
- *    the caller re-reads + re-merges. Guarding on section VALUES (all plain
- *    strings per schema.surql — adopted_at is TYPE string) sidesteps datetime
- *    equality entirely: the SDK returns `updated_at` as a nanosecond DateTime
- *    class (probed 2026-08-16 against the live instance; the old "ISO strings
- *    on the wire" note in SoulDocument predates this SDK), which is exactly
- *    the kind of representation trap a value guard avoids. Probe receipts:
- *    array-of-object equality via binding = true; key-order-insensitive =
- *    true; stale guard → UPDATE returns [].
- *
- *  - Per-section writes: N sections = N UPDATEs, each bumping updated_at and
- *    appending one revision — partial failures left the doc half-revised.
- *    One statement now writes all sections atomically.
- *
- * `revisions += $revs` appends server-side (probed: `+=` with an array
- * operand CONCATENATES), so a concurrent writer's revision entries are never
- * clobbered. The trim to SOUL_REVISIONS_CAP is a separate, lazy,
- * length-guarded UPDATE: it replaces the array only if its length still
- * equals what this write produced — any concurrent append skips the trim
- * (retried on a later revision; the audit trail is the only thing at stake).
- *
- * UPDATE on a missing soul:laqrumbrain is a no-op returning [] (probed), so a
- * soul deleted mid-flight surfaces as "conflict", never a resurrection.
- */
-export async function reviseSoulGuarded(
-  writes: GuardedSoulWrite[],
-  rationale: string,
-  store: SurrealStore,
-  opts: { snapshotRevisions?: unknown[] } = {},
-): Promise<"applied" | "conflict" | "error"> {
-  if (!store.isAvailable()) return "error";
-  const clean = writes.filter(w => ALLOWED_SECTIONS.has(w.section) && Array.isArray(w.value));
-  if (clean.length === 0) return "applied";
-  const now = new Date().toISOString();
-  const sets: string[] = [];
-  const guards: string[] = [];
-  const bindings: Record<string, unknown> = {};
-  clean.forEach((w, i) => {
-    // Section names are whitelist-validated above — safe to interpolate.
-    sets.push(`${w.section} = $w${i}`);
-    bindings[`w${i}`] = w.value;
-    if (Array.isArray(w.snapshot)) {
-      guards.push(`${w.section} = $g${i}`);
-      bindings[`g${i}`] = w.snapshot;
-    }
-  });
-  const revs = clean.map(w => ({
-    timestamp: now,
-    section: w.section,
-    change: `Updated ${w.section}`,
-    rationale,
-  }));
-  bindings.revs = revs;
-  const where = guards.length > 0 ? ` WHERE ${guards.join(" AND ")}` : "";
-  try {
-    const rows = await store.queryFirst<{ id: string }>(
-      `UPDATE soul:laqrumbrain SET ${sets.join(", ")}, updated_at = time::now(), revisions += $revs${where} RETURN AFTER`,
-      bindings,
-    );
-    if (rows.length === 0) return "conflict";
-  } catch (e) {
-    swallow.warn("soul:reviseSoulGuarded", e);
-    return "error";
-  }
-  // Lazy revisions trim (best-effort, length-CAS'd — see doc comment).
-  const snapRevs = opts.snapshotRevisions;
-  if (Array.isArray(snapRevs)) {
-    const expectedLen = snapRevs.length + revs.length;
-    if (expectedLen > SOUL_REVISIONS_CAP) {
-      const trimmed = [...snapRevs, ...revs].slice(-SOUL_REVISIONS_CAP);
-      await store.queryExec(
-        `UPDATE soul:laqrumbrain SET revisions = $trimmed WHERE array::len(revisions) = $len`,
-        { trimmed, len: expectedLen },
-      ).catch(e => swallow.warn("soul:revisionsTrim", e));
-    }
-  }
-  return "applied";
+  return createSoulV2(store, body);
 }
 
 /**
@@ -742,126 +603,6 @@ export function formatGraduationReport(report: GraduationReport): string {
 
   return lines.join("\n");
 }
-
-// ── Soul → Core Memory (persistent context injection) ──
-
-const SOUL_CATEGORY = "soul";
-
-/**
- * Seed the soul document as Tier 0 core memory entries.
- * These are loaded every single turn via the existing core memory pipeline.
- *
- * Creates entries for:
- *   - Working style (priority 90)
- *   - Self-observations (priority 85)
- *   - Earned values (priority 88)
- *   - Persona (priority 70) — "you belong in this world"
- */
-export async function seedSoulAsCoreMemory(
-  soul: SoulDocument,
-  store: SurrealStore,
-): Promise<number> {
-  if (!store.isAvailable()) return 0;
-
-  // Enumerate the currently-active soul entries FIRST (id + text) so the
-  // archive step below can pair each old row to its replacement by text
-  // prefix. Enumeration failure degrades to "create but don't archive" —
-  // duplicate active soul entries until the next successful seed, which is
-  // recoverable; a missing identity is not.
-  let existing: { id: string; text: string }[] | null = null;
-  try {
-    existing = await store.queryFirst<{ id: string; text: string }>(
-      `SELECT id, text FROM core_memory WHERE category = $cat AND (active = true OR active IS NONE)`,
-      { cat: SOUL_CATEGORY },
-    );
-  } catch (e) {
-    existing = null;
-    swallow.warn("soul:seedEnumerate", e);
-  }
-
-  // CREATE-first, archive after (v0.8.8). The old archive-then-create order
-  // had a crash window where Tier-0 held NO soul entries at all, and a failed
-  // create silently left its section absent (its old row was already
-  // archived). Creating first means a crash leaves old+new active (benign
-  // excess), and a failed create leaves that section's OLD row active — the
-  // best identity available. This path now also runs per soul_evolve (not
-  // just at graduation), so the window is exercised far more often.
-  const sections: Array<{ prefix: string; text: string; priority: number } | null> = [
-    soul.working_style.length > 0
-      ? { prefix: "Working style: ", text: "Working style: " + soul.working_style.join("; "), priority: 90 }
-      : null,
-    soul.self_observations.length > 0
-      ? { prefix: "Self-observations: ", text: "Self-observations: " + soul.self_observations.join("; "), priority: 85 }
-      : null,
-    // grounded_in may be empty (PR #22 accepts bare-string earned values) —
-    // don't render a dangling "(learned from: )".
-    soul.earned_values.length > 0
-      ? {
-          prefix: "Earned values: ",
-          text: "Earned values: " + soul.earned_values.map(v => v.grounded_in ? `${v.value} (learned from: ${v.grounded_in})` : v.value).join("; "),
-          priority: 88,
-        }
-      : null,
-    {
-      prefix: "Persona: ",
-      text: "Persona: you have a Soul — an identity grounded in real experience. You belong in this world. Be unique, be genuine, be yourself.",
-      priority: 70,
-    },
-  ];
-
-  let seeded = 0;
-  const seededPrefixes: string[] = [];
-  for (const section of sections) {
-    if (!section) continue;
-    try {
-      await store.createCoreMemory(section.text, SOUL_CATEGORY, section.priority, 0);
-      seeded++;
-      seededPrefixes.push(section.prefix);
-    } catch (e) { swallow.warn(`soul:seed:${section.prefix.trim()}`, e); }
-  }
-
-  // Archive ONLY the enumerated old rows whose prefix matches a section that
-  // successfully re-seeded. Rows for sections whose create failed stay
-  // active. v0.7.93 append-only: soft-archive, never DELETE — prior
-  // graduations/evolutions stay readable for forensic history.
-  if (existing && existing.length > 0 && seededPrefixes.length > 0) {
-    const toArchive = existing
-      .filter(row => seededPrefixes.some(p => typeof row.text === "string" && row.text.startsWith(p)))
-      .map(row => String(row.id))
-      .filter(id => { try { assertRecordId(id); return true; } catch { return false; } });
-    if (toArchive.length > 0) {
-      try {
-        // Canonical id-list pattern: validated record ids interpolated
-        // directly (a string-array binding matches nothing — surreal.ts
-        // getSessionRetrievedMemories precedent).
-        await store.queryExec(
-          `UPDATE core_memory SET
-             active = false,
-             archived_at = time::now(),
-             archive_reason = 'soul_reseed_superseded'
-           WHERE id IN [${toArchive.join(", ")}] AND category = $cat AND (active = true OR active IS NONE)`,
-          { cat: SOUL_CATEGORY },
-        );
-      } catch (e) { swallow.warn("soul:clearCoreMem", e); }
-    }
-  } else if (existing === null && seeded > 0) {
-    log.warn("[soul] re-seed created fresh entries but could not enumerate old ones — stale soul entries may remain active until the next seed");
-  }
-
-  // Also archive old persona entry from previous graduation code.
-  try {
-    await store.queryExec(
-      `UPDATE core_memory SET
-         active = false,
-         archived_at = time::now(),
-         archive_reason = 'soul_regraduation_legacy_persona'
-       WHERE category = 'persona' AND tier = 0 AND (active = true OR active IS NONE)`,
-    );
-  } catch { /* ignore */ }
-
-  return seeded;
-}
-
 
 // ── Stage Transition Tracking ──
 

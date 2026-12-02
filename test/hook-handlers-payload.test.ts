@@ -178,14 +178,17 @@ describe("recalled-memory envelope tag — producer/consumer contract (v0.7.46)"
 
   it("model-facing instructions reference <recalled_memory>, not the old tag", async () => {
     const fs = await import("node:fs/promises");
-    const beforeTool = await fs.readFile("src/engine/hooks/before-tool-call.ts", "utf8");
-    expect(beforeTool).toContain("<recalled_memory>");
-    expect(beforeTool).not.toMatch(/from <graph_context>/);
-    expect(beforeTool).not.toMatch(/in <graph_context> above/);
+    const template = await fs.readFile("templates/laqrumcode.txt", "utf8");
+    expect(template).toContain("<recalled_memory>");
+    expect(template).not.toContain("<graph_context>");
 
     const graphCtx = await fs.readFile("src/engine/graph-context.ts", "utf8");
-    expect(graphCtx).toContain("<recalled_memory> already answers");
     expect(graphCtx).not.toContain("<graph_context> already answers");
+    // 2026-09-24: the tool-budget <rules_reminder> suffix never reached Claude
+    // Code (it was appended to a message the assembler never extracts) and its
+    // "WRAP UP" framing contradicted the thoroughness directives — removed.
+    expect(graphCtx).not.toContain("injectRulesSuffix");
+    expect(graphCtx).not.toContain("<rules_reminder>");
   });
 });
 

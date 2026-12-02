@@ -102,8 +102,9 @@ function transform(rec) {
 
 async function connect(url, ns) {
   const db = new Surreal();
-  await db.connect(url);
-  await db.signin({ username: CFG.user, password: CFG.pass });
+  // Credentials go to connect() so a websocket reconnect re-authenticates
+  // (a bare signin left the session anonymous after a reconnect).
+  await db.connect(url, { authentication: { username: CFG.user, password: CFG.pass } });
   await db.use({ namespace: ns, database: CFG.db });
   return db;
 }

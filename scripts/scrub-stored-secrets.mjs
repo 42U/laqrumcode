@@ -24,9 +24,9 @@
  * legacy default (scripts/surreal-cred.mjs).
  */
 import { Surreal } from "surrealdb";
-import { resolveScriptCred } from "./surreal-cred.mjs";
+import { resolveScriptCred, resolveScriptUrl } from "./surreal-cred.mjs";
 
-const URL = process.env.SURREAL_URL || "ws://localhost:8000/rpc";
+const URL = resolveScriptUrl(); // explicit SURREAL_URL, or the default only when its listener is ours/root's
 const NS = process.env.SURREAL_NS || "laqrum";
 const DB = process.env.SURREAL_DB || "memory";
 const PLACEHOLDER = "[redacted-secret-pattern]";

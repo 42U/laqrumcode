@@ -66,7 +66,10 @@ function mockStore(handlers: {
       // Order matters: the aging-specific branch (5d filter) must match
       // BEFORE the generic pending_work branch, otherwise the latter
       // catches both.
-      if (sql.includes("FROM pending_work") && sql.includes("created_at < time::now() - 5d")) {
+      // 2026-12: the age is measured from requeued_at when present, the same
+      // clock the 7-day purge uses, so the filter reads
+      // "(requeued_at ?? created_at) < …".
+      if (sql.includes("FROM pending_work") && sql.includes("(requeued_at ?? created_at) < time::now() - 5d")) {
         const a = handlers.pendingWorkAging;
         if (!a || a.n === 0) {
           // For the count branch, returning [] means "no rows" so the

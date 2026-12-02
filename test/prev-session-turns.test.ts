@@ -6,6 +6,11 @@
  * zero rows. Pre-fix this function NEVER returned turns through the
  * kc-UUID caller path (all three production callers).
  *
+ * Since the final soak pass the lookup is project-scoped (a new session in repo
+ * B used to be shown repo A's last turns): both sessions carry project_id
+ * PROJECT and every call passes it; a third session in OTHER_PROJECT must never
+ * be picked, and a call without a project returns [].
+ *
  * Requires a live SurrealDB; the beforeAll probe races a 10s timeout so CI's
  * no-DB env skips cleanly. ns=laqrum_test, isolated from production.
  */
@@ -24,6 +29,9 @@ const SCHEMA = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src", "en
 
 const KC_PREV = "11111111-aaaa-4bbb-8ccc-000000000001";
 const KC_CUR = "22222222-aaaa-4bbb-8ccc-000000000002";
+const KC_OTHER = "33333333-aaaa-4bbb-8ccc-000000000003";
+const PROJECT = "project:pst_a";
+const OTHER_PROJECT = "project:pst_b";
 
 let store: SurrealStore | undefined;
 
@@ -46,8 +54,12 @@ beforeAll(async () => {
   }
   await store.queryExec(await readFile(SCHEMA, "utf8"));
   // Previous session (older) with two turns attached via part_of.
-  await store.queryExec(`CREATE session:pst_prev SET agent_id = 'a', kc_session_id = $kc, started_at = time::now() - 2h`, { kc: KC_PREV });
-  await store.queryExec(`CREATE session:pst_cur SET agent_id = 'a', kc_session_id = $kc, started_at = time::now()`, { kc: KC_CUR });
+  await store.queryExec(`CREATE session:pst_prev SET agent_id = 'a', kc_session_id = $kc, project_id = $pid, started_at = time::now() - 2h`, { kc: KC_PREV, pid: PROJECT });
+  await store.queryExec(`CREATE session:pst_cur SET agent_id = 'a', kc_session_id = $kc, project_id = $pid, started_at = time::now()`, { kc: KC_CUR, pid: PROJECT });
+  // A NEWER session of another project, with a turn: must never be "previous" for PROJECT.
+  await store.queryExec(`CREATE session:pst_other SET agent_id = 'a', kc_session_id = $kc, project_id = $pid, started_at = time::now() - 1h`, { kc: KC_OTHER, pid: OTHER_PROJECT });
+  await store.queryExec(`CREATE turn:pst_o1 SET role = 'user', text = 'other project turn', session_id = $kc, timestamp = time::now() - 1h`, { kc: KC_OTHER });
+  await store.queryExec(`RELATE turn:pst_o1->part_of->session:pst_other`);
   await store.queryExec(`CREATE turn:pst_t1 SET role = 'user', text = 'hello from the previous session', session_id = $kc, timestamp = time::now() - 2h`, { kc: KC_PREV });
   await store.queryExec(`CREATE turn:pst_t2 SET role = 'assistant', text = 'reply in the previous session', session_id = $kc, timestamp = time::now() - 119m`, { kc: KC_PREV });
   await store.queryExec(`RELATE turn:pst_t1->part_of->session:pst_prev`);
@@ -66,7 +78,7 @@ function itDb(name: string, fn: () => Promise<void>) {
 
 describe("getPreviousSessionTurns (live, laqrum_test)", () => {
   itDb("returns the previous session's turns when called with the current kc-UUID (pre-fix: [])", async () => {
-    const turns = await store!.getPreviousSessionTurns(KC_CUR, 10);
+    const turns = await store!.getPreviousSessionTurns(KC_CUR, 10, PROJECT);
     expect(turns.length).toBe(2);
     // reversed → chronological order
     expect(turns[0].text).toBe("hello from the previous session");
@@ -77,7 +89,13 @@ describe("getPreviousSessionTurns (live, laqrum_test)", () => {
   itDb("kc-UUID exclusion picks the OTHER session — and a turn-less previous session yields []", async () => {
     // Calling with the prev session's kc id makes the (newer) current session
     // the "previous" one; it has no part_of turns → [].
-    const turns = await store!.getPreviousSessionTurns(KC_PREV, 10);
+    const turns = await store!.getPreviousSessionTurns(KC_PREV, 10, PROJECT);
     expect(turns).toEqual([]);
+  });
+
+  itDb("never returns another project's session, and nothing without a project", async () => {
+    const turns = await store!.getPreviousSessionTurns(KC_CUR, 10, PROJECT);
+    expect(turns.map((t) => t.text)).not.toContain("other project turn");
+    expect(await store!.getPreviousSessionTurns(KC_CUR, 10)).toEqual([]);
   });
 });

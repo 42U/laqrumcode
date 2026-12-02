@@ -196,10 +196,14 @@ describe("findListenerUidViaProc (GH #13 owner guard)", () => {
     expect(findListenerUidViaProc(18765, procRoot)).not.toBeNull();
   });
 
-  it("returns null when the matching inode has no owning fd (orphan inode)", () => {
-    // Listener row references inode 999 but the fd points at a different inode.
+  it("resolves the owner from the socket table even when no fd for it is visible (another user's process)", () => {
+    // Listener row references inode 999 but no readable fd points at it — which
+    // is exactly what a FOREIGN user's listener looks like (their /proc/<pid>/fd
+    // is unreadable). The fd scan alone returned null here, and null was then
+    // treated as "allow" on the external ports. The uid column of /proc/net/tcp
+    // answers it directly.
     const { procRoot } = layout({ port: 18765, inode: "999", linkInode: "1000" });
-    expect(findListenerUidViaProc(18765, procRoot)).toBeNull();
+    expect(findListenerUidViaProc(18765, procRoot)).toBe(1000);
   });
 
   it("returns null when /proc is entirely absent", () => {

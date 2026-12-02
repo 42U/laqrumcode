@@ -68,6 +68,9 @@ export const GC_CONTENT_TABLES = [
   "artifact",
   "turn_archive",
   "pending_work",
+  // Soul v2 forensics: retained (pinned rows + the newest 300) through this
+  // keystone only (maintenance.ts pruneSoulHistory).
+  "soul_history",
 ] as const;
 
 export type GcContentTable = (typeof GC_CONTENT_TABLES)[number];

@@ -95,8 +95,9 @@ async function idDiffRepair(srcWsUrl, dstWsUrl, tables) {
   const { Surreal } = await import(new URL("../node_modules/surrealdb/dist/surrealdb.mjs", import.meta.url).href);
   async function open(url) {
     const db = new Surreal();
-    await db.connect(url);
-    await db.signin({ username: USER, password: PASS });
+    // Credentials go to connect() so a websocket reconnect re-authenticates
+    // (a bare signin left the session anonymous after a reconnect).
+    await db.connect(url, { authentication: { username: USER, password: PASS } });
     await db.use({ namespace: NS, database: DB });
     return db;
   }

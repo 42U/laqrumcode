@@ -5,8 +5,7 @@
 import { Type } from "@sinclair/typebox";
 import { findRelevantSkills, formatSkillContext } from "../skills.js";
 import { swallow } from "../errors.js";
-import { stripStructuralTags } from "../sanitize.js";
-import { deduplicateResults, rerankResults } from "../graph-context.js";
+import { deduplicateResults, rerankResults, renderStoredText } from "../graph-context.js";
 const recallSchema = Type.Object({
     query: Type.String({ description: "What to search for in memory. Can be a concept, topic, decision, file path, or natural language description." }),
     scope: Type.Optional(Type.Union([
@@ -86,17 +85,23 @@ export function createRecallToolDef(state, session) {
                     return { content: [{ type: "text", text: `No memories found matching "${params.query}".` }], details: null };
                 }
                 const formatted = all.map((r, i) => {
-                    const tag = r.table === "turn" ? `[${r.role ?? "turn"}]` : `[${r.table}]`;
+                    // Speaker from the row's role FIELD (normalised, never free text),
+                    // and the stored text rendered with its own labels neutralized and
+                    // continuation lines indented — so a past assistant turn containing
+                    // "\n[user] …" cannot render as a separate user result.
+                    const tag = r.table === "turn"
+                        ? `[${r.role === "user" || r.role === "assistant" ? r.role : "turn"}]`
+                        : `[${r.table}]`;
                     const time = r.timestamp ? ` (${new Date(r.timestamp).toLocaleDateString()})` : "";
                     const score = ` score:${r.finalScore.toFixed(2)}`;
-                    return `${i + 1}. ${tag}${time}${score}\n   ${stripStructuralTags((r.text ?? "").slice(0, 300))}`;
+                    return `${i + 1}. ${tag}${time}${score}\n   ${renderStoredText((r.text ?? "").slice(0, 300))}`;
                 }).join("\n\n");
                 const neighborBlock = neighborList.length > 0
                     ? "\n\n=== GRAPH NEIGHBORS (" + neighborList.length + ") ===\n" +
                         neighborList.map((n, i) => {
                             const tag = `[${n.table}]`;
                             const score = n.score ? ` score:${n.score.toFixed(2)}` : "";
-                            return `${i + 1}. ${tag}${score}\n   ${stripStructuralTags((n.text ?? "").slice(0, 200))}`;
+                            return `${i + 1}. ${tag}${score}\n   ${renderStoredText((n.text ?? "").slice(0, 200))}`;
                         }).join("\n\n")
                     : "";
                 return {

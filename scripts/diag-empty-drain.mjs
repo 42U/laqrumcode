@@ -42,17 +42,23 @@ const eligibleChains = chainGroups.filter(g => g.cnt >= 3);
 console.log(`  causal_graduate: ${eligibleChains.length} eligible chain-groups (cnt>=3, ungraduated)` +
   ` -> ${eligibleChains.length === 0 ? "ALL causal_graduate rows self-complete EMPTY" : "has real work"}`);
 
-// soul_evolve eligibility (builder line 403-417)
-const soul = await q(`SELECT updated_at FROM soul ORDER BY updated_at DESC LIMIT 1`);
+// soul_evolve eligibility (pending-work.ts hasNewSoulExperience): soul v2
+// only — a legacy (unmigrated) soul is frozen, and nothing is offered while a
+// consolidation is pending. Soul work runs only in an opus auto-drain.
+const soul = await q(`SELECT updated_at, experience_watermark, format, migration_state, consolidation, overflow FROM soul:laqrumbrain`);
 if (!soul[0]) {
   console.log(`  soul_evolve: no soul exists -> ALL soul_evolve rows self-complete EMPTY`);
+} else if (soul[0].format !== 2 || soul[0].migration_state !== "done") {
+  console.log(`  soul_evolve: legacy / unmigrated soul (format ${soul[0].format ?? 1}, migration ${soul[0].migration_state ?? "none"}) -> ALL soul_evolve rows self-complete EMPTY (frozen until migrated)`);
+} else if (soul[0].overflow || soul[0].consolidation?.state === "pending") {
+  console.log(`  soul_evolve: a consolidation is pending -> soul_evolve rows complete EMPTY (deferred) until it lands`);
 } else {
-  const since = soul[0].updated_at;
+  const since = soul[0].experience_watermark ?? soul[0].updated_at;
   const newRefl = await q(`SELECT count() AS n FROM reflection WHERE created_at > $since GROUP ALL`, { since });
   const newChain = await q(`SELECT count() AS n FROM causal_chain WHERE created_at > $since GROUP ALL`, { since });
   const newMono = await q(`SELECT count() AS n FROM monologue WHERE timestamp > $since GROUP ALL`, { since });
   const r = newRefl[0]?.n ?? 0, c = newChain[0]?.n ?? 0, m = newMono[0]?.n ?? 0;
-  console.log(`  soul_evolve: since soul.updated_at=${since} -> reflections=${r} chains=${c} monologues=${m}` +
+  console.log(`  soul_evolve: since the experience watermark ${since} -> reflections=${r} chains=${c} monologues=${m}` +
     ` -> ${(r + c + m) === 0 ? "ALL soul_evolve rows self-complete EMPTY" : "has real work"}`);
 }
 

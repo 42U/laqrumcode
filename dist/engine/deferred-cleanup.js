@@ -1,10 +1,15 @@
 import { hasSoul } from "./soul.js";
+import { ensureSoulConsolidationQueued } from "./soul-v2.js";
 import { swallow } from "./errors.js";
 import { log } from "./log.js";
 const ORPHAN_LIMIT = 20;
 export async function runDeferredCleanup(store) {
     if (!store.isAvailable())
         return 0;
+    // A staged soul entry waits on a consolidation: re-enqueue one when it is
+    // due and none is waiting (a failed item whose backoff has passed, or one
+    // lost to the 7-day purge). Runs at every session start, orphans or not.
+    await ensureSoulConsolidationQueued(store).catch(e => swallow.warn("deferredCleanup:soulConsolidate", e));
     let orphans;
     try {
         orphans = await store.getOrphanedSessions(ORPHAN_LIMIT);
@@ -68,7 +73,8 @@ export async function runDeferredCleanup(store) {
                 queue({ work_type: "causal_graduate", session_id: kcSid || sessionIdStr, priority: 7 });
             }
             if (!(await store.hasPendingWorkOfType(soulWt))) {
-                queue({ work_type: soulWt, session_id: kcSid || sessionIdStr, priority: 9 });
+                // Soul work runs only in the opus soul lane; 0 orders it first there.
+                queue({ work_type: soulWt, session_id: kcSid || sessionIdStr, priority: 0 });
             }
             // Surface CREATE failures (e.g. UNIQUE-index rejection from a duplicate
             // work_type+session_id) so we can roll back the claim and let next boot

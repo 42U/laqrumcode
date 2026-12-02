@@ -36,6 +36,12 @@ export async function getSharedLlama(profile) {
     _sharedLlamaInit = (async () => {
         const { getLlama, LlamaLogLevel } = await loadNodeLlamaCpp();
         const llama = await getLlama({
+            // Prebuilt binaries only. The default ("auto") falls back to cloning and
+            // compiling llama.cpp in-process (git + cmake) when the prebuilt binary
+            // fails to load — e.g. after an OS or GPU driver update. A long-lived
+            // background daemon must never start a network fetch and a compiler on
+            // its own; it should fail to load and report embeddings unavailable.
+            build: "never",
             gpu: profile?.llamaGpu ?? "auto",
             maxThreads: profile?.llamaMaxThreads,
             logLevel: LlamaLogLevel.error,

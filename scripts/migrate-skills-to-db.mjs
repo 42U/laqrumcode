@@ -59,8 +59,9 @@ function idStr(id) {
 
 async function main() {
   const db = new Surreal();
-  await db.connect(URL);
-  await db.signin({ username: USER, password: PASS });
+  // Credentials go to connect() so a websocket reconnect re-authenticates
+  // (a bare signin left the session anonymous after a reconnect).
+  await db.connect(URL, { authentication: { username: USER, password: PASS } });
   await db.use({ namespace: NS, database: DB });
 
   const entries = await readdir(SKILLS_DIR);

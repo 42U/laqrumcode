@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 /**
  * IPC contract between laqrumcode-daemon and laqrumcode-mcp (the per-Claude-Code
  * client). This file is the single source of truth for what RPC methods
@@ -27,7 +28,7 @@
 export const PROTOCOL_VERSION = 1;
 /** Default Unix socket path (Linux, macOS). Single shared daemon socket
  *  replaces 0.6.x's per-PID `~/.laqrumcode-${pid}.sock` pattern. */
-export const DEFAULT_DAEMON_SOCKET_PATH = `${process.env.HOME ?? process.env.USERPROFILE ?? "/tmp"}/.laqrumcode-daemon.sock`;
+export const DEFAULT_DAEMON_SOCKET_PATH = `${process.env.HOME || process.env.USERPROFILE || homedir()}/.laqrumcode-daemon.sock`;
 /** Default TCP fallback port (Windows or where Unix sockets are fragile).
  *  Loopback only. Override via LAQRUMCODE_DAEMON_PORT. */
 export const DEFAULT_DAEMON_TCP_PORT = 18764;
@@ -49,6 +50,8 @@ export const IPC_METHODS = [
     // ── Meta operations ─────────────────────────────────────────────
     /** Returns daemon version, protocol version, uptime, healthy?. Always succeeds if socket connects. */
     "meta.handshake",
+    /** LAQ-SEC-010: mutual-auth challenge (TCP transport). Pre-auth. */
+    "meta.challenge",
     /** Liveness probe — returns {ok: true} if daemon's event loop is responsive. */
     "meta.health",
     /** Drain in-flight requests, close DB cleanly, exit. Used by `laqrumcode-daemon stop`. */
@@ -92,13 +95,3 @@ export const IPC_METHODS = [
 export function isKnownMethod(name) {
     return IPC_METHODS.includes(name);
 }
-/** JSON-RPC framing notes (informational — actual framing handled by transport):
- *
- *  Request:  {"jsonrpc":"2.0", "id":N, "method":"tool.recall", "params":{sessionId, args}}
- *  Response: {"jsonrpc":"2.0", "id":N, "result":{content:[...]} }
- *  Error:    {"jsonrpc":"2.0", "id":N, "error":{code,message,data}}
- *
- *  Transport: line-delimited JSON over Unix socket / TCP (one JSON object per
- *  line). Simpler than length-prefixed; avoids needing a streaming parser.
- *  Each side flushes after \n.
- */

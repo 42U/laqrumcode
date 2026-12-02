@@ -21,7 +21,7 @@
  */
 import { describe, it, expect, afterEach } from "vitest";
 import { createServer, type Server } from "node:net";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,6 +33,13 @@ import {
 } from "../src/mcp-client/daemon-spawn.js";
 import { IpcClient } from "../src/mcp-client/ipc-client.js";
 import { DEFAULT_DAEMON_TCP_PORT, PROTOCOL_VERSION } from "../src/shared/ipc-types.js";
+import { DaemonAuth } from "../src/daemon/mutual-auth.js";
+
+/** The per-user daemon token the TCP stand-in holds. Since LAQ-SEC-010 a TCP
+ *  client only uses a daemon that PROVES it holds this (meta.challenge), so
+ *  the stand-in runs the production DaemonAuth and the tests publish the
+ *  token where the client looks for it (a 0600 file in $HOME). */
+const TEST_TOKEN = "ab".repeat(32);
 
 const SILENT_LOG = { info: () => {}, warn: () => {}, error: () => {} };
 
@@ -41,7 +48,12 @@ const SILENT_LOG = { info: () => {}, warn: () => {}, error: () => {} };
  *  client's handshake need. Works the same over TCP and a Unix socket because
  *  the wire format is transport-independent (which is the whole point). */
 function startFakeDaemon(opts: { port?: number; socketPath?: string }): Promise<{ server: Server; port: number }> {
-  const server = createServer((sock) => {
+  // TCP stand-ins authenticate like the real daemon; UDS ones need no token.
+  const auth = new DaemonAuth(opts.socketPath ? null : TEST_TOKEN, () => {
+    const a = server.address();
+    return a && typeof a === "object" ? a.port : null;
+  });
+  const server: Server = createServer((sock) => {
     let buf = "";
     sock.on("data", (c) => {
       buf += c.toString("utf8");
@@ -50,13 +62,19 @@ function startFakeDaemon(opts: { port?: number; socketPath?: string }): Promise<
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        let msg: { id?: number; method?: string };
+        let msg: { id?: number; method?: string; params?: unknown };
         try { msg = JSON.parse(line); } catch { continue; }
         if (typeof msg.id !== "number") continue;
         let result: unknown;
         if (msg.method === "meta.health") {
           result = { ok: true, stats: { activeClients: 1 } };
+        } else if (msg.method === "meta.challenge") {
+          result = auth.challenge(msg.params, sock);
         } else if (msg.method === "meta.handshake") {
+          if (!auth.verifyHandshake(msg.params, sock)) {
+            sock.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32003, message: "handshake token mismatch" } }) + "\n");
+            continue;
+          }
           result = {
             daemonVersion: "0.0.0-fake",
             protocolVersion: PROTOCOL_VERSION,
@@ -146,9 +164,13 @@ describe("R6: ensureDaemon returns a TCP endpoint under LAQRUMCODE_DAEMON_TRANSP
   let fake: { server: Server; port: number } | null = null;
   const prevTransport = process.env.LAQRUMCODE_DAEMON_TRANSPORT;
   const prevPort = process.env.LAQRUMCODE_DAEMON_PORT;
+  const prevHome = process.env.HOME;
+  let home: string | null = null;
 
   afterEach(async () => {
     if (fake) { await new Promise<void>((r) => fake!.server.close(() => r())); fake = null; }
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (home) { try { rmSync(home, { recursive: true, force: true }); } catch {} home = null; }
     if (prevTransport === undefined) delete process.env.LAQRUMCODE_DAEMON_TRANSPORT;
     else process.env.LAQRUMCODE_DAEMON_TRANSPORT = prevTransport;
     if (prevPort === undefined) delete process.env.LAQRUMCODE_DAEMON_PORT;
@@ -159,6 +181,10 @@ describe("R6: ensureDaemon returns a TCP endpoint under LAQRUMCODE_DAEMON_TRANSP
     fake = await startFakeDaemon({});
     process.env.LAQRUMCODE_DAEMON_TRANSPORT = "tcp";
     process.env.LAQRUMCODE_DAEMON_PORT = String(fake.port);
+    // The daemon's token, where a real daemon publishes it for its own user.
+    home = mkdtempSync(join(tmpdir(), "kc-r6-home-"));
+    writeFileSync(join(home, ".laqrumcode-daemon.token"), TEST_TOKEN, { mode: 0o600 });
+    process.env.HOME = home;
 
     const ep = await ensureDaemon({ log: SILENT_LOG, readyTimeoutMs: 3_000 });
 
@@ -216,8 +242,8 @@ describe("R6: IpcClient connects over TCP and completes meta.handshake", () => {
       defaultTimeoutMs: 3_000,
     });
     await client.connect();
-    const resp = await client.handshake();
-    client.close();
+    let resp;
+    try { resp = await client.handshake(undefined, TEST_TOKEN); } finally { client.close(); }
     expect(resp.protocolVersion).toBe(PROTOCOL_VERSION);
     expect(resp.daemonVersion).toBe("0.0.0-fake");
   });

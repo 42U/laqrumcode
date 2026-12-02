@@ -18,8 +18,9 @@ const RELEASE_ADDITIONS = readFileSync(join(REPO_ROOT, "scripts/v091-laqrumcode-
 const PREFLIGHT_BODY = readFileSync(join(REPO_ROOT, "scripts/v091-pre-flight-done-check.md"), "utf8");
 
 const db = new Surreal();
-await db.connect(URL);
-await db.signin({ username: USER, password: PASS });
+// Credentials go to connect() so a websocket reconnect re-authenticates
+// (a bare signin left the session anonymous after a reconnect).
+await db.connect(URL, { authentication: { username: USER, password: PASS } });
 await db.use({ namespace: NS, database: DB });
 
 const cur = await db.query(`SELECT id, body FROM skill WHERE name = "laqrumcode-release" LIMIT 1`);

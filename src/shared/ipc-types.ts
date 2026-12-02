@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 /**
  * IPC contract between laqrumcode-daemon and laqrumcode-mcp (the per-Claude-Code
  * client). This file is the single source of truth for what RPC methods
@@ -29,7 +30,7 @@ export const PROTOCOL_VERSION = 1;
 
 /** Default Unix socket path (Linux, macOS). Single shared daemon socket
  *  replaces 0.6.x's per-PID `~/.laqrumcode-${pid}.sock` pattern. */
-export const DEFAULT_DAEMON_SOCKET_PATH = `${process.env.HOME ?? process.env.USERPROFILE ?? "/tmp"}/.laqrumcode-daemon.sock`;
+export const DEFAULT_DAEMON_SOCKET_PATH = `${process.env.HOME || process.env.USERPROFILE || homedir()}/.laqrumcode-daemon.sock`;
 
 /** Default TCP fallback port (Windows or where Unix sockets are fragile).
  *  Loopback only. Override via LAQRUMCODE_DAEMON_PORT. */
@@ -70,6 +71,11 @@ export const enum IpcErrorCode {
    *  retry — connectAndHandshake re-handshakes, so this self-heals after a bare
    *  TCP reconnect that dropped the authed socket. */
   UNAUTHORIZED = -32006,
+  /** LAQ-SEC-010: the process answering on the daemon's TCP port did not
+   *  prove it holds this user's daemon token (wrong/missing proof, or it does
+   *  not implement meta.challenge). NOT retryable as a transient: the client
+   *  must not send it a token or any tool traffic. */
+  DAEMON_UNTRUSTED = -32007,
 }
 
 /** Generic tool/hook payload — keys are the args the existing handlers accept.
@@ -89,6 +95,8 @@ export const IPC_METHODS = [
   // ── Meta operations ─────────────────────────────────────────────
   /** Returns daemon version, protocol version, uptime, healthy?. Always succeeds if socket connects. */
   "meta.handshake",
+  /** LAQ-SEC-010: mutual-auth challenge (TCP transport). Pre-auth. */
+  "meta.challenge",
   /** Liveness probe — returns {ok: true} if daemon's event loop is responsive. */
   "meta.health",
   /** Drain in-flight requests, close DB cleanly, exit. Used by `laqrumcode-daemon stop`. */
@@ -197,6 +205,10 @@ export interface MetaHealthResponse {
  *  daemon dispatches by method name to the right handler. */
 export interface ToolOrHookRequest extends IpcEnvelope {
   args: IpcPayload;
+  /** Set by a relay running with LAQRUMCODE_DRAIN_SESSION=1 (an auto-drain
+   *  extractor). The daemon refuses such a session unless it launched it
+   *  itself (engine/drain-registry.ts). Additive: older relays omit it. */
+  drainSession?: boolean;
 }
 
 /** JSON-RPC framing notes (informational — actual framing handled by transport):
@@ -209,3 +221,15 @@ export interface ToolOrHookRequest extends IpcEnvelope {
  *  line). Simpler than length-prefixed; avoids needing a streaming parser.
  *  Each side flushes after \n.
  */
+
+/** LAQ-SEC-010: result of `meta.challenge` — the daemon's half of the mutual
+ *  authentication on the TCP transport. `authRequired:false` is what a
+ *  UDS-only daemon (no token) answers; a TCP client must treat that as
+ *  UNTRUSTED, since a genuine TCP-bound daemon always holds a token. */
+export interface MetaChallengeResponse {
+  authRequired: boolean;
+  /** Daemon-chosen nonce the client must fold into its handshake proof. */
+  serverNonce?: string;
+  /** hex HMAC-SHA256(token, daemon-proof label, clientNonce, serverNonce, port). */
+  proof?: string;
+}

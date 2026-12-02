@@ -26,6 +26,8 @@ export interface ProjectIdRecoveryResult {
   tasks: { found: number; fixed: number };
   sessions: { found: number; fixed: number };
   concepts: { found: number; fixed: number };
+  /** Gem concepts (create_knowledge_gems) via provenance.session_id. */
+  gemConcepts: { found: number; fixed: number };
   memories: { found: number; fixed: number };
   reflections: { found: number; fixed: number };
   skills: { found: number; fixed: number };
@@ -153,6 +155,29 @@ export async function synthesizePlaceholderTask(
   }
 }
 
+/** The session-based part of the project_id backfill, on its own: memories
+ *  (session_id) and gem concepts (provenance.session_id) take the project of
+ *  the session that wrote them. Gems and record_finding/supersede memories were
+ *  written without a project (finding F2); this is the one place their project
+ *  is unambiguous. Strictly additive — only rows whose project_id IS NONE are
+ *  touched, nothing else is rewritten, and unlike recoverProjectIdRows it never
+ *  runs the centroid guess or the scope='global' tagging. Idempotent. */
+export async function backfillSessionScopedProjectIds(
+  store: SurrealStore,
+): Promise<{ gemConcepts: { found: number; fixed: number }; memories: { found: number; fixed: number } }> {
+  const gemConcepts = await backfillTable(store,
+    `SELECT id, (SELECT project_id FROM session
+       WHERE kc_session_id = $parent.provenance.session_id OR <string>id = $parent.provenance.session_id LIMIT 1)[0].project_id AS project_id
+     FROM concept WHERE project_id IS NONE
+       AND provenance.source_kind = 'gem' AND provenance.session_id IS NOT NONE`);
+  // Memories via session.project_id (kc_session_id OR record-ref match)
+  const memories = await backfillTable(store,
+    `SELECT id, (SELECT project_id FROM session
+       WHERE kc_session_id = $parent.session_id OR <string>id = $parent.session_id LIMIT 1)[0].project_id AS project_id
+     FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE`);
+  return { gemConcepts, memories };
+}
+
 /** Recover project_id metadata across all knowledge tables. Runs the
  *  full backfill cascade: traversal → centroid assignment → scope=global
  *  tagging for unrecoverable rows. Idempotent. */
@@ -177,11 +202,8 @@ export async function recoverProjectIdRows(
      FROM concept WHERE project_id IS NONE
        AND ->relevant_to->project[0] IS NOT NONE`);
 
-  // 4. Memories via session.project_id (kc_session_id OR record-ref match)
-  const memories = await backfillTable(store,
-    `SELECT id, (SELECT project_id FROM session
-       WHERE kc_session_id = $parent.session_id OR <string>id = $parent.session_id LIMIT 1)[0].project_id AS project_id
-     FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE`);
+  // 3b + 4. Gem concepts and memories via their writing session's project.
+  const { gemConcepts, memories } = await backfillSessionScopedProjectIds(store);
 
   // 5. Reflections (same shape as memories)
   const reflections = await backfillTable(store,
@@ -252,7 +274,7 @@ export async function recoverProjectIdRows(
   }
 
   return {
-    tasks, sessions, concepts, memories, reflections,
+    tasks, sessions, concepts, gemConcepts, memories, reflections,
     skills: {
       found: skillsViaTask.found + skillsViaSession.found,
       fixed: skillsViaTask.fixed + skillsViaSession.fixed,

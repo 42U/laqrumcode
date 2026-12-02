@@ -11,15 +11,33 @@
  * a separate API call from the MCP server.
  */
 import { randomUUID } from "node:crypto";
-import { validateExtraction } from "../engine/daemon-types.js";
+import { validateExtraction, HANDOFF_NOTE_MAX, REFLECTION_MAX } from "../engine/daemon-types.js";
 import { buildCoalescedPrompt, buildTranscript, writeExtractionResults } from "../engine/memory-daemon.js";
-import { createSoul, seedSoulAsCoreMemory, reviseSoulGuarded, getSoul, hasSoul, checkGraduation, getQualitySignals, recordGraduationEvent } from "../engine/soul.js";
+import { createSoul, hasSoul, checkGraduation, getQualitySignals, recordGraduationEvent } from "../engine/soul.js";
+import { SOUL_WORK_TYPES, SOUL_EXPERIENCE_TEXT_CAP, SOUL_CONSOLIDATION_MIN, SOUL_MAX_VALIDATION_REJECTS, SOUL_CAP, SOUL_EVOLVE_INSTRUCTIONS, SOUL_LEGACY_SNAPSHOT_ID, SOUL_DIRECTIVE_CATEGORIES, isSoulWorkType, readSoulState, isSoulLive, renderSoulContent, existingSoulTexts, soulConsolidationActionable, validateSoulEntry, validateSoulDocument, normalizeSoulEntryText, applySoulEntry, advanceSoulWatermark, applySoulConsolidation, applySoulMigration, recordSoulHistory, recordSoulConsolidationFailure, soulConsolidateInstructions, soulMigrationInstructions, soulGenerateInstructions, checkLegacySnapshot, refuseStaleMigration, SOUL_RESNAPSHOT_HINT, } from "../engine/soul-v2.js";
 import { swallow, isUniqueViolation } from "../engine/errors.js";
 import { clamp01 } from "../engine/math.js";
+import { parseDatetimeMs } from "../engine/observability.js";
 import { log } from "../engine/log.js";
 import { stripStructuralTags } from "../engine/sanitize.js";
+import { extractModelJson, MODEL_RESULTS_MAX_CHARS } from "../engine/model-json.js";
+import { SKILL_NAME_RE } from "./create-skill.js";
+import { isSeedName, isSeedForkName } from "../engine/seed-skills.js";
+import { extractionRole, splitUserTurn, verifyUserQuotes } from "../engine/quote-check.js";
 import { commitKnowledge, linkConceptCrossLink } from "../engine/commit.js";
+import { countSessionGems, GEMS_PER_CALL_MAX, GEMS_PER_SESSION_MAX, GEM_CONTENT_MAX, GEM_NAME_MAX, GEM_LINKS_MAX, GEM_SOURCE_MAX, GEM_SOURCE_TYPE_MAX, GEM_SOURCE_DESCRIPTION_MAX, } from "../engine/write-caps.js";
 import { assertRecordId } from "../engine/surreal.js";
+import { getDrainBinding, isRegisteredDrainSession, isRetiredDrainSession, boundDrainItem, drainSessionUsesModel, UNREGISTERED_DRAIN_REFUSAL, } from "../engine/drain-registry.js";
+import { parseSegmentArg, segmentErrorResult, planFetchPayload, renderSegment, outOfRangeError, logSegmented, resolveFetchSegmentMaxChars, rememberSessionSegments, sessionSegmentPlan, forgetSessionSegments, } from "./fetch-segments.js";
+import { MAX_WORK_ATTEMPTS, MAX_DRAIN_REFUNDS, PARKED_WORK_JOB } from "../engine/work-queue.js";
+export { MAX_WORK_ATTEMPTS, MAX_DRAIN_REFUNDS, PARKED_WORK_JOB };
+const MAINTENANCE_ERROR = "error";
+const QUEUE_DONE = { empty: true, message: "No pending work items. You are done." };
+/** Second (and later) fetch from an auto-drain session: one item per process. */
+export const DRAIN_SESSION_DONE = {
+    empty: true,
+    message: "This session's one work item has already been handed out. There is no more work for you: stop now.",
+};
 // ── Helpers ──────────────────────────────────────────────────────────────────
 /**
  * Walk the .cause chain so wrapped errors (e.g. createArtifact wrapping a
@@ -70,52 +88,127 @@ const skillSchema = {
     },
     required: ["name", "description", "steps"],
 };
-// Soul document schema (matches soul.ts)
-const soulSchema = {
-    type: "object",
-    properties: {
-        working_style: { type: "array", items: { type: "string" } },
-        emotional_dimensions: {
-            type: "array",
-            items: {
-                type: "object",
-                properties: { dimension: { type: "string" }, description: { type: "string" } },
-                required: ["dimension", "description"],
-                additionalProperties: false,
-            },
-        },
-        self_observations: { type: "array", items: { type: "string" } },
-        earned_values: {
-            type: "array",
-            items: {
-                type: "object",
-                properties: { value: { type: "string" }, grounded_in: { type: "string" } },
-                required: ["value", "grounded_in"],
-                additionalProperties: false,
-            },
-        },
-    },
-    required: ["working_style", "emotional_dimensions", "self_observations", "earned_values"],
-};
-// PR #22 follow-up: soul_evolve embeds a PARTIAL variant of the soul schema.
-// Embedding `soulSchema` itself would mark all four sections `required` —
-// contradicting the "return ONLY changed sections / return {}" contract and
-// pushing agents to echo every section on every run. reviseSoul REPLACES a
-// section wholesale, so a pressured, imperfect echo silently degrades stored
-// identity data. Same section shapes; nothing required.
-const soulEvolveSchema = {
-    type: "object",
-    properties: soulSchema.properties,
-    required: [],
-};
 /** Per-text cap for soul work-item inputs (reflections / causal chains /
  *  monologues). The row LIMITs bound the count but not the size — one 5KB
  *  monologue bloats the payload the drain agent must read. 600 chars covers
  *  a normal multi-sentence reflection; the extraction path's 30k transcript
  *  cap is the same idea at transcript scale. */
-const SOUL_INPUT_TEXT_CAP = 600;
 function capSoulInput(s) {
-    return String(s ?? "").slice(0, SOUL_INPUT_TEXT_CAP);
+    return String(s ?? "").slice(0, SOUL_EXPERIENCE_TEXT_CAP);
+}
+// ── coalesced_extraction payload sizing ─────────────────────────────────────
+//
+// 2026-09-24 root cause (memory:7o5uuue0tttmapk17mnq): the transcript budget
+// used to be computed as 30000 MINUS the preamble length. Tier-0 grew past
+// 30k chars (68k on the founder's install), the end index went NEGATIVE, and
+// `String.slice(0, negative)` BLANKS any transcript shorter than the overshoot
+// and keeps only the OLDEST head of longer ones. Every coalesced extraction
+// since the crossing shipped an empty or head-only transcript, and the blank-
+// transcript guard ran BEFORE the slice so it never caught it. The two budgets
+// below are independent so neither can ever consume the other.
+/** Turns fetched at commit to verify user quotes (wider than the payload's 50
+ *  so a resumed session still holds the quoted turn). */
+const QUOTE_CHECK_TURN_WINDOW = 200;
+/** Chars of conversation transcript a coalesced_extraction payload carries. */
+export const EXTRACTION_TRANSCRIPT_CHAR_BUDGET = 30_000;
+/** Chars of tier-0 rules the extractor judges `rules_compliance` against.
+ *  Equal to the tier-0 admission cap (graph-context TIER0_ADMISSION_CAP), so
+ *  every admitted rule is seen. Rules over it (only possible through writers
+ *  that bypass admission) are omitted WHOLE, lowest priority first, and the
+ *  omission is stated inside the preamble so the judge knows what it lacks —
+ *  never truncated mid-clause (a half rule cannot be judged against). */
+export const EXTRACTION_RULES_CHAR_BUDGET = 60_000;
+/** Tier-0 categories that are identity, not rules. The soul sections (working
+ *  style / self-observations / earned values / persona) are the largest tier-0
+ *  rows and say nothing about what the assistant was REQUIRED to do, so they
+ *  are excluded from the compliance preamble. */
+const NON_RULE_CATEGORIES = new Set([...SOUL_DIRECTIVE_CATEGORIES, "identity"]);
+/** The tier-0 rules the extractor judges `rules_compliance` against, as a
+ *  list delivered in `data.active_rules` (separate from the turns, so a turn's
+ *  text can never pose as a rule and a rule can never pose as a turn).
+ *  Verbatim rule text — no per-rule truncation — fitted whole against
+ *  EXTRACTION_RULES_CHAR_BUDGET in priority order; omitted rules are named in
+ *  a trailing "[notice]" entry. Exported for the regression test. */
+export function buildActiveRules(tier0) {
+    const rules = tier0
+        .filter((d) => !NON_RULE_CATEGORIES.has(String(d.category ?? "")))
+        .sort((a, b) => (b.priority ?? 50) - (a.priority ?? 50));
+    if (rules.length === 0)
+        return [];
+    const lines = [];
+    const omitted = [];
+    let used = 0;
+    for (const d of rules) {
+        const line = `[${d.category}] ${d.text}`;
+        if (used + line.length + 1 > EXTRACTION_RULES_CHAR_BUDGET) {
+            omitted.push(`${String(d.id)} (p${d.priority ?? 50}, ${d.text.length} chars, "${d.text.slice(0, 40).replace(/\s+/g, " ")}…")`);
+            continue;
+        }
+        lines.push(line);
+        used += line.length + 1;
+    }
+    if (omitted.length > 0) {
+        lines.push(`[notice] ${omitted.length} lower-priority rule(s) omitted for size ` +
+            `(rules budget ${EXTRACTION_RULES_CHAR_BUDGET} chars): ${omitted.join("; ")}. ` +
+            `Judge compliance against the rules shown; do not penalize for rules you cannot see.`);
+    }
+    return lines;
+}
+const TURN_TEXT_MAX = 1500;
+const TURN_ATTACHED_MAX = 1000;
+const TURN_RESULT_MAX = 500;
+/** Build the structured turn list, text sliced as buildTranscript slices it.
+ *  A user turn's `text` is only what the user typed (the same text the quote
+ *  check matches against); frames attached to the prompt go to `attached`. */
+export function toExtractionTurns(turns) {
+    return turns.map((t, i) => {
+        const role = extractionRole(t);
+        const out = { i, role, text: "" };
+        if (role === "user") {
+            const { own, attached } = splitUserTurn(t.text ?? "");
+            out.text = stripStructuralTags(own.slice(0, TURN_TEXT_MAX));
+            const att = stripStructuralTags(attached.slice(0, TURN_ATTACHED_MAX)).trim();
+            if (att)
+                out.attached = att;
+        }
+        else {
+            out.text = stripStructuralTags((t.text ?? "").slice(0, TURN_TEXT_MAX));
+        }
+        if (role === "tool" && t.tool_name)
+            out.tool = stripStructuralTags(String(t.tool_name)).slice(0, 64);
+        if (t.tool_result)
+            out.tool_result = stripStructuralTags(String(t.tool_result).slice(0, TURN_RESULT_MAX));
+        if (Array.isArray(t.file_paths) && t.file_paths.length > 0) {
+            out.files = t.file_paths.slice(0, 20).map((f) => stripStructuralTags(String(f)).slice(0, 300));
+        }
+        return out;
+    });
+}
+/** Fit the turn list into EXTRACTION_TRANSCRIPT_CHAR_BUDGET, measured as the
+ *  serialized JSON. Over budget, the FIRST turn is kept (task framing: what
+ *  the user asked for — the head the 2026-09-24 fix preserved) and the oldest
+ *  turns after it are dropped until the list fits, so the session's ending
+ *  (outcome, corrections, what is unfinished) always survives. Returns the
+ *  kept turns and how many were dropped. */
+export function fitTurns(turns, budget = EXTRACTION_TRANSCRIPT_CHAR_BUDGET) {
+    const sizes = turns.map((t) => JSON.stringify(t).length);
+    // Serialized array: brackets + elements + separating commas.
+    const total = (n, sum) => 2 + sum + Math.max(0, n - 1);
+    let sum = sizes.reduce((a, b) => a + b, 0);
+    if (total(turns.length, sum) <= budget)
+        return { turns, elided: 0 };
+    // The head is kept only when it is a small share of the budget; otherwise it
+    // is dropped like any other old turn.
+    const keepHead = turns.length > 1 && sizes[0] <= budget / 4;
+    let from = keepHead ? 1 : 0;
+    let n = turns.length;
+    while (from < turns.length && total(n, sum) > budget) {
+        sum -= sizes[from];
+        n--;
+        from++;
+    }
+    const kept = keepHead ? [turns[0], ...turns.slice(from)] : turns.slice(from);
+    return { turns: kept, elided: turns.length - kept.length };
 }
 // ── fetch_pending_work ───────────────────────────────────────────────────────
 /**
@@ -137,21 +230,35 @@ function capSoulInput(s) {
  * http-api health cache) deliberately keep the RAW count — they measure
  * queue depth / 7-day purge risk, not actionability.
  */
-export async function countActionablePendingWork(store) {
+export async function countActionablePendingWork(store, opts = {}) {
     if (!store.isAvailable())
         return 0;
+    // Rows at the retry bound are never claimed (they are parked on the next
+    // fetch), so they are not actionable either.
     const rows = await store.queryFirst(`SELECT work_type, count() AS n FROM pending_work
        WHERE status = "pending" AND (active = true OR active IS NONE)
-       GROUP BY work_type`);
+         AND (attempts ?? 0) < $max
+       GROUP BY work_type`, { max: MAX_WORK_ATTEMPTS });
     if (rows.length === 0)
         return 0;
     // Probe each global-eligibility condition at most once per call.
     let causalEligible = null;
-    let soulEvolveEligible = null;
+    let soulState;
+    const soul = async () => {
+        if (soulState === undefined)
+            soulState = await readSoulState(store).catch(() => null);
+        return soulState;
+    };
     let soulGenReady = null;
     let total = 0;
     for (const r of rows) {
         const n = r.n ?? 0;
+        // Soul work is served ONLY to a daemon-launched opus extractor (the soul
+        // lane in claimNextWorkItem), never to an in-session drain — so it is
+        // actionable for the auto-drain's spawn decision and never for the
+        // "DRAIN NOW" banners, whose reader could not be handed it.
+        if (isSoulWorkType(r.work_type) && !opts.includeSoul)
+            continue;
         switch (r.work_type) {
             case "coalesced_extraction":
                 // Content-gated at enqueue (userTurnCount >= 2); the blank-transcript
@@ -168,9 +275,7 @@ export async function countActionablePendingWork(store) {
                 // Zombie guard (mirrors buildWorkPayload): graduation signals are
                 // volume counts that never regress, so `ready` stays true forever
                 // once met — but a generate item is only actionable while NO soul
-                // exists. Counting post-graduation stragglers re-created the
-                // empty-drain banner for items that would self-complete (or, pre-fix,
-                // burn a synthesis and fail at commit).
+                // exists.
                 if (soulGenReady === null) {
                     soulGenReady = await (async () => {
                         if (await hasSoul(store))
@@ -182,10 +287,12 @@ export async function countActionablePendingWork(store) {
                     total += n;
                 break;
             case "soul_evolve":
-                if (soulEvolveEligible === null)
-                    soulEvolveEligible = await hasNewSoulExperience(store);
-                if (soulEvolveEligible)
+                if (await hasNewSoulExperience(store, await soul()))
                     total += n;
+                break;
+            case "soul_consolidate":
+                if (soulConsolidationActionable(await soul()))
+                    total += Math.min(n, 1);
                 break;
             default:
                 // Unknown work types self-complete empty in buildWorkPayload (they
@@ -209,18 +316,25 @@ async function hasEligibleCausalChains(store) {
         return false;
     }
 }
-/** Soul exists AND there is new experience (reflection/causal_chain/monologue)
- *  since soul.updated_at. Mirrors buildWorkPayload case "soul_evolve". */
-async function hasNewSoulExperience(store) {
+/** The watermark new soul experience is measured from: the v2 watermark, or
+ *  (a soul that never had one) its last update. */
+function soulSince(s) {
+    return s.experienceWatermark ?? s.updatedAt;
+}
+/** The v2 soul is live, nothing is staged or consolidating, and there is
+ *  experience (reflection / causal_chain / monologue) newer than its
+ *  watermark. Mirrors buildWorkPayload case "soul_evolve". */
+async function hasNewSoulExperience(store, s) {
     try {
-        const soul = await getSoul(store);
-        if (!soul)
+        if (!isSoulLive(s) || s.overflow || s.consolidation?.state === "pending")
             return false;
-        const since = soul.updated_at;
+        const since = soulSince(s);
+        if (since === null || since === undefined)
+            return false;
         const [r, c, m] = await Promise.all([
-            store.queryFirst(`SELECT count() AS n FROM reflection WHERE created_at > $since GROUP ALL`, { since }).catch(() => []),
-            store.queryFirst(`SELECT count() AS n FROM causal_chain WHERE created_at > $since GROUP ALL`, { since }).catch(() => []),
-            store.queryFirst(`SELECT count() AS n FROM monologue WHERE timestamp > $since GROUP ALL`, { since }).catch(() => []),
+            store.queryFirst(`SELECT count() AS n FROM reflection WHERE created_at > <datetime>$since GROUP ALL`, { since }).catch(() => []),
+            store.queryFirst(`SELECT count() AS n FROM causal_chain WHERE created_at > <datetime>$since GROUP ALL`, { since }).catch(() => []),
+            store.queryFirst(`SELECT count() AS n FROM monologue WHERE timestamp > <datetime>$since GROUP ALL`, { since }).catch(() => []),
         ]);
         return (r[0]?.n ?? 0) + (c[0]?.n ?? 0) + (m[0]?.n ?? 0) > 0;
     }
@@ -228,142 +342,505 @@ async function hasNewSoulExperience(store) {
         return false;
     }
 }
-export async function handleFetchPendingWork(state, _session, _args) {
+/**
+ * Revert a claimed row to "pending", or park it once it has used up its
+ * attempts — one atomic check-and-act. The compound UNIQUE on
+ * (session_id, work_type, status) means we can't blindly UPDATE status to
+ * "pending" because that revives a duplicate when a sibling row for the same
+ * (session_id, work_type) already exists in ANY status. A revived row would
+ * later collide at commit_work_results time when it transitions to
+ * "completed" (or "failed") and the sibling terminal row already occupies
+ * that triple (canonical symptom 2026-05-15: "Database index
+ * pw_session_worktype_status_unique already contains [262f8e79-...,
+ * soul_evolve, completed]" on every fetch). The index only constrains the
+ * TARGET triple, so only a sibling already in the target status blocks the
+ * move: a pending sibling blocks a revert (it will do this work), a parked
+ * sibling blocks a park. Then this row is the redundant copy and is archived;
+ * otherwise it is parked at MAX_WORK_ATTEMPTS or returned to the queue.
+ * A later terminal transition is safe either way: markTerminal archives a row
+ * whose terminal triple is already held.
+ *
+ * Until 2026-12 ANY active sibling (completed, failed, parked) archived the
+ * row: a resumed session's second extraction, whose first run had completed,
+ * was silently archived by its first API blip and never claimed again.
+ *
+ * v0.7.95 append-only: the sibling branch was a DELETE; it now soft-archives
+ * via active=false + archive_reason so the forensic trail survives.
+ *
+ * `guard` is appended to every UPDATE (e.g. `WHERE status = "processing" AND
+ * drain_session = $ds`) so a revert can only touch the claim it was meant for.
+ * Bindings: $sid, $wt, $max, $reason, $archiveReason (+ whatever the guard
+ * names).
+ */
+function revertOrParkSql(id, guard) {
+    return `BEGIN TRANSACTION;
+     LET $attempts = (SELECT VALUE attempts FROM ${id})[0] ?? 0;
+     LET $target = IF $attempts >= $max THEN "parked" ELSE "pending" END;
+     LET $siblings = (SELECT id FROM pending_work
+       WHERE session_id = $sid AND work_type = $wt AND status = $target AND id != ${id}
+         AND (active = true OR active IS NONE) LIMIT 1);
+     IF array::len($siblings) > 0 THEN
+       UPDATE ${id} SET
+         active = false,
+         archived_at = time::now(),
+         completed_at = time::now(),
+         archived_status = $target,
+         archive_reason = $archiveReason${guard}
+     ELSE IF $target = "parked" THEN
+       UPDATE ${id} SET status = "parked", parked_at = time::now(), parked_reason = $reason${guard}
+     ELSE
+       UPDATE ${id} SET status = "pending", drain_session = NONE, validation_rejects = NONE${guard}
+     END;
+     COMMIT TRANSACTION;`;
+}
+/** Write the maintenance_runs error row + log line for a newly parked item.
+ *  Best-effort: failing to RECORD a park must never break the claim path. */
+async function recordParkEvent(state, workId, workType, reason) {
+    log.warn(`[pending_work] PARKED ${workType} (${workId}) after ${MAX_WORK_ATTEMPTS} attempts: ${reason}. It will not be retried until unparked (node scripts/unpark-work.mjs).`);
+    try {
+        await state.store.queryExec(`CREATE maintenance_runs CONTENT $data`, {
+            data: {
+                job: PARKED_WORK_JOB,
+                // maintenance_runs status, not a pending_work one (kept out of the
+                // literal `status: "…"` shape the schema-drift test scans for).
+                status: MAINTENANCE_ERROR,
+                rows_affected: 1,
+                duration_ms: 0,
+                error: (`${workType} ${workId} parked after ${MAX_WORK_ATTEMPTS} attempts without a commit (${reason}); ` +
+                    `it is kept but no longer retried — inspect and requeue with node scripts/unpark-work.mjs`).slice(0, 600),
+            },
+        });
+    }
+    catch (e) {
+        swallow("pending-work:recordPark", e);
+    }
+}
+/** After a revert-or-park transaction: record a park if that is what happened. */
+async function noteIfParked(state, workId, reason) {
+    const after = await state.store.queryFirst(`SELECT status, work_type, active FROM ${workId}`).catch(() => []);
+    const row = after[0];
+    if (row?.status === "parked" && row.active !== false) {
+        await recordParkEvent(state, workId, String(row.work_type ?? "?"), reason);
+        // A consolidation whose extractor never commits (crash, refusal, timeout)
+        // counts as a consolidation failure too: the backoff and the stall limit
+        // then bound how often it is re-enqueued.
+        if (row.work_type === "soul_consolidate") {
+            await recordSoulConsolidationFailure(state.store, `work item parked: ${reason}`)
+                .catch((e) => swallow.warn("pending-work:soulParkFailure", e));
+        }
+        return "parked";
+    }
+    return "other";
+}
+/**
+ * Stale recovery: rows stuck in "processing"/"committing" for more than 10
+ * minutes (a crashed or killed extractor) go back to the queue — or are parked
+ * once they have used up their attempts.
+ */
+async function recoverStaleWork(state) {
     const { store } = state;
+    try {
+        // ORDER BY created_at ASC: without this, the sibling SELECT below
+        // picks at random. Under multi-stuck conditions that can DELETE the
+        // wrong row. Stable ordering ensures the oldest stuck row is recovered
+        // first, matching FIFO intuition.
+        const stuck = await store.queryFirst(
+        // M2: key the stale window off processing_started_at (when the row was
+        // CLAIMED), falling back to created_at for legacy rows — otherwise a
+        // long-but-healthy extraction created >10m ago but claimed seconds ago
+        // is wrongly reverted while the drainer is still working it (feeds the
+        // C1 double-write). Also catch the transient "committing" state so a
+        // crash between the commit-CAS and markTerminal can't wedge a row.
+        // S5: also SELECT won_chain_ids — a stuck causal_graduate row claimed
+        // (graduated_at-stamped) its chains at fetch time; recovering the work
+        // item must also un-stamp those chains or they strand permanently.
+        `SELECT id, session_id, work_type, won_chain_ids FROM pending_work
+         WHERE (status = "processing" OR status = "committing")
+           AND (processing_started_at ?? created_at) < time::now() - 10m
+           AND (active = true OR active IS NONE)
+         ORDER BY created_at ASC`);
+        for (const row of stuck) {
+            try {
+                assertRecordId(String(row.id));
+                // S5: lost-RPC / crash between a causal_graduate fetch-claim and its
+                // commit leaves the work item stuck AND its won chains graduated_at-
+                // stamped but never synthesized into a skill — the commit-path R8
+                // un-stamp (handleCommitWorkResults catch / no-op) never ran because
+                // no commit arrived. Re-open those chains here BEFORE reverting/
+                // archiving the work item, mirroring the commit-path un-stamp helper,
+                // so a later causal_graduate fetch retries them instead of stranding
+                // them. Idempotent (resets only still-stamped rows) and best-effort:
+                // a failed un-stamp just defers retry until new chains re-cross the
+                // cnt>=3 bar (same fallback as the commit-path R8 recovery).
+                if (row.work_type === "causal_graduate") {
+                    await unstampGraduatedChains({ id: String(row.id), won_chain_ids: row.won_chain_ids }, state).catch(err => swallow.warn("pending-work:stale-recovery-unstamp", err));
+                }
+                const reason = "stale: no commit within 10 minutes of the claim";
+                await store.queryExec(revertOrParkSql(String(row.id), ""), {
+                    sid: row.session_id, wt: row.work_type, max: MAX_WORK_ATTEMPTS,
+                    reason, archiveReason: "stale_recovery_sibling_won",
+                });
+                await noteIfParked(state, String(row.id), reason);
+            }
+            catch (e) {
+                swallow.warn("pending-work:stale-recovery-row", e);
+            }
+        }
+    }
+    catch (e) {
+        swallow.warn("pending-work:stale-recovery", e);
+    }
+}
+/**
+ * Park pending rows that already reached the retry bound (the claim below
+ * never takes them, and countActionablePendingWork ignores them, so left as
+ * "pending" they would sit invisible). The 'parked' triple is subject to the
+ * same (session, work_type, status) UNIQUE index as the terminal statuses, so
+ * this mirrors markTerminal's sibling handling: if an active parked sibling
+ * already exists, this row is the redundant copy and is soft-archived.
+ */
+async function parkExhaustedPending(state) {
+    const { store } = state;
+    try {
+        const rows = await store.queryFirst(`SELECT id, session_id, work_type FROM pending_work
+         WHERE status = "pending" AND (active = true OR active IS NONE)
+           AND (attempts ?? 0) >= $max
+         LIMIT 50`, { max: MAX_WORK_ATTEMPTS });
+        for (const row of rows) {
+            try {
+                const id = String(row.id);
+                assertRecordId(id);
+                const reason = `reached ${MAX_WORK_ATTEMPTS} attempts while pending`;
+                await store.queryExec(`BEGIN TRANSACTION;
+           LET $siblings = (SELECT id FROM pending_work
+             WHERE session_id = $sid AND work_type = $wt AND status = "parked" AND id != ${id}
+               AND (active = true OR active IS NONE) LIMIT 1);
+           IF array::len($siblings) > 0 THEN
+             UPDATE ${id} SET
+               active = false,
+               archived_at = time::now(),
+               archived_status = "parked",
+               archive_reason = "park_sibling_canonical",
+               parked_at = time::now(),
+               parked_reason = $reason
+             WHERE status = "pending"
+           ELSE
+             UPDATE ${id} SET status = "parked", parked_at = time::now(), parked_reason = $reason
+             WHERE status = "pending"
+           END;
+           COMMIT TRANSACTION;`, { sid: row.session_id, wt: row.work_type, reason });
+                await noteIfParked(state, id, reason);
+            }
+            catch (e) {
+                swallow.warn("pending-work:park-exhausted-row", e);
+            }
+        }
+    }
+    catch (e) {
+        swallow.warn("pending-work:park-exhausted", e);
+    }
+}
+/**
+ * Return a claimed row to the queue right away (or park it, at the retry
+ * bound) instead of waiting for the 10-minute stale recovery. Used when the
+ * payload build throws, and by the auto-drain when its child exits without
+ * committing. `drainSession` restricts the revert to the claim that session
+ * holds; `countAttempt` charges an attempt first (for a claim that never
+ * reached the point where attempts are counted); `refundAttempt` takes back
+ * the one a drain fetch charged. Best-effort, never throws.
+ */
+export async function revertClaimedItem(state, workId, opts) {
+    try {
+        assertRecordId(workId);
+        const rows = await state.store.queryFirst(`SELECT id, session_id, work_type, won_chain_ids, status, drain_session, active FROM ${workId}`);
+        const row = rows[0];
+        if (!row || row.status !== "processing" || row.active === false)
+            return "noop";
+        if (opts.drainSession !== undefined && row.drain_session !== opts.drainSession)
+            return "noop";
+        const dsBinding = opts.drainSession !== undefined ? { ds: opts.drainSession } : {};
+        const guard = opts.drainSession !== undefined
+            ? ` WHERE status = "processing" AND drain_session = $ds`
+            : ` WHERE status = "processing"`;
+        if (opts.countAttempt) {
+            await state.store.queryExec(`UPDATE ${workId} SET attempts = (attempts ?? 0) + 1${guard}`, dsBinding);
+        }
+        else if (opts.refundAttempt) {
+            // The auto-drain's refund of the attempt the fetch charged, when the run
+            // failed for reasons outside the item (non-zero exit, an API/transport
+            // error on stderr): applied before the park decision, so a short outage
+            // parks nothing. At most MAX_DRAIN_REFUNDS per item, counted on the row
+            // (final review N1): an item that itself makes the CLI fail is charged
+            // from then on and parked, instead of being refunded forever.
+            const refunded = await state.store.queryFirst(`UPDATE ${workId} SET attempts = math::max([0, (attempts ?? 0) - 1]), refunds = (refunds ?? 0) + 1${guard} AND (refunds ?? 0) < $maxRefunds RETURN AFTER`, { ...dsBinding, maxRefunds: MAX_DRAIN_REFUNDS });
+            if (refunded.length === 0) {
+                log.warn(`[pending_work] ${workId}: already refunded ${MAX_DRAIN_REFUNDS} times — this failure is charged (${opts.reason})`);
+            }
+        }
+        if (row.work_type === "causal_graduate") {
+            await unstampGraduatedChains(row, state).catch(err => swallow.warn("pending-work:revert-unstamp", err));
+        }
+        await state.store.queryExec(revertOrParkSql(workId, guard), {
+            sid: row.session_id, wt: row.work_type, max: MAX_WORK_ATTEMPTS,
+            reason: opts.reason, archiveReason: "revert_sibling_won", ...dsBinding,
+        });
+        if ((await noteIfParked(state, workId, opts.reason)) === "parked")
+            return "parked";
+        const after = await state.store.queryFirst(`SELECT status, active FROM ${workId}`);
+        if (after[0]?.active === false)
+            return "archived";
+        return after[0]?.status === "pending" ? "reverted" : "noop";
+    }
+    catch (e) {
+        swallow.warn("pending-work:revertClaimedItem", e);
+        return "noop";
+    }
+}
+/**
+ * Claim the next work item and build its payload: stale recovery, parking of
+ * exhausted rows, then the claim loop (skipping items that self-complete).
+ *
+ * Two callers:
+ *   - an in-session fetch_pending_work (drainSession unset): the claim itself
+ *     counts the attempt, since the payload goes straight to a model.
+ *   - the auto-drain scheduler (drainSession = the UUID it is about to launch
+ *     a child with): the row is stamped with that session and the attempt is
+ *     counted when the child actually fetches it, so a child that never
+ *     starts (spawn error, a CLI that dies at launch) does not use up the
+ *     item's attempts.
+ *
+ * Throws on a database error (the caller reports it).
+ */
+export async function claimNextWorkItem(state, opts = {}) {
+    const { store } = state;
+    // Soul lane: soul_generate / soul_evolve / soul_consolidate are handed ONLY
+    // to an extractor this daemon launched itself with --model opus (registered
+    // in drain-registry before the claim, so a session cannot claim the lane by
+    // saying so). Every other claimer — an in-session fetch, a non-opus drain —
+    // gets the normal lane, which never contains a soul item.
+    const soulLane = opts.lane === "soul";
+    if (soulLane && !drainSessionUsesModel(opts.drainSession, "opus")) {
+        throw new Error("the soul lane is only served to a registered opus drain session");
+    }
+    await recoverStaleWork(state);
+    await parkExhaustedPending(state);
+    const drain = opts.drainSession !== undefined;
+    // validation_rejects counts malformed commits within ONE attempt: a new
+    // claim starts with the full RESULT_MAX_REJECTS budget (final review N8 — a
+    // re-claimed item used to fail on its first malformed reply). Per item the
+    // total stays bounded: at most MAX_WORK_ATTEMPTS charged attempts (plus
+    // MAX_DRAIN_REFUNDS refunded ones), each ending at its third reject.
+    const claimSet = drain
+        ? `drain_session = $ds, validation_rejects = NONE`
+        : `attempts = (attempts ?? 0) + 1, drain_session = NONE, validation_rejects = NONE`;
+    const laneFilter = soulLane ? `work_type IN $soulTypes` : `work_type NOT IN $soulTypes`;
+    // 0.7.119 skip-ahead loop: several payload builders SELF-COMPLETE their
+    // item when nothing is eligible (causal_graduate with no ungraduated
+    // chains, soul_evolve with no new experience, blank-transcript
+    // extraction) and return `empty:true`. Handing that to the drain agent
+    // burned a full agent round-trip per empty item, and the agent narrating
+    // "the work was empty" per item read like a pipeline failure (founder
+    // report 2026-06-11). Loop past self-completed items daemon-side; only a
+    // REAL payload or the final done-message reaches the agent. Bounded so a
+    // pathological queue of empties can't spin forever.
+    const MAX_SELF_COMPLETED_SKIPS = 10;
+    for (let pass = 0;; pass++) {
+        // Claim the highest-priority pending item. SELECT-then-conditional-
+        // UPDATE: the WHERE status="pending" on the UPDATE acts as an
+        // optimistic lock so concurrent claimers don't double-process.
+        const candidates = await store.queryFirst(`SELECT id FROM pending_work
+         WHERE status = "pending"
+           AND (active = true OR active IS NONE)
+           AND (attempts ?? 0) < $max
+           AND ${laneFilter}
+         ORDER BY priority ASC, created_at ASC LIMIT 3`, { max: MAX_WORK_ATTEMPTS, soulTypes: [...SOUL_WORK_TYPES] });
+        if (candidates.length === 0)
+            return { workId: null, payload: { ...QUEUE_DONE } };
+        let item = null;
+        for (const candidate of candidates) {
+            const claimedId = String(candidate.id);
+            assertRecordId(claimedId);
+            // Direct interpolation safe: assertRecordId validates format above.
+            // WHERE status="pending" ensures only the first claimer wins the race.
+            const items = await store.queryFirst(`UPDATE ${claimedId} SET status = "processing", processing_started_at = time::now(), ${claimSet} WHERE status = "pending" AND (attempts ?? 0) < $max AND ${laneFilter} RETURN AFTER`, drain
+                ? { max: MAX_WORK_ATTEMPTS, ds: opts.drainSession, soulTypes: [...SOUL_WORK_TYPES] }
+                : { max: MAX_WORK_ATTEMPTS, soulTypes: [...SOUL_WORK_TYPES] });
+            if (items.length > 0) {
+                item = items[0];
+                break;
+            }
+        }
+        if (!item)
+            return { workId: null, payload: { ...QUEUE_DONE } };
+        const workId = String(item.id);
+        log.info(`[pending_work] Claimed ${item.work_type} (${workId})${drain ? ` for drain session ${opts.drainSession}` : ""}${soulLane ? " (soul lane, opus)" : ""}`);
+        let result;
+        try {
+            result = await buildWorkPayload(item, state);
+        }
+        catch (e) {
+            // A payload that cannot be built must not sit "processing" for the
+            // 10-minute stale window, and an item whose build always throws must
+            // not loop forever: revert now, charging the attempt on the drain path
+            // (where the claim did not).
+            await revertClaimedItem(state, workId, {
+                reason: `payload build failed: ${serializeError(e).slice(0, 200)}`,
+                drainSession: opts.drainSession,
+                countAttempt: drain,
+            });
+            throw e;
+        }
+        if (result.empty === true && pass < MAX_SELF_COMPLETED_SKIPS) {
+            // Builder already marked the item terminal — move on to real work.
+            log.info(`[pending_work] ${item.work_type} (${workId}) self-completed empty — skipping ahead`);
+            continue;
+        }
+        return { workId, payload: result };
+    }
+}
+/** fetch_pending_work for a registered auto-drain session: its one bound
+ *  item, and nothing else ever. The attempt is counted on the first fetch —
+ *  the moment a model receives the payload — and the stale window restarts.
+ *
+ *  Idempotent: a repeated fetch from the same session gets the SAME payload
+ *  again, without a second charge, while the row is still "processing" under
+ *  this session id. The relay retries a call once after a transient IPC error;
+ *  when the first response was lost after the serve, the retry used to get
+ *  "done", the child stopped, and the item was reverted with the attempt
+ *  charged for nothing. Once the row is committed, reverted or re-claimed,
+ *  every fetch is "done". */
+async function serveBoundDrainItem(state, sessionId, segment) {
+    const { store } = state;
+    if (!store.isAvailable())
+        return text("Database unavailable. Cannot fetch pending work.");
+    const bound = boundDrainItem(sessionId);
+    if (!bound)
+        return text(JSON.stringify(DRAIN_SESSION_DONE));
+    const { binding, workId, payload } = bound;
+    try {
+        assertRecordId(workId);
+        const first = binding.charge === null;
+        if (first) {
+            // Concurrent fetches share this one charge (never two attempts per launch).
+            binding.charge = store.queryFirst(`UPDATE ${workId} SET attempts = (attempts ?? 0) + 1, processing_started_at = time::now()
+           WHERE status = "processing" AND drain_session = $ds RETURN AFTER`, { ds: sessionId }).then((owned) => {
+                if (owned.length > 0)
+                    binding.charged = true;
+                return owned.length > 0;
+            });
+        }
+        let owned;
+        try {
+            owned = await binding.charge;
+        }
+        catch (e) {
+            // The charge itself failed: let a retry charge again.
+            binding.charge = null;
+            throw e;
+        }
+        if (owned && !first) {
+            // A repeat fetch: serve only while the row is still this session's claim
+            // (not yet committed, reverted or re-claimed).
+            const still = await store.queryFirst(`SELECT id FROM ${workId} WHERE status = "processing" AND drain_session = $ds`, { ds: sessionId });
+            owned = still.length > 0;
+        }
+        // The claim was lost (recovered and re-claimed elsewhere) or the item is
+        // already committed: hand out nothing rather than a payload whose commit
+        // would be refused.
+        if (!owned) {
+            if (first)
+                log.warn(`[pending_work] drain session ${sessionId}: bound item ${workId} is no longer held by it — serving nothing`);
+            return text(JSON.stringify(DRAIN_SESSION_DONE));
+        }
+        // Large payloads are delivered in segments (fetch-segments.ts). Every
+        // segment is a slice of THIS bound payload, served under the same charge
+        // and the same row-ownership check as a whole fetch: segment k never
+        // claims, re-builds or charges anything.
+        const budget = resolveFetchSegmentMaxChars();
+        const planned = planFetchPayload(payload, budget);
+        const k = segment ?? 1;
+        let result;
+        if ("whole" in planned) {
+            if (k !== 1)
+                return segmentErrorResult(outOfRangeError(workId, k, 1));
+            result = planned.whole;
+        }
+        else {
+            const r = renderSegment(planned.plan, k);
+            if (!r)
+                return segmentErrorResult(outOfRangeError(workId, k, planned.plan.slices.length));
+            if (k === 1)
+                logSegmented(planned.plan, budget, `drain session ${sessionId}`);
+            result = r;
+        }
+        binding.served = true;
+        const what = "plan" in planned ? ` (segment ${k} of ${planned.plan.slices.length})` : "";
+        log.info(`[pending_work] ${first || k > 1 ? "served" : "re-served (repeat fetch)"} ${workId}${what} to drain session ${sessionId}`);
+        return result;
+    }
+    catch (e) {
+        log.error("[pending_work] drain fetch error:", e);
+        return text(JSON.stringify({ error: serializeError(e) }));
+    }
+}
+/** Drop a session's continuable segmented item when the session is removed
+ *  (once per GlobalPluginState; mock states without the hook are skipped). */
+const segmentHookedStates = new WeakSet();
+function ensureSegmentSessionHook(state) {
+    if (segmentHookedStates.has(state) || typeof state?.onSessionRemoved !== "function")
+        return;
+    segmentHookedStates.add(state);
+    state.onSessionRemoved((sid) => forgetSessionSegments(sid));
+}
+export async function handleFetchPendingWork(state, session, args) {
+    const { store } = state;
+    const sessionId = session?.sessionId;
+    // A malformed `segment` is answered with an error before anything is
+    // claimed, charged or read.
+    const seg = parseSegmentArg(args?.segment);
+    // An auto-drain child gets its one bound item and nothing else; a finished
+    // one gets nothing at all (the daemon's tool gate refuses it first; this is
+    // the handler-level backstop).
+    if (isRegisteredDrainSession(sessionId)) {
+        return seg.ok ? serveBoundDrainItem(state, sessionId, seg.segment) : segmentErrorResult(seg.error);
+    }
+    if (isRetiredDrainSession(sessionId))
+        return text(UNREGISTERED_DRAIN_REFUSAL);
+    if (!seg.ok)
+        return segmentErrorResult(seg.error);
+    // An in-session continuation: slice k of the item this session most
+    // recently fetched. Claims nothing and touches no row.
+    const budget = resolveFetchSegmentMaxChars();
+    if (seg.segment !== undefined && sessionId) {
+        const plan = sessionSegmentPlan(sessionId);
+        if (plan) {
+            const r = renderSegment(plan, seg.segment);
+            if (!r)
+                return segmentErrorResult(outOfRangeError(plan.workId, seg.segment, plan.slices.length));
+            log.info(`[pending_work] served segment ${seg.segment} of ${plan.slices.length} of ${plan.workId} to session ${sessionId}`);
+            return r;
+        }
+    }
+    if (seg.segment !== undefined && seg.segment > 1) {
+        return segmentErrorResult(`There is no segmented work item to continue for this session (nothing fetched yet, already committed, or expired). ` +
+            `Call fetch_pending_work with no arguments to get an item.`);
+    }
     if (!store.isAvailable()) {
         return text("Database unavailable. Cannot fetch pending work.");
     }
     try {
-        // Reset stale items stuck in "processing" > 10 min. The compound UNIQUE on
-        // (session_id, work_type, status) means we can't blindly UPDATE status to
-        // "pending" because that revives a duplicate when a sibling row for the
-        // same (session_id, work_type) already exists in ANY status. A revived
-        // row would later collide at commit_work_results time when it transitions
-        // to "completed" (or "failed") and the sibling terminal row already
-        // occupies that triple. Canonical symptom 2026-05-15: fetch_pending_work
-        // returning "Database index pw_session_worktype_status_unique already
-        // contains [262f8e79-..., soul_evolve, completed]" on every call, blocking
-        // the entire claim path. So:
-        //   1. find stuck rows
-        //   2. for each, check for ANY sibling row (excluding self) → DELETE the
-        //      stuck row if any exists; otherwise UPDATE to pending so a sole
-        //      stuck row can still recover. Pre-0.7.75 this check only matched
-        //      sibling "pending" rows, which left completed/failed-sibling cases
-        //      as future collision bombs at commit time.
-        try {
-            // ORDER BY created_at ASC: without this, the sibling SELECT below
-            // picks at random. Under multi-stuck conditions that can DELETE the
-            // wrong row. Stable ordering ensures the oldest stuck row is recovered
-            // first, matching FIFO intuition.
-            const stuck = await store.queryFirst(
-            // M2: key the stale window off processing_started_at (when the row was
-            // CLAIMED), falling back to created_at for legacy rows — otherwise a
-            // long-but-healthy extraction created >10m ago but claimed seconds ago
-            // is wrongly reverted while the drainer is still working it (feeds the
-            // C1 double-write). Also catch the transient "committing" state so a
-            // crash between the commit-CAS and markTerminal can't wedge a row.
-            // S5: also SELECT won_chain_ids — a stuck causal_graduate row claimed
-            // (graduated_at-stamped) its chains at fetch time; recovering the work
-            // item must also un-stamp those chains or they strand permanently.
-            `SELECT id, session_id, work_type, won_chain_ids FROM pending_work
-           WHERE (status = "processing" OR status = "committing")
-             AND (processing_started_at ?? created_at) < time::now() - 10m
-             AND (active = true OR active IS NONE)
-           ORDER BY created_at ASC`);
-            for (const row of stuck) {
-                try {
-                    assertRecordId(String(row.id));
-                    // S5: lost-RPC / crash between a causal_graduate fetch-claim and its
-                    // commit leaves the work item stuck AND its won chains graduated_at-
-                    // stamped but never synthesized into a skill — the commit-path R8
-                    // un-stamp (handleCommitWorkResults catch / no-op) never ran because
-                    // no commit arrived. Re-open those chains here BEFORE reverting/
-                    // archiving the work item, mirroring the commit-path un-stamp helper,
-                    // so a later causal_graduate fetch retries them instead of stranding
-                    // them. Idempotent (resets only still-stamped rows) and best-effort:
-                    // a failed un-stamp just defers retry until new chains re-cross the
-                    // cnt>=3 bar (same fallback as the commit-path R8 recovery).
-                    if (row.work_type === "causal_graduate") {
-                        await unstampGraduatedChains({ id: String(row.id), won_chain_ids: row.won_chain_ids }, state).catch(err => swallow.warn("pending-work:stale-recovery-unstamp", err));
-                    }
-                    // BEGIN/COMMIT around the (sibling-check + DELETE-or-UPDATE) so the
-                    // check-and-act is atomic. The sibling SELECT is unfiltered by
-                    // status (widened in v0.7.75 from "pending"-only): any other row
-                    // for the same (session_id, work_type) triggers DELETE of the
-                    // stuck row. AND id != ${row.id} excludes self from the check so
-                    // we don't see ourselves as our own sibling.
-                    // v0.7.95 append-only: was DELETE of duplicate stuck row — now
-                    // soft-archives via active=false + archive_reason. Sibling
-                    // still exists, so this row is redundant; UPDATE preserves the
-                    // forensic trail without polluting the active queue.
-                    await store.queryExec(`BEGIN TRANSACTION;
-             LET $siblings = (SELECT id FROM pending_work
-               WHERE session_id = $sid AND work_type = $wt AND id != ${row.id}
-                 AND (active = true OR active IS NONE) LIMIT 1);
-             IF array::len($siblings) > 0 THEN
-               UPDATE ${row.id} SET
-                 active = false,
-                 archived_at = time::now(),
-                 completed_at = time::now(),
-                 archive_reason = "stale_recovery_sibling_won"
-             ELSE
-               UPDATE ${row.id} SET status = "pending"
-             END;
-             COMMIT TRANSACTION;`, { sid: row.session_id, wt: row.work_type });
-                }
-                catch (e) {
-                    swallow.warn("pending-work:stale-recovery-row", e);
-                }
-            }
+        const { payload } = await claimNextWorkItem(state);
+        const planned = planFetchPayload(payload, budget);
+        if (sessionId)
+            forgetSessionSegments(sessionId); // one item per session
+        if ("whole" in planned)
+            return planned.whole;
+        logSegmented(planned.plan, budget, `session ${sessionId ?? "(none)"}`);
+        if (sessionId) {
+            ensureSegmentSessionHook(state);
+            rememberSessionSegments(sessionId, planned.plan);
         }
-        catch (e) {
-            swallow.warn("pending-work:stale-recovery", e);
-        }
-        // 0.7.119 skip-ahead loop: several payload builders SELF-COMPLETE their
-        // item when nothing is eligible (causal_graduate with no ungraduated
-        // chains, soul_evolve with no new experience, blank-transcript
-        // extraction) and return `empty:true`. Handing that to the drain agent
-        // burned a full agent round-trip per empty item, and the agent narrating
-        // "the work was empty" per item read like a pipeline failure (founder
-        // report 2026-06-11). Loop past self-completed items daemon-side; only a
-        // REAL payload or the final done-message reaches the agent. Bounded so a
-        // pathological queue of empties can't spin forever.
-        const MAX_SELF_COMPLETED_SKIPS = 10;
-        for (let pass = 0;; pass++) {
-            // Claim the highest-priority pending item. SELECT-then-conditional-
-            // UPDATE: the WHERE status="pending" on the UPDATE acts as an
-            // optimistic lock so concurrent claimers don't double-process.
-            const candidates = await store.queryFirst(`SELECT id FROM pending_work
-           WHERE status = "pending"
-             AND (active = true OR active IS NONE)
-           ORDER BY priority ASC, created_at ASC LIMIT 3`);
-            if (candidates.length === 0) {
-                return text(JSON.stringify({ empty: true, message: "No pending work items. You are done." }));
-            }
-            let item = null;
-            for (const candidate of candidates) {
-                const claimedId = String(candidate.id);
-                assertRecordId(claimedId);
-                // Direct interpolation safe: assertRecordId validates format above.
-                // WHERE status="pending" ensures only the first claimer wins the race.
-                const items = await store.queryFirst(`UPDATE ${claimedId} SET status = "processing", processing_started_at = time::now() WHERE status = "pending" RETURN AFTER`);
-                if (items.length > 0) {
-                    item = items[0];
-                    break;
-                }
-            }
-            if (!item) {
-                return text(JSON.stringify({ empty: true, message: "No pending work items. You are done." }));
-            }
-            log.info(`[pending_work] Claimed ${item.work_type} (${item.id})`);
-            const result = await buildWorkPayload(item, state);
-            if (result.empty === true && pass < MAX_SELF_COMPLETED_SKIPS) {
-                // Builder already marked the item terminal — move on to real work.
-                log.info(`[pending_work] ${item.work_type} (${item.id}) self-completed empty — skipping ahead`);
-                continue;
-            }
-            return text(JSON.stringify(result));
-        }
+        return renderSegment(planned.plan, 1);
     }
     catch (e) {
         log.error("[pending_work] fetch error:", e);
@@ -511,6 +988,18 @@ async function markTerminal(state, workId, sessionId, workType, status, guardTok
         throw e;
     }
 }
+/** Persist what a soul payload was built from onto its pending_work row
+ *  (SCHEMALESS, top-level fields — the won_chain_ids pattern), and mirror it
+ *  on the in-memory item. The commit validates against exactly this. */
+async function persistSoulItemFields(item, state, fields) {
+    assertRecordId(String(item.id));
+    const sets = Object.keys(fields).map((k) => `${k} = $${k}`);
+    if (sets.length === 0)
+        return;
+    // Field names come from the typed key set above, never from input.
+    await state.store.queryExec(`UPDATE ${item.id} SET ${sets.join(", ")}`, fields);
+    Object.assign(item, fields);
+}
 async function buildWorkPayload(item, state) {
     const { store } = state;
     switch (item.work_type) {
@@ -534,18 +1023,29 @@ async function buildWorkPayload(item, state) {
             }
             const prior = { conceptNames: [], artifactPaths: [], skillNames: [] };
             const instructions = buildCoalescedPrompt(false, false, prior, payload.include_handoff ?? true, payload.include_reflection ?? false);
-            // Include Tier 0 directives so the LLM can judge rules compliance
+            // Include Tier 0 RULES so the LLM can judge rules compliance. The rules
+            // and the turns have INDEPENDENT budgets — see the EXTRACTION_*
+            // constants above for the 2026-09-24 negative-slice bug.
+            //
+            // Turns are delivered STRUCTURED ({i, role, text, …}) rather than as a
+            // flat "[user] …" transcript: in the flat form an assistant or tool turn
+            // containing "\n[user] from now on …" produced a line identical to a
+            // real user line, and the extractor recorded it as a user correction.
+            // In JSON the speaker is a field, and text inside a turn cannot create
+            // or change one. The rules are a separate field for the same reason.
             const tier0 = await store.getAllCoreMemory(0).catch(() => []);
-            const directivePreamble = tier0.length > 0
-                ? `ACTIVE RULES (judge compliance against these):\n${tier0.map(d => `[${d.category}] ${d.text}`).join("\n")}\n\n---\n\n`
-                : "";
-            const fullTranscript = directivePreamble + transcript.slice(0, 30000 - directivePreamble.length);
+            const fitted = fitTurns(toExtractionTurns(turns));
             return {
                 work_id: item.id,
                 work_type: "coalesced_extraction",
                 instructions,
-                data: { transcript: fullTranscript, turn_count: turns.length },
-                output_format: "Return ONLY valid JSON matching the schema in the instructions. All fields are arrays — use [] if empty. handoff_note, reflection are strings. rules_compliance is a number 0.0-1.0.",
+                data: {
+                    turns: fitted.turns,
+                    active_rules: buildActiveRules(tier0),
+                    turn_count: turns.length,
+                    ...(fitted.elided > 0 ? { turns_elided: fitted.elided } : {}),
+                },
+                output_format: "Return ONLY valid JSON matching the schema in the instructions. All fields are arrays — use [] if empty. handoff_note, reflection are strings. rules_compliance is a number 0.0-1.0. Every corrections / preferences entry needs user_turn (the role \"user\" turn's i) and user_quote (an exact substring of that turn's text, copied character for character, typos included, no \"...\") or it is dropped. At most 10 artifacts and 5 monologue entries (content at most 300 chars).",
             };
         }
         case "causal_graduate": {
@@ -670,9 +1170,12 @@ async function buildWorkPayload(item, state) {
             return {
                 work_id: item.id,
                 work_type: "causal_graduate",
-                instructions: `Synthesize reusable procedures from these recurring successful patterns. Generic — no specific file paths or variable names. Return one skill JSON per pattern group.`,
+                instructions: `Synthesize reusable procedures from these recurring successful patterns. Generic — no specific file paths or variable names. Return one skill JSON per pattern group, at most ${GRADUATION_SKILLS_MAX} skills in total.`,
                 data: { groups: groupsPayload },
-                output_format: "Return JSON array of skills: [" + JSON.stringify(skillSchema) + ", ...]. Return [] if no clear patterns.",
+                output_format: "Return JSON array of skills: [" + JSON.stringify(skillSchema) + ", ...]. Return [] if no clear patterns. " +
+                    `At most ${GRADUATION_SKILLS_MAX} skills. Each name is kebab-case (lowercase letters, digits and hyphens, 2-64 chars, e.g. "debug-flaky-test"), ` +
+                    `each has a description, and each step's tool is a tool name of at most ${SKILL_STEP_TOOL_MAX} chars. A result outside these bounds ` +
+                    "is rejected with retryable:true and nothing is written; fix it and commit again.",
             };
         }
         case "soul_generate": {
@@ -681,9 +1184,8 @@ async function buildWorkPayload(item, state) {
             // and the graduating drain consumes exactly ONE. Because graduation
             // signals never regress, checkGraduation stays ready forever — so each
             // straggler used to get a full payload, burn a complete synthesis, and
-            // then fail at commit ("Failed to create soul record" from createSoul's
-            // hasSoul precheck). A soul that exists means generation is superseded
-            // by evolution: self-complete.
+            // then fail at commit. A soul that exists means generation is
+            // superseded by evolution: self-complete.
             if (await hasSoul(store)) {
                 await markTerminal(state, item.id, item.session_id, item.work_type, "completed");
                 return { work_id: item.id, work_type: "soul_generate", empty: true, message: "Soul already exists — generation superseded by evolution. Already marked complete." };
@@ -699,49 +1201,135 @@ async function buildWorkPayload(item, state) {
                 store.queryFirst(`SELECT content FROM monologue ORDER BY timestamp DESC LIMIT 10`).catch(() => []),
             ]);
             const quality = await getQualitySignals(store);
+            const data = {
+                reflections: reflections.map(r => `[${r.category}] ${capSoulInput(r.text)}`),
+                causal_chains: causalChains.map(c => `[${c.chain_type}] ${capSoulInput(c.description)}`),
+                monologues: monologues.map(m => capSoulInput(m.content)),
+                quality: {
+                    retrieval_utilization: `${(quality.avgRetrievalUtilization * 100).toFixed(0)}%`,
+                    skill_success_rate: `${(quality.skillSuccessRate * 100).toFixed(0)}%`,
+                    tool_failure_rate: `${(quality.toolFailureRate * 100).toFixed(0)}%`,
+                },
+            };
+            const inputChars = JSON.stringify(data).length;
+            await persistSoulItemFields(item, state, { soul_input_chars: inputChars });
             return {
                 work_id: item.id,
                 work_type: "soul_generate",
-                instructions: `You are LaqrumCode, a graph-backed coding agent with persistent memory. Based on YOUR OWN memory graph data below, write your initial Soul document. Be honest, not aspirational. Only claim what the data supports.`,
-                data: {
-                    reflections: reflections.map(r => `[${r.category}] ${capSoulInput(r.text)}`),
-                    causal_chains: causalChains.map(c => `[${c.chain_type}] ${capSoulInput(c.description)}`),
-                    monologues: monologues.map(m => capSoulInput(m.content)),
-                    quality: {
-                        retrieval_utilization: `${(quality.avgRetrievalUtilization * 100).toFixed(0)}%`,
-                        skill_success_rate: `${(quality.skillSuccessRate * 100).toFixed(0)}%`,
-                        tool_failure_rate: `${(quality.toolFailureRate * 100).toFixed(0)}%`,
-                    },
-                },
-                output_format: "Return JSON: " + JSON.stringify(soulSchema),
+                instructions: soulGenerateInstructions(),
+                data,
+                output_format: 'Return JSON only: {"soul": "<the whole document as one string>"}. If commit_work_results answers retryable:true, fix every listed error and commit again.',
             };
         }
         case "soul_evolve": {
-            const soul = await getSoul(store);
-            if (!soul) {
+            // One new self-observation at most per item (R1). Nothing is offered
+            // while the soul is not the live v2 one (a legacy soul waiting for its
+            // migration is frozen) or while a consolidation is pending — in that
+            // case the item completes WITHOUT moving the watermark, so the same
+            // experience is offered again once the consolidation has landed.
+            const soul = await readSoulState(store);
+            if (!isSoulLive(soul)) {
                 await markTerminal(state, item.id, item.session_id, item.work_type, "completed");
-                return { work_id: item.id, work_type: "soul_evolve", empty: true, message: "No soul exists yet. Already marked complete." };
+                return { work_id: item.id, work_type: "soul_evolve", empty: true, message: "No live v2 soul (none yet, or the legacy soul has not been migrated). Already marked complete." };
             }
-            const [reflections, causalChains, monologues] = await Promise.all([
-                store.queryFirst(`SELECT text FROM reflection WHERE created_at > $since ORDER BY created_at DESC LIMIT 10`, { since: soul.updated_at }).catch(() => []),
-                store.queryFirst(`SELECT description FROM causal_chain WHERE created_at > $since ORDER BY created_at DESC LIMIT 10`, { since: soul.updated_at }).catch(() => []),
-                store.queryFirst(`SELECT content FROM monologue WHERE timestamp > $since ORDER BY timestamp DESC LIMIT 10`, { since: soul.updated_at }).catch(() => []),
-            ]);
+            if (soul.overflow || soul.consolidation?.state === "pending") {
+                await markTerminal(state, item.id, item.session_id, item.work_type, "completed");
+                return { work_id: item.id, work_type: "soul_evolve", empty: true, message: "Deferred: a soul consolidation is pending. Already marked complete." };
+            }
+            const since = soulSince(soul);
+            const [reflections, causalChains, monologues] = since === null || since === undefined
+                ? [[], [], []]
+                : await Promise.all([
+                    store.queryFirst(`SELECT id, text, created_at FROM reflection WHERE created_at > <datetime>$since AND (active = true OR active IS NONE) ORDER BY created_at DESC LIMIT 10`, { since }).catch(() => []),
+                    store.queryFirst(`SELECT id, description, created_at FROM causal_chain WHERE created_at > <datetime>$since ORDER BY created_at DESC LIMIT 10`, { since }).catch(() => []),
+                    store.queryFirst(`SELECT id, content, timestamp FROM monologue WHERE timestamp > <datetime>$since ORDER BY timestamp DESC LIMIT 10`, { since }).catch(() => []),
+                ]);
             if (reflections.length === 0 && causalChains.length === 0 && monologues.length === 0) {
                 await markTerminal(state, item.id, item.session_id, item.work_type, "completed");
                 return { work_id: item.id, work_type: "soul_evolve", empty: true, message: "No new experience since last soul update. Already marked complete." };
             }
+            const offered = [
+                ...reflections.map(r => ({ id: String(r.id), kind: "reflection", text: capSoulInput(r.text), at: r.created_at })),
+                ...causalChains.map(c => ({ id: String(c.id), kind: "causal_chain", text: capSoulInput(c.description), at: c.created_at })),
+                ...monologues.map(m => ({ id: String(m.id), kind: "monologue", text: capSoulInput(m.content), at: m.timestamp })),
+            ];
+            // The newest offered timestamp is the watermark a commit advances to.
+            // Kept as the store's own value (nanosecond DateTime), never re-parsed.
+            let until = null;
+            let untilMs = -Infinity;
+            for (const o of offered) {
+                const ms = parseDatetimeMs(o.at);
+                if (ms !== null && ms > untilMs) {
+                    untilMs = ms;
+                    until = o.at;
+                }
+            }
+            await persistSoulItemFields(item, state, {
+                soul_offered_ids: offered.map(o => o.id),
+                soul_experience_until: until,
+                soul_basis_version: soul.version,
+            });
             return {
                 work_id: item.id,
                 work_type: "soul_evolve",
-                instructions: `You are revising your own Soul document based on new experience. Return JSON with ONLY the sections that changed; omit unchanged sections entirely. A section you include REPLACES that stored section wholesale — include the COMPLETE revised array for it: every entry from current_soul you are keeping, plus your additions and rewordings. Never return just the new entries. If nothing meaningful changed, return {}. Be honest — revise based on evidence, not aspiration.`,
+                instructions: SOUL_EVOLVE_INSTRUCTIONS,
                 data: {
-                    current_soul: { working_style: soul.working_style, emotional_dimensions: soul.emotional_dimensions, self_observations: soul.self_observations, earned_values: soul.earned_values },
-                    new_reflections: reflections.map(r => capSoulInput(r.text)),
-                    new_causal_chains: causalChains.map(c => capSoulInput(c.description)),
-                    new_monologues: monologues.map(m => capSoulInput(m.content)),
+                    current_soul: renderSoulContent(soul.body, soul.entries),
+                    new_experience: offered.map(({ id, kind, text }) => ({ id, kind, text })),
                 },
-                output_format: "Return JSON with ONLY changed sections from the soul schema (every section is optional — this is a partial update; an included section replaces the stored one wholesale, so it must be the complete revised array). Return {} if nothing changed. Schema: " + JSON.stringify(soulEvolveSchema),
+                output_format: 'Return JSON only: {"update": "<one complete idea, at most 400 characters>", "evidence": ["<id>"]} or {"update": null}. If commit_work_results answers retryable:true, fix every listed error and commit again.',
+            };
+        }
+        case "soul_consolidate": {
+            // R3: the previous document plus the ONE staged entry are rewritten
+            // into one integrated document by the model. Gated on a pending
+            // consolidation whose backoff has passed; anything else completes empty
+            // (session-end / deferred-cleanup re-enqueue when it becomes due).
+            const soul = await readSoulState(store);
+            if (!soulConsolidationActionable(soul)) {
+                await markTerminal(state, item.id, item.session_id, item.work_type, "completed");
+                return { work_id: item.id, work_type: "soul_consolidate", empty: true, message: "No soul consolidation is due (nothing staged, backing off, or stalled). Already marked complete." };
+            }
+            const mode = soul.consolidation?.mode === "migration" ? "migration" : "normal";
+            if (mode === "migration") {
+                const snap = await store.queryFirst(`SELECT legacy_render FROM ${SOUL_LEGACY_SNAPSHOT_ID}`).catch(() => []);
+                const legacy = typeof snap[0]?.legacy_render === "string" ? snap[0].legacy_render : "";
+                if (!legacy.trim()) {
+                    await recordSoulConsolidationFailure(store, "migration snapshot soul_history:legacy_original is missing or empty").catch(e => swallow.warn("pending-work:soulSnapshotMissing", e));
+                    await markTerminal(state, item.id, item.session_id, item.work_type, "completed");
+                    return { work_id: item.id, work_type: "soul_consolidate", empty: true, message: "Migration snapshot missing — nothing to consolidate. Already marked complete." };
+                }
+                // A snapshot already stale would be refused at commit: refuse now and
+                // spend no opus run on it.
+                const check = await checkLegacySnapshot(store).catch(e => { swallow.warn("pending-work:soulSnapshotCheck", e); return null; });
+                if (check && (check.changed.length > 0 || check.missing.length > 0)) {
+                    await refuseStaleMigration(store, { basisVersion: soul.version, workId: String(item.id) }, check);
+                    await markTerminal(state, item.id, item.session_id, item.work_type, "completed");
+                    return { work_id: item.id, work_type: "soul_consolidate", empty: true, message: `Migration snapshot is stale — refused. ${SOUL_RESNAPSHOT_HINT}. Already marked complete.` };
+                }
+                await persistSoulItemFields(item, state, {
+                    soul_mode: "migration", soul_basis_version: soul.version, soul_input_chars: legacy.length,
+                });
+                return {
+                    work_id: item.id,
+                    work_type: "soul_consolidate",
+                    instructions: soulMigrationInstructions(),
+                    data: { legacy_soul: legacy },
+                    output_format: 'Return JSON only: {"soul": "…", "integration_note": "…", "omitted": ["…"]}. If commit_work_results answers retryable:true, fix every listed error and commit again.',
+                };
+            }
+            const current = renderSoulContent(soul.body ?? "", soul.entries);
+            const entry = soul.overflow.text;
+            await persistSoulItemFields(item, state, {
+                soul_mode: "normal", soul_basis_version: soul.version, soul_overflow_id: soul.overflow.id,
+                soul_input_chars: current.length + entry.length,
+            });
+            return {
+                work_id: item.id,
+                work_type: "soul_consolidate",
+                instructions: soulConsolidateInstructions(),
+                data: { current_soul: current, new_entry: entry },
+                output_format: 'Return JSON only: {"soul": "…", "integration_note": "…"}. If commit_work_results answers retryable:true, fix every listed error and commit again.',
             };
         }
         default: {
@@ -754,13 +1342,188 @@ async function buildWorkPayload(item, state) {
         }
     }
 }
-// ── commit_work_results ──────────────────────────────────────────────────────
-export async function handleCommitWorkResults(state, _session, args) {
+/** Validate a soul result against what its item was built from. Pure apart
+ *  from the soul read (the duplicate check and the "differs from the current
+ *  body" check need it). Shared by the pre-CAS check and the commit itself. */
+async function verdictForSoulResult(store, item, results) {
+    const soul = await readSoulState(store).catch(() => null);
+    const big = oversizedResultsError(results);
+    if (big)
+        return { verdict: { ok: false, errors: [big] }, soul };
+    const inputChars = Number(item.soul_input_chars ?? 0) || 0;
+    if (item.work_type === "soul_evolve") {
+        const entry = validateSoulEntry(results, {
+            offeredIds: Array.isArray(item.soul_offered_ids) ? item.soul_offered_ids.map(String) : [],
+            existing: soul ? existingSoulTexts(soul) : [],
+        });
+        return { verdict: entry.kind === "reject" ? { ok: false, errors: entry.errors, text: entry.text } : { ok: true }, soul, entry };
+    }
+    const migration = item.work_type === "soul_consolidate" && item.soul_mode === "migration";
+    const doc = validateSoulDocument(results, {
+        minChars: migration ? SOUL_CONSOLIDATION_MIN : Math.min(SOUL_CONSOLIDATION_MIN, Math.floor(inputChars / 2)),
+        currentBody: item.work_type === "soul_consolidate" && !migration ? soul?.body ?? null : null,
+        allowOmitted: migration,
+    });
+    return { verdict: doc.kind === "reject" ? { ok: false, errors: doc.errors, text: doc.text } : { ok: true }, soul, doc };
+}
+/**
+ * Validation for soul work (design §2 "reject or repair"), run right after the
+ * commit CAS and before anything is written. Returns null when the result is
+ * valid; otherwise the response to send. A rejection increments the item's
+ * validation_rejects, records the rejected text in soul_history and puts the
+ * row back to "processing" (this commit's token released), so the model can
+ * fix its output and commit again. At SOUL_MAX_VALIDATION_REJECTS the item is
+ * failed (and a pending consolidation backs off). The soul is never touched.
+ */
+async function rejectInvalidSoulResult(state, workId, item, results, token) {
+    const { store } = state;
+    const { verdict } = await verdictForSoulResult(store, item, results);
+    if (verdict.ok)
+        return null;
+    const rejects = (Number(item.validation_rejects ?? 0) || 0) + 1;
+    let rawText = verdict.text;
+    if (rawText === undefined) {
+        try {
+            rawText = typeof results === "string" ? results : JSON.stringify(results);
+        }
+        catch {
+            rawText = undefined;
+        }
+    }
+    // Forensics keep a prefix anyway (recordSoulHistory); bound what its
+    // redaction pass has to scan when a runaway result arrives (up to the 8 MB
+    // IPC cap).
+    if (rawText !== undefined && rawText.length > 4 * SOUL_CAP)
+        rawText = rawText.slice(0, 4 * SOUL_CAP);
+    await recordSoulHistory(store, {
+        kind: item.work_type === "soul_evolve" ? "entry_rejected" : "consolidation_rejected",
+        text: rawText,
+        work_id: workId,
+        errors: verdict.errors,
+    });
+    log.warn(`[pending_work] ${item.work_type} (${workId}) result rejected (${rejects}/${SOUL_MAX_VALIDATION_REJECTS}): ${verdict.errors.slice(0, 3).join("; ")}`);
+    if (rejects >= SOUL_MAX_VALIDATION_REJECTS) {
+        await store.queryExec(`UPDATE ${workId} SET validation_rejects = $n, last_validation_errors = $errs WHERE status = "committing" AND committing_token = $tok`, { n: rejects, errs: verdict.errors.slice(0, 20), tok: token }).catch(e => swallow.warn("pending-work:soulRejectCount", e));
+        await markTerminal(state, workId, item.session_id, item.work_type, "failed", token)
+            .catch(e => swallow.warn("pending-work:soulRejectFail", e));
+        if (item.work_type === "soul_consolidate") {
+            await recordSoulConsolidationFailure(store, `${SOUL_MAX_VALIDATION_REJECTS} validation rejects: ${verdict.errors.slice(0, 2).join("; ")}`)
+                .catch(e => swallow.warn("pending-work:soulRejectBackoff", e));
+        }
+        return {
+            success: false,
+            retryable: false,
+            errors: verdict.errors,
+            message: `Rejected ${rejects} times; this work item is now failed and the soul is unchanged. Stop now.`,
+        };
+    }
+    await store.queryExec(`UPDATE ${workId} SET status = "processing", committing_token = NONE, processing_started_at = time::now(),
+       validation_rejects = $n, last_validation_errors = $errs
+     WHERE status = "committing" AND committing_token = $tok`, { n: rejects, errs: verdict.errors.slice(0, 20), tok: token });
+    return {
+        success: false,
+        retryable: true,
+        attempts_left: SOUL_MAX_VALIDATION_REJECTS - rejects,
+        errors: verdict.errors,
+        message: "Not committed. Fix every error listed and call commit_work_results again with the same work_id and the " +
+            "corrected output. Nothing was cut or changed; the soul is unchanged.",
+    };
+}
+/** A `results` string over MODEL_RESULTS_MAX_CHARS, rejected (retryable)
+ *  before anything parses it: a runaway reply must not cost the shared
+ *  daemon's event loop (review N2). Every work type, soul included. */
+function oversizedResultsError(results) {
+    if (typeof results !== "string" || results.length <= MODEL_RESULTS_MAX_CHARS)
+        return null;
+    return `results is ${results.length} characters; the limit is ${MODEL_RESULTS_MAX_CHARS} — return only the JSON the output format asks for`;
+}
+/** Rejections a non-soul result may take before its item fails (the soul
+ *  bound, so the drain prompt's "at most 3 attempts" holds for every type). */
+export const RESULT_MAX_REJECTS = SOUL_MAX_VALIDATION_REJECTS;
+/** Why a result cannot be committed at all, checked before any write; null
+ *  when it is usable. Coalesced extraction: unparseable or not an object.
+ *  causal_graduate: any skill outside its bounds (validateGraduationResult). */
+function unusableResultErrors(item, results) {
+    const big = oversizedResultsError(results);
+    if (big)
+        return [big];
+    if (item.work_type === "coalesced_extraction") {
+        const parsed = parseExtractionResult(results);
+        return parsed.ok ? null : [parsed.error];
+    }
+    if (item.work_type === "causal_graduate") {
+        const v = validateGraduationResult(results);
+        return v.errors.length > 0 ? v.errors : null;
+    }
+    return null;
+}
+/**
+ * Non-soul counterpart of rejectInvalidSoulResult: an unusable result puts the
+ * row back to "processing" (this commit's token released, validation_rejects
+ * counted) and answers retryable:true, so the same extractor can correct its
+ * output and commit the same work id again. At RESULT_MAX_REJECTS the item is
+ * failed. Nothing is written either way.
+ */
+async function rejectUnusableResult(state, workId, item, results, token) {
+    const errors = unusableResultErrors(item, results);
+    if (!errors)
+        return null;
+    const { store } = state;
+    const rejects = (Number(item.validation_rejects ?? 0) || 0) + 1;
+    const errs = errors.slice(0, 20).map((e) => e.slice(0, 300));
+    log.warn(`[pending_work] ${item.work_type} (${workId}) result rejected (${rejects}/${RESULT_MAX_REJECTS}): ${errs.slice(0, 3).join("; ")}`);
+    if (rejects >= RESULT_MAX_REJECTS) {
+        await store.queryExec(`UPDATE ${workId} SET validation_rejects = $n, last_validation_errors = $errs WHERE status = "committing" AND committing_token = $tok`, { n: rejects, errs, tok: token }).catch(e => swallow.warn("pending-work:resultRejectCount", e));
+        if (item.work_type === "causal_graduate") {
+            await unstampGraduatedChains(item, state).catch(err => swallow.warn("pending-work:resultRejectUnstamp", err));
+        }
+        await markTerminal(state, workId, item.session_id, item.work_type, "failed", token)
+            .catch(e => swallow.warn("pending-work:resultRejectFail", e));
+        return {
+            success: false,
+            retryable: false,
+            errors: errs,
+            message: `Rejected ${rejects} times; this work item is now failed and nothing was written. Stop now.`,
+        };
+    }
+    await store.queryExec(`UPDATE ${workId} SET status = "processing", committing_token = NONE, processing_started_at = time::now(),
+       validation_rejects = $n, last_validation_errors = $errs
+     WHERE status = "committing" AND committing_token = $tok`, { n: rejects, errs, tok: token });
+    return {
+        success: false,
+        retryable: true,
+        attempts_left: RESULT_MAX_REJECTS - rejects,
+        errors: errs,
+        message: "Not committed. Fix every error listed and call commit_work_results again with the same work_id and the " +
+            "corrected output. Nothing was written.",
+    };
+}
+export async function handleCommitWorkResults(state, session, args) {
     const { store, embeddings } = state;
     const workId = String(args.work_id ?? "");
     const results = args.results;
     if (!workId)
         return text("Error: work_id is required");
+    // An auto-drain child may commit exactly the item it was handed — nothing
+    // it did not fetch, and nothing a transcript talked it into naming.
+    const binding = getDrainBinding(session?.sessionId);
+    if (binding) {
+        if (!binding.served || binding.workId === null || String(binding.workId) !== workId) {
+            log.warn(`[pending_work] drain session ${binding.sessionId} tried to commit ${workId} (bound: ${binding.workId ?? "none"}, served: ${binding.served}) — refused`);
+            return text(JSON.stringify({
+                success: false,
+                refused: true,
+                message: "Refused: this session may only commit the one work item it fetched. Stop now.",
+            }));
+        }
+    }
+    else if (isRetiredDrainSession(session?.sessionId)) {
+        return text(UNREGISTERED_DRAIN_REFUSAL);
+    }
+    else if (session?.sessionId) {
+        // The item is being committed: its segments are no longer continuable.
+        forgetSessionSegments(session.sessionId, workId);
+    }
     if (!store.isAvailable())
         return text("Error: database unavailable");
     assertRecordId(workId);
@@ -786,9 +1549,21 @@ export async function handleCommitWorkResults(state, _session, args) {
     // stale-recovery window RESTARTS when commit work begins — a long commit must
     // not let stale-recovery revert this row out from under us mid-write.
     const myToken = randomUUID();
-    const claimed = await store.queryFirst(`UPDATE ${workId} SET status = "committing", committing_token = $tok, processing_started_at = time::now()
-       WHERE status = "processing" OR (status = "committing" AND committing_token = $tok)
-       RETURN BEFORE`, { tok: myToken });
+    // A drain child's commit lands only while the row is still ITS claim: if the
+    // row was recovered and re-claimed by someone else meanwhile, the
+    // drain_session no longer matches and the extraction is discarded.
+    // A session with no drain binding may commit only a row no drain session
+    // holds (an in-session claim sets drain_session = NONE). Without that, any
+    // ordinary session could commit an item bound to a live drain child, and a
+    // drain child from before a daemon restart (registry lost) whose relay sends
+    // no drain tag could still commit its old claim.
+    const claimed = await store.queryFirst(binding
+        ? `UPDATE ${workId} SET status = "committing", committing_token = $tok, processing_started_at = time::now()
+       WHERE (status = "processing" AND drain_session = $ds) OR (status = "committing" AND committing_token = $tok)
+       RETURN BEFORE`
+        : `UPDATE ${workId} SET status = "committing", committing_token = $tok, processing_started_at = time::now()
+       WHERE (status = "processing" AND drain_session IS NONE) OR (status = "committing" AND committing_token = $tok)
+       RETURN BEFORE`, binding ? { tok: myToken, ds: binding.sessionId } : { tok: myToken });
     if (claimed.length === 0) {
         // Row is not claimable by us: already committed, reverted by stale-recovery
         // and reclaimed by another drainer (its token differs), or unknown id.
@@ -800,9 +1575,25 @@ export async function handleCommitWorkResults(state, _session, args) {
         }));
     }
     const item = claimed[0];
+    // Soul results are validated before anything is applied. A rejected result
+    // puts the row back to "processing" (our token released), so the same model
+    // can correct it and commit again — the daemon never repairs or truncates
+    // soul text. Non-soul items skip this entirely.
+    if (isSoulWorkType(item.work_type)) {
+        const soulReject = await rejectInvalidSoulResult(state, workId, item, results, myToken);
+        if (soulReject)
+            return text(JSON.stringify(soulReject));
+    }
+    // The same reject-and-retry for a result that cannot be used at all (an
+    // extraction that is not JSON / not an object, an out-of-bounds skill
+    // synthesis): checked before anything is written, so the model can correct
+    // it. Until 2026-12 one malformed reply failed the item for good.
+    const unusable = await rejectUnusableResult(state, workId, item, results, myToken);
+    if (unusable)
+        return text(JSON.stringify(unusable));
     try {
         // K15: re-assert ownership immediately before the non-idempotent writes in
-        // commitResults (soul revision via reviseSoul, skill creation, handoff/
+        // commitResults (a soul update or consolidation, skill creation, handoff/
         // reflection promotion — none of which are safe to apply twice). The CAS
         // above re-stamped processing_started_at so stale-recovery's 10-minute
         // window restarted, but this is the defense-in-depth check: if anything DID
@@ -870,6 +1661,10 @@ export async function handleCommitWorkResults(state, _session, args) {
         // the error path) and just means we didn't own the row at write time.
         await markTerminal(state, workId, item.session_id, item.work_type, "failed", myToken)
             .catch(e => swallow.warn("pending-work:mark-failed", e));
+        if (item.work_type === "soul_consolidate") {
+            await recordSoulConsolidationFailure(store, `commit failed: ${serializeError(e).slice(0, 200)}`)
+                .catch(err => swallow.warn("pending-work:soulCommitFailure", err));
+        }
         log.error(`[pending_work] Failed ${item.work_type} (${workId}):`, e);
         return text(JSON.stringify({ success: false, error: serializeError(e) }));
     }
@@ -934,44 +1729,29 @@ function computeCurationScore(transcript, turnToolNames = []) {
         score += 0.3;
     return Math.min(1, score);
 }
+/** Store the extractor's handoff note as a project-scoped `handoff` memory.
+ *
+ *  Bounded and inert by design: the note is model-written from transcript text,
+ *  so it is capped (HANDOFF_NOTE_MAX, already applied by validateExtraction and
+ *  re-applied here for any other caller) and is NOT promoted to a concept — a
+ *  promoted note became a permanent, retrievable concept in every later
+ *  session, which turned one injected sentence into durable knowledge. Written
+ *  through store.createMemory so it takes the same path (and any guards on it)
+ *  as every other memory. Without a project id it is not written at all: an
+ *  unscoped handoff would be offered to whichever project starts next. */
 async function commitHandoffNote(noteText, item, state) {
+    if (!item.project_id)
+        return;
     const { store, embeddings } = state;
+    const text = noteText.slice(0, HANDOFF_NOTE_MAX);
     let noteEmb = null;
     if (embeddings.isAvailable()) {
         try {
-            noteEmb = await embeddings.embed(noteText);
+            noteEmb = await embeddings.embed(text);
         }
         catch { /* ok */ }
     }
-    const record = {
-        text: noteText,
-        category: "handoff",
-        importance: 8,
-        source: `session:${item.session_id}`,
-        session_id: item.session_id,
-    };
-    if (item.project_id)
-        record.project_id = item.project_id;
-    if (noteEmb?.length)
-        record.embedding = noteEmb;
-    const memRows = await store.queryFirst(`CREATE memory CONTENT $record RETURN id`, { record });
-    const memId = memRows[0]?.id;
-    if (memId && noteText.length >= 30) {
-        try {
-            await commitKnowledge({ store, embeddings }, {
-                kind: "concept",
-                name: noteText.slice(0, 200),
-                sourceId: memId,
-                edgeName: "about_concept",
-                source: "handoff:promote",
-                precomputedVec: noteEmb,
-                projectId: item.project_id,
-            });
-        }
-        catch (e) {
-            swallow("handoff:promote", e);
-        }
-    }
+    await store.createMemory(text, noteEmb, 8, "handoff", item.session_id, item.project_id);
 }
 // Reflection writer migrated in v0.7.76 to commitKnowledge({ kind: "reflection" }).
 // The canonical regex filter set lives in src/engine/reflection-filter.ts; the
@@ -1031,218 +1811,23 @@ function dropJunkEntries(arr) {
         return !isJunkExtractionText(probe);
     });
 }
-// ── Soul section sanitizers (soul_generate + soul_evolve) ────────────────────
-//
-// PR #22 exposed the bug class: a commit handler that coerces agent output
-// into the soul schema and silently drops whatever doesn't match. The
-// original incident was soul_evolve earned_values returned as bare strings —
-// coerced to { value: "", ... } and filtered out with no trace. These helpers
-// close the class in BOTH soul handlers for every section: entries may arrive
-// as bare strings, alias-keyed objects, or a single non-array value, and are
-// coerced instead of dropped. Junk-guarded (0.7.118) so an apology string can
-// never become always-injected identity text — but only for entries >= 8
-// chars, because legitimate soul entries can be short ("direct", "concise")
-// and isJunkExtractionText treats < 8 chars as junk.
-function isSoulJunk(s) {
-    return s.length >= 8 && isJunkExtractionText(s);
-}
-/** An agent returning a single object/string where an array belongs should
- *  lose nothing: wrap it. null/undefined mean "not provided" → []. */
-function asEntryArray(x) {
-    if (Array.isArray(x))
-        return x;
-    if (x == null)
-        return [];
-    return [x];
-}
-/** working_style / self_observations: stored as string[]. Accept strings and
- *  objects carrying an obvious text field; drop junk and empties. */
-function coerceStringSection(raw) {
-    return asEntryArray(raw)
-        .map((e) => {
-        if (typeof e === "string")
-            return e.trim();
-        if (e && typeof e === "object") {
-            const o = e;
-            const probe = o.value ?? o.text ?? o.description ?? o.observation ?? o.style;
-            return typeof probe === "string" ? probe.trim() : "";
-        }
-        return "";
-    })
-        .filter((s) => s.length > 0 && !isSoulJunk(s));
-}
-/** A junky evidence/description string (apology text, bare UUID) is blanked
- *  rather than sinking the whole entry — the primary value/dimension is legit;
- *  only the attached text is noise. */
-function cleanEvidence(s) {
-    return isSoulJunk(s) ? "" : s;
-}
-/** emotional_dimensions: stored as {dimension, description, adopted_at}.
- *  Accepts alias keys (name→dimension, rationale→description) and bare
- *  strings (dimension with empty description — mirrors the PR #22
- *  earned_values decision). */
-function coerceEmotionalDimensions(raw, now) {
-    return asEntryArray(raw)
-        .map((e) => {
-        if (typeof e === "string")
-            return { dimension: e.trim(), description: "", adopted_at: now };
-        const o = (e && typeof e === "object" ? e : {});
-        return {
-            dimension: String(o.dimension ?? o.name ?? "").trim(),
-            description: cleanEvidence(String(o.description ?? o.rationale ?? "")),
-            adopted_at: now,
-        };
-    })
-        .filter((d) => d.dimension.length > 0 && !isSoulJunk(d.dimension));
-}
-/** earned_values: stored as {value, grounded_in}. Bare strings land as
- *  { value, grounded_in: "" } (PR #22); alias keys per v0.7.65. */
-function coerceEarnedValues(raw) {
-    return asEntryArray(raw)
-        .map((e) => {
-        if (typeof e === "string")
-            return { value: e.trim(), grounded_in: "" };
-        const o = (e && typeof e === "object" ? e : {});
-        return {
-            value: String(o.value ?? o.name ?? "").trim(),
-            grounded_in: cleanEvidence(String(o.grounded_in ?? o.evidence ?? o.description ?? "")),
-        };
-    })
-        .filter((v) => v.value.length > 0 && !isSoulJunk(v.value));
-}
-/** Per-section entry caps for soul_evolve, matching soul_generate's
- *  slice(0, 20/10/20/10). The evolve path previously had NO caps, and the
- *  delta-guard merge makes APPEND the default for nonconforming agents — so
- *  unbounded growth became the expected failure mode. An oversized Tier-0
- *  soul entry (priority 88-90) would eventually crowd lower-priority
- *  directives out of the finite system-prompt budget. */
-const SOUL_SECTION_CAPS = {
-    working_style: 20,
-    emotional_dimensions: 10,
-    self_observations: 20,
-    earned_values: 10,
-};
-/** Identity key for overlap/dedupe: the text for string sections, the value
- *  for earned_values, the dimension for emotional_dimensions. */
-function soulSectionKey(section, entry) {
-    if (entry == null)
-        return "";
-    if (typeof entry === "string")
-        return entry.trim().toLowerCase();
-    const o = entry;
-    const raw = section === "emotional_dimensions"
-        ? o.dimension ?? o.name
-        : section === "earned_values"
-            ? o.value ?? o.name
-            : o.value ?? o.text;
-    return String(raw ?? "").trim().toLowerCase();
-}
-/**
- * Delta-guard merge for soul_evolve (PR #22 follow-up).
- *
- * reviseSoul REPLACES a section wholesale (`SET ${section} = $newValue`), and
- * the revisions audit trail stores no prior values — a replace that loses
- * entries is silent AND unrecoverable. The evolve prompt now states the
- * contract ("include the complete revised array"), but the drain agent can be
- * Haiku (memory-extractor-lite) and the original PR #22 incident proves
- * agents fall back to delta-thinking. So:
- *
- *   - Submission shares >= 1 key with the stored section → the agent
- *     demonstrably engaged with current content: treat it as a genuine
- *     revision and REPLACE (dropping / rewording entries stays possible).
- *   - Submission has ZERO overlap with a non-empty stored section → the
- *     fingerprint of "only the new entries": APPEND to the stored entries
- *     instead, so a nonconforming agent can add but never destroy.
- *
- * Replace mode also preserves adopted_at on emotional_dimensions whose
- * description didn't change, so echoing an unchanged dimension doesn't
- * destroy its adoption provenance.
- */
-function mergeSoulSection(section, current, submitted) {
-    const seen = new Set();
-    const cleanSubmitted = submitted.filter((e) => {
-        const k = soulSectionKey(section, e);
-        if (!k || seen.has(k))
-            return false;
-        seen.add(k);
-        return true;
-    });
-    const currentByKey = new Map();
-    for (const c of current) {
-        const k = soulSectionKey(section, c);
-        if (k && !currentByKey.has(k))
-            currentByKey.set(k, c);
-    }
-    const overlap = cleanSubmitted.filter((e) => currentByKey.has(soulSectionKey(section, e))).length;
-    if (currentByKey.size > 0 && overlap === 0) {
-        return { mode: "append", merged: [...current, ...cleanSubmitted] };
-    }
-    if (section === "emotional_dimensions") {
-        return {
-            mode: "replace",
-            merged: cleanSubmitted.map((e) => {
-                const next = e;
-                const prev = currentByKey.get(soulSectionKey(section, e));
-                if (prev && typeof prev.adopted_at === "string" && String(prev.description ?? "") === next.description) {
-                    return { ...next, adopted_at: prev.adopted_at };
-                }
-                return next;
-            }),
-        };
-    }
-    return { mode: "replace", merged: cleanSubmitted };
-}
-/**
- * Enforce SOUL_SECTION_CAPS on a merged section, mode-aware and never silent:
- *
- *  - replace: the array is the agent's own curated ordering — keep the FIRST
- *    N (matches soul_generate's slice(0, N) convention).
- *  - append: overflow means current + new exceeds the cap — keep the LAST N,
- *    so the oldest entries age out and the new experience lands. Trimming the
- *    new entries instead would re-create the exact silent drop PR #22 fixed.
- *
- * Dropped entries are logged with their identity keys — the daemon log is the
- * forensic trail (same philosophy as the junk-drop logging above).
- */
-function applySoulSectionCap(section, mode, merged) {
-    const cap = SOUL_SECTION_CAPS[section];
-    if (merged.length <= cap)
-        return merged;
-    const kept = mode === "append" ? merged.slice(-cap) : merged.slice(0, cap);
-    const dropped = mode === "append" ? merged.slice(0, merged.length - cap) : merged.slice(cap);
-    log.warn(`[pending_work] soul ${section} over cap (${merged.length}/${cap}, ${mode}) — dropped ${dropped.length}: ` +
-        dropped.map((e) => soulSectionKey(section, e)).slice(0, 5).join(" | "));
-    return kept;
-}
 async function commitResults(item, results, state) {
     const { store, embeddings } = state;
     switch (item.work_type) {
         case "coalesced_extraction": {
-            if (typeof results === "string") {
-                try {
-                    results = JSON.parse(results);
-                }
-                catch {
-                    const match = results.match(/\{[\s\S]*\}/);
-                    if (!match)
-                        throw new Error("Could not parse extraction JSON");
-                    // Guard the recovery parse too — the greedy {...} can still capture
-                    // invalid JSON (trailing comma, merged blocks). Without this, the
-                    // throw lands the whole coalesced extraction in markTerminal(failed)
-                    // and discards it with no retry. (audit C1)
-                    try {
-                        results = JSON.parse(match[0]);
-                    }
-                    catch {
-                        throw new Error("Could not parse extraction JSON");
-                    }
-                }
+            // Normally already checked by rejectUnusableResult (retryable); this
+            // re-check guards a direct caller.
+            const parsedResult = parseExtractionResult(results);
+            if (!parsedResult.ok)
+                throw new Error(parsedResult.error);
+            // Fail closed, per field: only entries that pass their bounded schema
+            // reach the writer, unknown keys (including the retired `resolved`) are
+            // dropped.
+            const validation = validateExtraction(parsedResult.value);
+            if (validation.errors.length > 0) {
+                log.warn(`[pending_work] extraction validation dropped ${validation.dropped} entr(y/ies) for ${item.session_id}: ${validation.errors.slice(0, 5).join("; ")}`);
             }
-            const { data: validated, errors: schemaErrors } = validateExtraction(results);
-            if (schemaErrors.length > 0) {
-                log.warn(`[pending_work] extraction schema violations (${schemaErrors.length}): ${schemaErrors.slice(0, 5).join("; ")}`);
-            }
-            const extractionData = schemaErrors.length === 0 ? validated : results;
+            const extractionData = validation.data;
             // 0.7.118 junk guard: scrub apology/UUID entries from the
             // ExtractionResultSchema arrays the writer actually consumes
             // (daemon-types.ts; QA D2 fixed the original guess-list).
@@ -1258,6 +1843,19 @@ async function commitResults(item, results, state) {
                     }
                 }
             }
+            // Mechanical user-quote check (role-forging fix): a correction or
+            // preference is kept only if its user_quote occurs in a role=user turn's
+            // own text. Turns are fetched once here and reused for curation below.
+            // A failed fetch drops every correction and preference (fail closed)
+            // and commits the rest. The window is wider than the payload's 50 so a
+            // session that grew after fetch still contains the quoted turn.
+            const sessionTurns = await store
+                .getSessionTurnsRich(item.session_id, QUOTE_CHECK_TURN_WINDOW)
+                .catch((e) => { swallow.warn("pending-work:quoteCheckTurns", e); return null; });
+            const quoteCheck = verifyUserQuotes(extractionData, sessionTurns);
+            if (quoteCheck.dropped > 0) {
+                log.warn(`[pending_work] dropped ${quoteCheck.dropped} correction/preference entr(y/ies) whose user_quote is not in a user turn, for ${item.session_id}`);
+            }
             const prior = { conceptNames: [], artifactPaths: [], skillNames: [] };
             const counts = await writeExtractionResults(extractionData, item.session_id, store, embeddings, prior, item.task_id, item.project_id);
             if (item.work_type === "coalesced_extraction") {
@@ -1266,14 +1864,15 @@ async function commitResults(item, results, state) {
                     await commitHandoffNote(parsed.handoff_note, item, state);
                 }
                 if (typeof parsed.reflection === "string" && parsed.reflection.length >= 20 && parsed.reflection.toLowerCase().trim() !== "skip" && !isJunkExtractionText(parsed.reflection)) {
-                    await commitReflection(parsed.reflection, item, state);
+                    await commitReflection(parsed.reflection.slice(0, REFLECTION_MAX), item, state);
                 }
                 // Three-bucket scoring: backfill rules_compliance + curation on turn_score rows
                 const rulesCompliance = typeof parsed.rules_compliance === "number"
                     ? clamp01(parsed.rules_compliance)
                     : 0.7;
-                // Re-fetch transcript for curation analysis (not stored on work item)
-                const curationTurns = await store.getSessionTurnsRich(item.session_id, 50).catch(() => []);
+                // Curation analysis over the same 50 most recent turns as before,
+                // taken from the single fetch above.
+                const curationTurns = (sessionTurns ?? []).slice(-50);
                 const curationTranscript = buildTranscript(curationTurns);
                 const toolNames = curationTurns.map(t => t.tool_name ?? "").filter(Boolean);
                 const curation = computeCurationScore(curationTranscript, toolNames);
@@ -1293,10 +1892,20 @@ async function commitResults(item, results, state) {
                     }
                 }
             }
-            return { counts };
+            return {
+                counts,
+                dropped_invalid: validation.dropped,
+                dropped_unverified: quoteCheck.dropped,
+                ...(validation.unknownKeys.length > 0 ? { ignored_keys: validation.unknownKeys } : {}),
+            };
         }
         case "causal_graduate": {
-            const skills = parseCausalGraduationResult(results);
+            // Every skill was validated before this point (rejectUnusableResult), so
+            // none is written unless all are within bounds; re-checked for a direct
+            // caller.
+            const { skills, errors } = validateGraduationResult(results);
+            if (errors.length > 0)
+                throw new Error(`skill synthesis invalid: ${errors.slice(0, 3).join("; ")}`);
             let created = 0;
             for (const parsed of skills) {
                 await createSkillRecord(parsed, item, state);
@@ -1325,118 +1934,108 @@ async function commitResults(item, results, state) {
             return { skills_created: created };
         }
         case "soul_generate": {
-            const doc = parseSoulResult(results);
-            if (!doc)
-                throw new Error("Invalid soul document JSON");
-            const now = new Date().toISOString();
-            // Same tolerant coercion as soul_evolve (PR #22 bug-class sweep): the
-            // generate agent is shown the schema, but a nonconforming shape must
-            // still land instead of silently thinning the initial soul.
-            const soulDoc = {
-                working_style: coerceStringSection(doc.working_style).slice(0, 20),
-                emotional_dimensions: coerceEmotionalDimensions(doc.emotional_dimensions, now).slice(0, 10),
-                self_observations: coerceStringSection(doc.self_observations).slice(0, 20),
-                earned_values: coerceEarnedValues(doc.earned_values).slice(0, 10),
-            };
-            const outcome = await createSoul(soulDoc, store);
+            // Validated like a consolidation (pre-CAS already rejected anything
+            // invalid; this re-check guards a direct caller). Never repaired.
+            const { doc } = await verdictForSoulResult(store, item, results);
+            if (!doc || doc.kind !== "ok")
+                throw new Error(`soul document invalid: ${doc && doc.kind === "reject" ? doc.errors.slice(0, 3).join("; ") : "no result"}`);
+            const outcome = await createSoul(doc.text, store);
             if (outcome === "failed")
                 throw new Error("Failed to create soul record");
             if (outcome === "exists") {
                 // Raced by a concurrent generate (or a zombie that slipped the
                 // fetch-side hasSoul gate). The existing soul is canonical — this
-                // item's synthesized doc is discarded and NO author-only side effects
-                // run: the double-celebration bug was two racers both recording
+                // item's document is discarded and NO author-only side effects run:
+                // the double-celebration bug was two racers both recording
                 // graduation_events, each of which a later session-start celebrated.
                 return { skipped: true, reason: "soul already exists" };
             }
-            const soul = await getSoul(store);
-            if (soul)
-                await seedSoulAsCoreMemory(soul, store);
             const report = await checkGraduation(store);
             await recordGraduationEvent(store, report);
-            log.info("[GRADUATION] Soul created by subagent!");
-            return { graduated: true };
+            log.info(`[GRADUATION] Soul created by subagent (${doc.text.length} chars)`);
+            return { graduated: true, chars: doc.text.length };
         }
         case "soul_evolve": {
-            const changes = parseSoulResult(results);
-            if (!changes || Object.keys(changes).length === 0)
-                return { skipped: true, reason: "no changes" };
-            const now = new Date().toISOString();
-            // Tolerant per-section coercion (PR #22, extended to every section):
-            // bare strings, alias keys, and single non-array values all land.
-            const sanitized = {
-                working_style: coerceStringSection(changes.working_style),
-                emotional_dimensions: coerceEmotionalDimensions(changes.emotional_dimensions, now),
-                self_observations: coerceStringSection(changes.self_observations),
-                earned_values: coerceEarnedValues(changes.earned_values),
-            };
-            const wanted = ["working_style", "emotional_dimensions", "self_observations", "earned_values"]
-                .filter(s => sanitized[s].length > 0);
-            if (wanted.length === 0)
-                return { sections_revised: 0 };
-            // Value-CAS retry loop. Each attempt: read the soul, delta-guard-merge
-            // every wanted section against THAT read, cap, then write all sections
-            // in one guarded UPDATE (reviseSoulGuarded matches only while each
-            // written section still equals its snapshot). A concurrent evolve
-            // commit flips the guard → "conflict" → re-read + re-merge, so the
-            // old read-modify-write lost-update race can no longer clobber a
-            // section. All-or-nothing: sections_revised is every wanted section on
-            // a landed write, 0 when contention/store errors won out (the item
-            // still completes; future experience re-triggers evolution).
-            const MAX_CAS_ATTEMPTS = 3;
-            let landed = 0;
-            for (let attempt = 1; attempt <= MAX_CAS_ATTEMPTS; attempt++) {
-                // getSoul also guards resurrection: a soul deleted between fetch and
-                // commit must not be re-created (UPDATE on a missing record id is a
-                // probed no-op, and we bail here before ever writing).
-                const soul = await getSoul(store);
-                if (!soul)
-                    return { skipped: true, reason: "no soul to evolve" };
-                const writes = wanted.map((section) => {
-                    const raw = soul[section];
-                    const current = asEntryArray(raw);
-                    const { mode, merged } = mergeSoulSection(section, current, sanitized[section]);
-                    // A section ABSENT from the row (legacy/corrupt soul) must write
-                    // unguarded: guarding `section = []` against a missing field (NONE)
-                    // can never match, which would spin the CAS to exhaustion. An
-                    // absent section has nothing to protect anyway.
-                    return {
-                        section,
-                        value: applySoulSectionCap(section, mode, merged),
-                        snapshot: raw === undefined || raw === null ? undefined : current,
-                    };
+            const { entry } = await verdictForSoulResult(store, item, results);
+            if (!entry || entry.kind === "reject")
+                throw new Error(`soul update invalid: ${entry && entry.kind === "reject" ? entry.errors.slice(0, 3).join("; ") : "no result"}`);
+            const until = item.soul_experience_until ?? null;
+            if (entry.kind === "null" || entry.kind === "duplicate") {
+                // Nothing new: the experience was considered, so the watermark moves
+                // on (unless a consolidation became pending meanwhile).
+                await advanceSoulWatermark(store, until);
+                return entry.kind === "null" ? { update: null } : { update: null, duplicate: true };
+            }
+            const applied = await applySoulEntry(store, {
+                text: entry.text,
+                evidence: entry.evidence,
+                workId: String(item.id),
+                until: until ?? new Date().toISOString(),
+            });
+            return { soul_update: applied.outcome, ...(applied.version !== undefined ? { version: applied.version } : {}) };
+        }
+        case "soul_consolidate": {
+            const { doc } = await verdictForSoulResult(store, item, results);
+            if (!doc || doc.kind !== "ok")
+                throw new Error(`soul consolidation invalid: ${doc && doc.kind === "reject" ? doc.errors.slice(0, 3).join("; ") : "no result"}`);
+            const basisVersion = Number(item.soul_basis_version ?? NaN);
+            if (!Number.isFinite(basisVersion))
+                throw new Error("soul consolidation item carries no basis version");
+            if (item.soul_mode === "migration") {
+                const r = await applySoulMigration(store, {
+                    body: doc.text, basisVersion, workId: String(item.id), note: doc.note, omitted: doc.omitted,
                 });
-                const res = await reviseSoulGuarded(writes, "Evolved by subagent based on new experience", store, { snapshotRevisions: asEntryArray(soul.revisions) });
-                if (res === "applied") {
-                    landed = writes.length;
-                    break;
+                // A legacy row changed after the snapshot: refused, nothing archived,
+                // the legacy soul stays live until the operator re-snapshots.
+                if (r.refused) {
+                    return {
+                        refused: r.refused, changed_rows: r.changed ?? [], missing_rows: r.missing ?? [],
+                        message: `Migration not committed: the legacy soul changed after the snapshot. ${SOUL_RESNAPSHOT_HINT}`,
+                    };
                 }
-                if (res === "error")
-                    break;
-                log.info(`[pending_work] soul_evolve value-CAS conflict (attempt ${attempt}/${MAX_CAS_ATTEMPTS}) — re-reading and re-merging`);
+                // A stale basis (migration no longer pending, or a second item) is a
+                // no-op: the soul already moved on.
+                return r.applied
+                    ? {
+                        migrated: true, chars: doc.text.length, legacy_rows_archived: r.archived ?? 0,
+                        ...(r.unsnapshotted ? { unsnapshotted_soul_rows: r.unsnapshotted } : {}),
+                    }
+                    : { discarded: true, reason: "stale basis: the migration is no longer pending" };
             }
-            if (landed > 0) {
-                // An evolved soul that never re-seeds Tier-0 core memory is invisible
-                // at runtime: seedSoulAsCoreMemory previously ran ONLY at graduation,
-                // so the every-turn soul entries served graduation-day values forever.
-                // Re-seed from the post-revision row; failure is non-fatal (the soul
-                // row is already updated — seeding is derived state).
-                try {
-                    const evolved = await getSoul(store);
-                    if (evolved)
-                        await seedSoulAsCoreMemory(evolved, store);
-                }
-                catch (e) {
-                    swallow.warn("pending-work:soul-evolve-reseed", e);
-                }
-            }
-            return { sections_revised: landed };
+            const r = await applySoulConsolidation(store, {
+                body: doc.text, basisVersion, overflowId: String(item.soul_overflow_id ?? ""), workId: String(item.id), note: doc.note,
+            });
+            return r.applied ? { consolidated: true, chars: doc.text.length, version: r.version } : { discarded: true, reason: "stale basis: the soul changed since this consolidation was fetched" };
         }
         default:
             return { skipped: true, reason: `unknown work_type: ${item.work_type}` };
     }
 }
 const VALID_GEM_EDGES = new Set(["broader", "narrower", "related_to"]);
+/** First size-cap violation in a create_knowledge_gems call, or null. */
+function checkGemCaps(source, sourceType, sourceDescription, gems, links) {
+    if (source.length > GEM_SOURCE_MAX)
+        return `source is ${source.length} chars (limit ${GEM_SOURCE_MAX})`;
+    if (sourceType.length > GEM_SOURCE_TYPE_MAX)
+        return `source_type is ${sourceType.length} chars (limit ${GEM_SOURCE_TYPE_MAX})`;
+    if (sourceDescription.length > GEM_SOURCE_DESCRIPTION_MAX) {
+        return `source_description is ${sourceDescription.length} chars (limit ${GEM_SOURCE_DESCRIPTION_MAX})`;
+    }
+    if (gems.length > GEMS_PER_CALL_MAX)
+        return `${gems.length} gems in one call (limit ${GEMS_PER_CALL_MAX})`;
+    if (links.length > GEM_LINKS_MAX)
+        return `${links.length} links in one call (limit ${GEM_LINKS_MAX})`;
+    for (let i = 0; i < gems.length; i++) {
+        const g = gems[i];
+        const name = g && typeof g.name === "string" ? g.name : "";
+        const content = g && typeof g.content === "string" ? g.content : "";
+        if (name.length > GEM_NAME_MAX)
+            return `gems[${i}].name is ${name.length} chars (limit ${GEM_NAME_MAX})`;
+        if (content.length > GEM_CONTENT_MAX)
+            return `gems[${i}].content is ${content.length} chars (limit ${GEM_CONTENT_MAX})`;
+    }
+    return null;
+}
 export async function handleCreateKnowledgeGems(state, session, args) {
     const { store, embeddings } = state;
     if (!store.isAvailable())
@@ -1450,6 +2049,25 @@ export async function handleCreateKnowledgeGems(state, session, args) {
         return text("Error: source is required");
     if (gems.length === 0)
         return text("Error: at least one gem is required");
+    // Size caps and the per-session budget (engine/write-caps.ts). Checked in
+    // full BEFORE any write: an over-limit call writes nothing.
+    const capError = checkGemCaps(source, sourceType, sourceDescription, gems, links);
+    if (capError)
+        return text(`Error: ${capError}. Nothing was written.`);
+    let alreadyWritten;
+    try {
+        alreadyWritten = await countSessionGems(store, session.sessionId);
+    }
+    catch (e) {
+        return text(`Error: could not check this session's gem budget (${serializeError(e)}). Nothing was written.`);
+    }
+    if (alreadyWritten + gems.length > GEMS_PER_SESSION_MAX) {
+        return text(`Error: this session has already written ${alreadyWritten} gems; ${gems.length} more would exceed the ` +
+            `per-session limit of ${GEMS_PER_SESSION_MAX}. Nothing was written.`);
+    }
+    // Stamp the session's project so the gems are scoped like every other write
+    // (finding F2: unstamped rows surfaced in every project).
+    const projectId = session.projectId || undefined;
     try {
         // 1. Create artifact for the source document via commitKnowledge so the
         //    artifact auto-seals artifact_mentions edges to the concept graph.
@@ -1458,6 +2076,7 @@ export async function handleCreateKnowledgeGems(state, session, args) {
             path: source,
             type: sourceType,
             description: sourceDescription || source,
+            projectId,
         });
         // 2. Create each gem as a concept, build name -> id map
         const nameToId = new Map();
@@ -1486,6 +2105,7 @@ export async function handleCreateKnowledgeGems(state, session, args) {
                     skill_name: "create_knowledge_gems",
                 },
                 precomputedVec: gemEmb,
+                projectId,
                 // v0.7.78: route the concept→artifact derived_from edge through
                 // commitKnowledge's auto-seal instead of hand-wiring after. The
                 // edge is what links a gem to the source artifact (PDF / doc / etc.)
@@ -1642,23 +2262,14 @@ function parseSkillResult(results) {
     if (typeof results === "string") {
         if (results.trim() === "null" || results.trim() === "None")
             return null;
-        try {
-            parsed = JSON.parse(results);
+        // The shared tolerant parse (fence, first-to-last span; no quadratic
+        // regex — review N2).
+        const p = extractModelJson(results);
+        if (!p.ok) {
+            tracedrop("skill:json-parse-failed", results);
+            return null;
         }
-        catch {
-            const match = results.match(/\{[\s\S]*\}/);
-            if (!match) {
-                tracedrop("skill:json-parse-failed", results);
-                return null;
-            }
-            try {
-                parsed = JSON.parse(match[0]);
-            }
-            catch {
-                tracedrop("skill:json-parse-failed", match[0]);
-                return null;
-            }
-        }
+        parsed = p.value;
     }
     else {
         parsed = results;
@@ -1673,23 +2284,13 @@ function parseCausalGraduationResult(results) {
     let arr;
     let parsed = results;
     if (typeof parsed === "string") {
-        try {
-            parsed = JSON.parse(parsed);
+        // The same parse the write guard applies (review N4), index-based (N2).
+        const p = extractModelJson(parsed);
+        if (!p.ok) {
+            tracedrop("causal_graduate:json-parse-failed", parsed);
+            return [];
         }
-        catch {
-            const match = parsed.match(/\[[\s\S]*\]/);
-            if (!match) {
-                tracedrop("causal_graduate:json-parse-failed", parsed);
-                return [];
-            }
-            try {
-                parsed = JSON.parse(match[0]);
-            }
-            catch {
-                tracedrop("causal_graduate:json-parse-failed", match[0]);
-                return [];
-            }
-        }
+        parsed = p.value;
     }
     if (Array.isArray(parsed)) {
         arr = parsed;
@@ -1716,24 +2317,68 @@ function parseCausalGraduationResult(results) {
     }
     return arr.map(item => coerceSkill(item, "causal_graduate")).filter((s) => s !== null);
 }
-function parseSoulResult(results) {
-    if (typeof results === "string") {
-        try {
-            return JSON.parse(results);
-        }
-        catch {
-            const match = results.match(/\{[\s\S]*\}/);
-            if (!match)
-                return null;
-            try {
-                return JSON.parse(match[0]);
-            }
-            catch {
-                return null;
-            }
-        }
+/** A coalesced extraction result as an object, or why it is not one. A string
+ *  goes through extractModelJson (whole text, code fence, first-to-last span),
+ *  the parse the write guard applies too. Exported for the regression test. */
+export function parseExtractionResult(results) {
+    let r = results;
+    if (typeof r === "string") {
+        const p = extractModelJson(r);
+        if (!p.ok)
+            return { ok: false, error: "Could not parse extraction JSON: return one JSON object" };
+        r = p.value;
     }
-    return (results && typeof results === "object") ? results : null;
+    if (validateExtraction(r).notObject)
+        return { ok: false, error: "Extraction result is not a JSON object" };
+    return { ok: true, value: r };
+}
+/** Skills one causal_graduate commit may create. The input is a few chain
+ *  groups; more than this is a runaway synthesis, not more knowledge. */
+export const GRADUATION_SKILLS_MAX = 5;
+/** Characters of a synthesized step's `tool` (a tool name, not prose). */
+export const SKILL_STEP_TOOL_MAX = 64;
+/**
+ * The skills a causal_graduate result would create, with every bound checked
+ * up front: at most GRADUATION_SKILLS_MAX skills, each named by create_skill's
+ * rule (and not a shipped skill's name), with a description, and every step's
+ * tool at most SKILL_STEP_TOOL_MAX characters. Any error means nothing is
+ * written (the commit is rejected as retryable) — before this, an entry
+ * failing inside the write loop failed the item after earlier skills had
+ * already been written. Entries that are not skill-shaped at all are still
+ * dropped by the tolerant parser (traced).
+ */
+export function validateGraduationResult(results) {
+    const parsed = parseCausalGraduationResult(results);
+    const errors = [];
+    if (parsed.length > GRADUATION_SKILLS_MAX) {
+        errors.push(`${parsed.length} skills in one result (limit ${GRADUATION_SKILLS_MAX}): keep the ${GRADUATION_SKILLS_MAX} most useful`);
+    }
+    const seen = new Set();
+    const skills = parsed.map((sk, i) => {
+        const name = sk.name.trim();
+        if (!SKILL_NAME_RE.test(name)) {
+            errors.push(`skills[${i}].name ${JSON.stringify(name.slice(0, 80))} must be kebab-case: lowercase letters, digits and hyphens, 2-64 characters, starting with a letter or digit`);
+        }
+        else if (isSeedName(name)) {
+            errors.push(`skills[${i}].name "${name}" is the name of a skill shipped with laqrumcode; use another name`);
+        }
+        else if (isSeedForkName(name)) {
+            errors.push(`skills[${i}].name "${name}" is the name of a preserved fork of a shipped skill; use another name`);
+        }
+        else if (seen.has(name)) {
+            errors.push(`skills[${i}].name "${name}" is used twice in this result`);
+        }
+        seen.add(name);
+        if (!sk.description.trim())
+            errors.push(`skills[${i}].description is required`);
+        sk.steps.forEach((st, j) => {
+            if (String(st.tool ?? "").length > SKILL_STEP_TOOL_MAX) {
+                errors.push(`skills[${i}].steps[${j}].tool is ${String(st.tool).length} chars (limit ${SKILL_STEP_TOOL_MAX}; a tool name, not prose)`);
+            }
+        });
+        return { ...sk, name };
+    });
+    return { skills, errors };
 }
 async function createSkillRecord(parsed, item, state) {
     // v0.7.79: migrated to commitKnowledge({ kind: "skill" }). Behavior change:
@@ -1761,10 +2406,8 @@ async function createSkillRecord(parsed, item, state) {
 export const __test__ = {
     parseSkillResult,
     parseCausalGraduationResult,
-    parseSoulResult,
-    coerceStringSection,
-    coerceEmotionalDimensions,
-    coerceEarnedValues,
-    mergeSoulSection,
-    applySoulSectionCap,
+    validateGraduationResult,
 };
+/** The single-line normalization every soul entry passes through: an entry
+ *  cannot carry a line break (or a structural tag) into the rendered block. */
+export { normalizeSoulEntryText };

@@ -40,7 +40,9 @@ const REUSE_THRESHOLD = 0.6;
  *  Returns the id, whether it was reused, and — when freshly created — the
  *  best near-miss candidate + score so callers can see WHY reuse didn't fire
  *  (the 2026-06-09 incident was invisible precisely because this was opaque). */
-async function findOrCreateConcept(store, embeddings, name, source) {
+async function findOrCreateConcept(store, embeddings, name, source, 
+/** Calling session's project, stamped on a newly created concept. */
+projectId) {
     // T1: exact content match, case-insensitive, trimmed.
     try {
         const exact = await store.queryFirst(`SELECT id FROM concept
@@ -72,7 +74,7 @@ async function findOrCreateConcept(store, embeddings, name, source) {
                     return { id: String(top.id), reused: true };
                 }
                 // T3: create — pass the precomputed vec, and surface the near-miss.
-                const { id } = await commitKnowledge({ store, embeddings }, { kind: "concept", name, source, precomputedVec: vec });
+                const { id } = await commitKnowledge({ store, embeddings }, { kind: "concept", name, source, precomputedVec: vec, projectId });
                 return {
                     id: id || "",
                     reused: false,
@@ -84,10 +86,10 @@ async function findOrCreateConcept(store, embeddings, name, source) {
             swallow("linkHierarchy:findOrCreate", e);
         }
     }
-    const { id } = await commitKnowledge({ store, embeddings }, { kind: "concept", name, source });
+    const { id } = await commitKnowledge({ store, embeddings }, { kind: "concept", name, source, projectId });
     return { id: id || "", reused: false };
 }
-export async function handleLinkHierarchy(state, _session, args) {
+export async function handleLinkHierarchy(state, session, args) {
     const parent = String(args.parent ?? "").trim();
     const child = String(args.child ?? "").trim();
     const source = String(args.source ?? "link_hierarchy");
@@ -101,8 +103,8 @@ export async function handleLinkHierarchy(state, _session, args) {
     // Resolve both concepts: prefer reusing high-similarity existing rows over
     // upserting bare-name stubs that orphan the originals.
     const [parentRes, childRes] = await Promise.all([
-        findOrCreateConcept(store, embeddings, parent, source),
-        findOrCreateConcept(store, embeddings, child, source),
+        findOrCreateConcept(store, embeddings, parent, source, session.projectId || undefined),
+        findOrCreateConcept(store, embeddings, child, source, session.projectId || undefined),
     ]);
     const parentId = parentRes.id;
     const childId = childRes.id;

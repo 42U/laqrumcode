@@ -37,6 +37,9 @@ export interface EmbeddingDiagnostics {
     embedQueueDepth: number;
     embedQueueDepthMax: number;
 }
+/** A vector cosine similarity can be computed against: every component finite
+ *  and a non-zero norm. A zero vector makes every cosine NaN. */
+export declare function isUsableVector(vec: readonly number[]): boolean;
 export declare class EmbeddingService {
     private readonly config;
     private readonly resourceProfile?;

@@ -36,6 +36,10 @@ export interface Skill {
  * routinely cleared the 0.82 cosine threshold and unrelated skills nuked each
  * other (verified 2026-05-17: dockex-docker-build had wrongly deactivated
  * laqrumcode-health, extract-pdf-gems, and laqrumcode-backup-semantic).
+ *
+ * Never a shipped seed row, nor a reconcile fork of one (forked_from_seed):
+ * commitSkill already refuses seed names, this is the second guard, and a
+ * fork holds a hand-edited body the boot reconcile moved aside on purpose.
  */
 export declare function supersedeOldSkills(newSkillId: string, newName: string, newEmb: number[], store: SurrealStore): Promise<void>;
 /** Minimum CE engagement (skill-text × response-text) to attribute a turn

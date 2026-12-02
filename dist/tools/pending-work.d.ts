@@ -11,8 +11,63 @@
  * a separate API call from the MCP server.
  */
 import type { GlobalPluginState, SessionState } from "../engine/state.js";
-import { type SoulSectionName } from "../engine/soul.js";
-import { type SurrealStore } from "../engine/surreal.js";
+import type { TurnData } from "../engine/daemon-types.js";
+import { normalizeSoulEntryText } from "../engine/soul-v2.js";
+import { type ExtractionRole } from "../engine/quote-check.js";
+import { type SurrealStore, type CoreMemoryEntry } from "../engine/surreal.js";
+import { type FetchResult } from "./fetch-segments.js";
+import { MAX_WORK_ATTEMPTS, MAX_DRAIN_REFUNDS, PARKED_WORK_JOB } from "../engine/work-queue.js";
+export { MAX_WORK_ATTEMPTS, MAX_DRAIN_REFUNDS, PARKED_WORK_JOB };
+/** Second (and later) fetch from an auto-drain session: one item per process. */
+export declare const DRAIN_SESSION_DONE: {
+    empty: boolean;
+    message: string;
+};
+/** Chars of conversation transcript a coalesced_extraction payload carries. */
+export declare const EXTRACTION_TRANSCRIPT_CHAR_BUDGET = 30000;
+/** Chars of tier-0 rules the extractor judges `rules_compliance` against.
+ *  Equal to the tier-0 admission cap (graph-context TIER0_ADMISSION_CAP), so
+ *  every admitted rule is seen. Rules over it (only possible through writers
+ *  that bypass admission) are omitted WHOLE, lowest priority first, and the
+ *  omission is stated inside the preamble so the judge knows what it lacks —
+ *  never truncated mid-clause (a half rule cannot be judged against). */
+export declare const EXTRACTION_RULES_CHAR_BUDGET = 60000;
+/** The tier-0 rules the extractor judges `rules_compliance` against, as a
+ *  list delivered in `data.active_rules` (separate from the turns, so a turn's
+ *  text can never pose as a rule and a rule can never pose as a turn).
+ *  Verbatim rule text — no per-rule truncation — fitted whole against
+ *  EXTRACTION_RULES_CHAR_BUDGET in priority order; omitted rules are named in
+ *  a trailing "[notice]" entry. Exported for the regression test. */
+export declare function buildActiveRules(tier0: CoreMemoryEntry[]): string[];
+/** One turn as the extractor receives it. `role` is the ONLY speaker signal
+ *  (quote-check.extractionRole, from the stored row); the text fields are
+ *  JSON strings, so nothing inside them can add or change a field. */
+export interface ExtractionTurn {
+    /** Index in the fetched session window; corrections cite it as user_turn. */
+    i: number;
+    role: ExtractionRole;
+    tool?: string;
+    text: string;
+    /** User turns only: frames attached to / injected into the prompt that the
+     *  user did not type (quote-check.splitUserTurn). Never quotable. */
+    attached?: string;
+    tool_result?: string;
+    files?: string[];
+}
+/** Build the structured turn list, text sliced as buildTranscript slices it.
+ *  A user turn's `text` is only what the user typed (the same text the quote
+ *  check matches against); frames attached to the prompt go to `attached`. */
+export declare function toExtractionTurns(turns: TurnData[]): ExtractionTurn[];
+/** Fit the turn list into EXTRACTION_TRANSCRIPT_CHAR_BUDGET, measured as the
+ *  serialized JSON. Over budget, the FIRST turn is kept (task framing: what
+ *  the user asked for — the head the 2026-09-24 fix preserved) and the oldest
+ *  turns after it are dropped until the list fits, so the session's ending
+ *  (outcome, corrections, what is unfinished) always survives. Returns the
+ *  kept turns and how many were dropped. */
+export declare function fitTurns(turns: ExtractionTurn[], budget?: number): {
+    turns: ExtractionTurn[];
+    elided: number;
+};
 /**
  * Count pending_work rows that would ACTUALLY yield work if drained — the
  * "actionable" count behind the SessionStart / UserPromptSubmit "DRAIN NOW"
@@ -32,77 +87,60 @@ import { type SurrealStore } from "../engine/surreal.js";
  * http-api health cache) deliberately keep the RAW count — they measure
  * queue depth / 7-day purge risk, not actionability.
  */
-export declare function countActionablePendingWork(store: SurrealStore): Promise<number>;
-export declare function handleFetchPendingWork(state: GlobalPluginState, _session: SessionState, _args: Record<string, unknown>): Promise<{
-    content: Array<{
-        type: "text";
-        text: string;
-    }>;
-}>;
-export declare function handleCommitWorkResults(state: GlobalPluginState, _session: SessionState, args: Record<string, unknown>): Promise<{
+export declare function countActionablePendingWork(store: SurrealStore, opts?: {
+    includeSoul?: boolean;
+}): Promise<number>;
+/**
+ * Return a claimed row to the queue right away (or park it, at the retry
+ * bound) instead of waiting for the 10-minute stale recovery. Used when the
+ * payload build throws, and by the auto-drain when its child exits without
+ * committing. `drainSession` restricts the revert to the claim that session
+ * holds; `countAttempt` charges an attempt first (for a claim that never
+ * reached the point where attempts are counted); `refundAttempt` takes back
+ * the one a drain fetch charged. Best-effort, never throws.
+ */
+export declare function revertClaimedItem(state: GlobalPluginState, workId: string, opts: {
+    reason: string;
+    drainSession?: string;
+    countAttempt?: boolean;
+    refundAttempt?: boolean;
+}): Promise<"reverted" | "parked" | "archived" | "noop">;
+export interface ClaimResult {
+    /** The claimed row, or null when the queue had nothing claimable. */
+    workId: string | null;
+    /** What the extractor is handed: the work payload, or a done/empty object. */
+    payload: Record<string, unknown>;
+}
+/**
+ * Claim the next work item and build its payload: stale recovery, parking of
+ * exhausted rows, then the claim loop (skipping items that self-complete).
+ *
+ * Two callers:
+ *   - an in-session fetch_pending_work (drainSession unset): the claim itself
+ *     counts the attempt, since the payload goes straight to a model.
+ *   - the auto-drain scheduler (drainSession = the UUID it is about to launch
+ *     a child with): the row is stamped with that session and the attempt is
+ *     counted when the child actually fetches it, so a child that never
+ *     starts (spawn error, a CLI that dies at launch) does not use up the
+ *     item's attempts.
+ *
+ * Throws on a database error (the caller reports it).
+ */
+export declare function claimNextWorkItem(state: GlobalPluginState, opts?: {
+    drainSession?: string;
+    lane?: "soul" | "normal";
+}): Promise<ClaimResult>;
+export declare function handleFetchPendingWork(state: GlobalPluginState, session: SessionState, args: Record<string, unknown>): Promise<FetchResult>;
+/** Rejections a non-soul result may take before its item fails (the soul
+ *  bound, so the drain prompt's "at most 3 attempts" holds for every type). */
+export declare const RESULT_MAX_REJECTS = 3;
+export declare function handleCommitWorkResults(state: GlobalPluginState, session: SessionState, args: Record<string, unknown>): Promise<{
     content: Array<{
         type: "text";
         text: string;
     }>;
 }>;
 export declare function isJunkExtractionText(s: unknown): boolean;
-/** working_style / self_observations: stored as string[]. Accept strings and
- *  objects carrying an obvious text field; drop junk and empties. */
-declare function coerceStringSection(raw: unknown): string[];
-/** emotional_dimensions: stored as {dimension, description, adopted_at}.
- *  Accepts alias keys (name→dimension, rationale→description) and bare
- *  strings (dimension with empty description — mirrors the PR #22
- *  earned_values decision). */
-declare function coerceEmotionalDimensions(raw: unknown, now: string): {
-    dimension: string;
-    description: string;
-    adopted_at: string;
-}[];
-/** earned_values: stored as {value, grounded_in}. Bare strings land as
- *  { value, grounded_in: "" } (PR #22); alias keys per v0.7.65. */
-declare function coerceEarnedValues(raw: unknown): {
-    value: string;
-    grounded_in: string;
-}[];
-type SoulSection = SoulSectionName;
-/**
- * Delta-guard merge for soul_evolve (PR #22 follow-up).
- *
- * reviseSoul REPLACES a section wholesale (`SET ${section} = $newValue`), and
- * the revisions audit trail stores no prior values — a replace that loses
- * entries is silent AND unrecoverable. The evolve prompt now states the
- * contract ("include the complete revised array"), but the drain agent can be
- * Haiku (memory-extractor-lite) and the original PR #22 incident proves
- * agents fall back to delta-thinking. So:
- *
- *   - Submission shares >= 1 key with the stored section → the agent
- *     demonstrably engaged with current content: treat it as a genuine
- *     revision and REPLACE (dropping / rewording entries stays possible).
- *   - Submission has ZERO overlap with a non-empty stored section → the
- *     fingerprint of "only the new entries": APPEND to the stored entries
- *     instead, so a nonconforming agent can add but never destroy.
- *
- * Replace mode also preserves adopted_at on emotional_dimensions whose
- * description didn't change, so echoing an unchanged dimension doesn't
- * destroy its adoption provenance.
- */
-declare function mergeSoulSection(section: SoulSection, current: unknown[], submitted: unknown[]): {
-    mode: "append" | "replace";
-    merged: unknown[];
-};
-/**
- * Enforce SOUL_SECTION_CAPS on a merged section, mode-aware and never silent:
- *
- *  - replace: the array is the agent's own curated ordering — keep the FIRST
- *    N (matches soul_generate's slice(0, N) convention).
- *  - append: overflow means current + new exceeds the cap — keep the LAST N,
- *    so the oldest entries age out and the new experience lands. Trimming the
- *    new entries instead would re-create the exact silent drop PR #22 fixed.
- *
- * Dropped entries are logged with their identity keys — the daemon log is the
- * forensic trail (same philosophy as the junk-drop logging above).
- */
-declare function applySoulSectionCap(section: SoulSection, mode: "append" | "replace", merged: unknown[]): unknown[];
 export declare function handleCreateKnowledgeGems(state: GlobalPluginState, session: SessionState, args: Record<string, unknown>): Promise<{
     content: Array<{
         type: "text";
@@ -121,15 +159,40 @@ interface ExtractedSkill {
 }
 declare function parseSkillResult(results: unknown): ExtractedSkill | null;
 declare function parseCausalGraduationResult(results: unknown): ExtractedSkill[];
-declare function parseSoulResult(results: unknown): Record<string, any> | null;
+/** A coalesced extraction result as an object, or why it is not one. A string
+ *  goes through extractModelJson (whole text, code fence, first-to-last span),
+ *  the parse the write guard applies too. Exported for the regression test. */
+export declare function parseExtractionResult(results: unknown): {
+    ok: true;
+    value: Record<string, unknown>;
+} | {
+    ok: false;
+    error: string;
+};
+/** Skills one causal_graduate commit may create. The input is a few chain
+ *  groups; more than this is a runaway synthesis, not more knowledge. */
+export declare const GRADUATION_SKILLS_MAX = 5;
+/** Characters of a synthesized step's `tool` (a tool name, not prose). */
+export declare const SKILL_STEP_TOOL_MAX = 64;
+/**
+ * The skills a causal_graduate result would create, with every bound checked
+ * up front: at most GRADUATION_SKILLS_MAX skills, each named by create_skill's
+ * rule (and not a shipped skill's name), with a description, and every step's
+ * tool at most SKILL_STEP_TOOL_MAX characters. Any error means nothing is
+ * written (the commit is rejected as retryable) — before this, an entry
+ * failing inside the write loop failed the item after earlier skills had
+ * already been written. Entries that are not skill-shaped at all are still
+ * dropped by the tolerant parser (traced).
+ */
+export declare function validateGraduationResult(results: unknown): {
+    skills: ExtractedSkill[];
+    errors: string[];
+};
 export declare const __test__: {
     parseSkillResult: typeof parseSkillResult;
     parseCausalGraduationResult: typeof parseCausalGraduationResult;
-    parseSoulResult: typeof parseSoulResult;
-    coerceStringSection: typeof coerceStringSection;
-    coerceEmotionalDimensions: typeof coerceEmotionalDimensions;
-    coerceEarnedValues: typeof coerceEarnedValues;
-    mergeSoulSection: typeof mergeSoulSection;
-    applySoulSectionCap: typeof applySoulSectionCap;
+    validateGraduationResult: typeof validateGraduationResult;
 };
-export {};
+/** The single-line normalization every soul entry passes through: an entry
+ *  cannot carry a line break (or a structural tag) into the rendered block. */
+export { normalizeSoulEntryText };

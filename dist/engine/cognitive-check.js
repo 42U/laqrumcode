@@ -8,6 +8,7 @@
  * Ported from laqrumbrain — per-session state via WeakMap, takes SurrealStore param.
  */
 import { clamp01 } from "./math.js";
+import { extractModelJsonObject } from "./model-json.js";
 const sessionState = new WeakMap();
 function getState(session) {
     let state = sessionState.get(session);
@@ -63,22 +64,25 @@ export function getSuppressedNodeIds(session) {
  */
 // --- Response parsing ---
 export function parseCheckResponse(text) {
-    // Strip markdown fences if present
-    const stripped = text.replace(/```(?:json)?\s*/g, "").replace(/```\s*$/g, "");
-    const jsonMatch = stripped.match(/\{[\s\S]*?\}/);
-    if (!jsonMatch)
-        return null;
-    let raw;
-    try {
-        raw = JSON.parse(jsonMatch[0]);
-    }
-    catch {
+    // The shared tolerant parse (whole text, code fence, first-to-last span).
+    // It replaced a lazy /\{[\s\S]*?\}/, which was quadratic on a run of "{"
+    // (review N2) and cut a nested object at its first "}".
+    let raw = extractModelJsonObject(String(text ?? ""));
+    if (!raw) {
+        // Lenient fallback: trailing commas, the slip models make most often.
+        const s = String(text ?? "");
+        const open = s.indexOf("{");
+        const close = s.lastIndexOf("}");
+        if (open < 0 || close <= open)
+            return null;
         try {
-            raw = JSON.parse(jsonMatch[0].replace(/,\s*([}\]])/g, "$1"));
+            raw = JSON.parse(s.slice(open, close + 1).replace(/,\s*([}\]])/g, "$1"));
         }
         catch {
             return null;
         }
+        if (!raw || typeof raw !== "object" || Array.isArray(raw))
+            return null;
     }
     // Validate directives
     const directives = [];

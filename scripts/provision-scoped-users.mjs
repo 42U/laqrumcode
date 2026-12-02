@@ -36,8 +36,9 @@
 import { Surreal } from "surrealdb";
 import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
+import { resolveScriptUrl } from "./surreal-cred.mjs";
 
-const URL = process.env.SURREAL_URL || "ws://localhost:8000/rpc";
+const URL = resolveScriptUrl(); // explicit SURREAL_URL, or the default only when its listener is ours/root's
 const ADMIN_USER = process.env.SURREAL_ADMIN_USER || "root";
 const ADMIN_PASS = process.env.SURREAL_ADMIN_PASS || "root";
 

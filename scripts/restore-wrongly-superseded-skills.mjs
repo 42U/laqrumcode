@@ -32,6 +32,7 @@
  */
 import { Surreal } from "surrealdb";
 import { parsePluginConfig } from "../dist/engine/config.js";
+import { resolveScriptCred } from "./surreal-cred.mjs";
 
 const APPLY = process.argv.includes("--apply");
 const VERBOSE = process.argv.includes("--verbose");
@@ -48,7 +49,11 @@ async function main() {
     console.error("[restore-superseded] FATAL: no Surreal URL resolvable from config.");
     process.exit(2);
   }
-  const { url, ns, db: dbName, user, pass } = config.surreal;
+  const { url, ns, db: dbName } = config.surreal;
+  // 2026-09-24: resolve credentials through the shared chain (env → managed
+  // cred file → legacy root:root) like every other maintenance script — the
+  // parsePluginConfig defaults are root:root, which a hardened instance rejects.
+  const { user, pass, source: credSource } = resolveScriptCred();
 
   const db = new Surreal();
   await db.connect(url, {
@@ -56,6 +61,7 @@ async function main() {
     database: dbName,
     authentication: { username: user, password: pass },
   });
+  console.log(`[restore-superseded] credentials from ${credSource}`);
 
   try {
     await db.query("RETURN 1;");

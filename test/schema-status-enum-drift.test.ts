@@ -40,8 +40,9 @@ describe("pending_work.status schema-vs-code enum drift (K0)", () => {
   const enumSet = pendingWorkStatusEnum(schemaSrc);
   const codeSet = statusesWrittenByCode(pendingWorkSrc);
 
-  it("schema enum includes the full daemon lifecycle including the transient 'committing'", () => {
-    for (const s of ["pending", "processing", "committing", "completed", "failed"]) {
+  it("schema enum includes the full daemon lifecycle including the transient 'committing' and 'parked'", () => {
+    // 'parked' (6b retry bound) is written by stale recovery / the drain revert.
+    for (const s of ["pending", "processing", "committing", "completed", "failed", "parked"]) {
       expect(enumSet.has(s), `schema status enum is missing '${s}'`).toBe(true);
     }
   });
@@ -59,5 +60,9 @@ describe("pending_work.status schema-vs-code enum drift (K0)", () => {
     // If a future refactor drops the committing CAS, this test should be updated
     // in lockstep — it documents that 'committing' is load-bearing, not dead.
     expect(codeSet.has("committing")).toBe(true);
+  });
+
+  it("the code actually parks exhausted items (guards against a silent revert of the retry bound)", () => {
+    expect(codeSet.has("parked")).toBe(true);
   });
 });

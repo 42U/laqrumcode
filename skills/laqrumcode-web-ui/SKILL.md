@@ -26,8 +26,10 @@ with `LAQRUMCODE_UI_PORT`.
   is part of the daemon — a dedicated `127.0.0.1`-only TCP listener, separate
   from the Unix-socket hook API.
 - It is **read-only**: the browser never mutates the graph (write surfaces are a
-  later increment). All access requires the daemon's bearer token, presented as
-  an HttpOnly cookie.
+  later increment). Reading data requires a browser session that
+  only `scripts/open-ui.mjs` can obtain. It is not a cookie and not the
+  daemon's hook-API token: the page keeps it in `sessionStorage` and it
+  expires after 24 hours or when the daemon restarts (re-run the launcher).
 
 ## Notes
 

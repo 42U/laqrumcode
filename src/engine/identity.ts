@@ -14,6 +14,7 @@ import { join } from "node:path";
 import type { SurrealStore } from "./surreal.js";
 import type { EmbeddingService } from "./embeddings.js";
 import { swallow } from "./errors.js";
+import { redactFields } from "./write-guard.js";
 
 const IDENTITY_SOURCE = "core_identity";
 
@@ -23,7 +24,7 @@ const IDENTITY_SOURCE = "core_identity";
  * Pre-0.4.0 installs had no identity_version field on their chunks,
  * so the absence-of-field query doubles as the upgrade detector.
  */
-export const IDENTITY_VERSION = "0.4.1";
+export const IDENTITY_VERSION = "0.4.2";
 
 const IDENTITY_CHUNKS: { text: string; importance: number }[] = [
   {
@@ -67,7 +68,7 @@ const IDENTITY_CHUNKS: { text: string; importance: number }[] = [
     importance: 0.85,
   },
   {
-    text: "LaqrumCode has a Soul — an emergent identity document written by the agent itself after graduation. The soul contains working style, self-observations, and earned values grounded in actual experience. Before graduation, the agent progresses through maturity stages: nascent, developing, emerging, maturing, ready. Graduation requires all 7 experience thresholds met PLUS a quality score above 0.85 (the live QUALITY_GATE constant in src/engine/soul.ts). The soul evolves over time as new experience accumulates.",
+    text: "LaqrumCode has a Soul — a self-knowledge document written by the agent itself after graduation: one integrated first-person description (at most 10,000 characters) of how it works, what it has learned works and what it values, grounded in actual experience. It is shown once per context window in its own self_knowledge block, which is information, not instruction. Before graduation, the agent progresses through maturity stages: nascent, developing, emerging, maturing, ready. Graduation requires all 7 experience thresholds met PLUS a quality score above 0.85 (the live QUALITY_GATE constant in src/engine/soul.ts). The soul evolves one complete self-observation at a time; when the next one no longer fits, the document and that observation are rewritten into one integrated document.",
     importance: 0.9,
   },
 ];
@@ -226,7 +227,8 @@ export async function saveUserIdentity(
 
   let saved = 0;
   for (let i = 0; i < chunks.length; i++) {
-    const text = chunks[i].trim();
+    // Redacted before embedding and storage (write-guard.ts): user-supplied.
+    const text = redactFields({ t: chunks[i].trim() }, "saveUserIdentity").fields.t!;
     if (!text) continue;
     try {
       const vec = await embeddings.embed(text);

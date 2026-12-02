@@ -7,22 +7,32 @@ describe("ExtractionResultSchema", () => {
     const input = {
       causal: [{ triggerText: "file not found", outcomeText: "added fallback", chainType: "fix", success: true, confidence: 0.9, description: "quick fix" }],
       monologue: [{ category: "insight", content: "caching helps here" }],
-      resolved: ["memory:abc123"],
       concepts: [{ name: "API rate limiting", content: "Rate limits are 100/min", category: "technical", importance: 7, searchTerms: ["rate limit configuration", "API throttling"] }],
-      corrections: [{ original: "wrong path", correction: "right path", context: "file lookup" }],
-      preferences: [{ preference: "user prefers terse output", evidence: "said 'stop summarizing'" }],
+      // 2026-12: corrections and preferences must name the user turn and quote it.
+      corrections: [{ original: "wrong path", correction: "right path", context: "file lookup", user_turn: 2, user_quote: "no, the right path is /etc" }],
+      preferences: [{ preference: "user prefers terse output", evidence: "said 'stop summarizing'", user_turn: 4, user_quote: "stop summarizing everything" }],
       artifacts: [{ path: "/src/index.ts", action: "modified", summary: "added export" }],
       decisions: [{ decision: "use Redis", rationale: "faster", alternatives_considered: "Memcached" }],
       skills: [{ name: "deploy", steps: ["build", "push", "tag"], trigger_context: "release time" }],
     };
     const { data, errors } = validateExtraction(input);
     expect(errors).toEqual([]);
-    expect(data).toBeDefined();
+    expect(data).toEqual(input);
+  });
+
+  // Finding F1: `resolved` used to be part of the schema (and this file's
+  // full-result fixture). It is no longer accepted: the key is dropped and
+  // reported, so it can never reach the writer.
+  it("drops the retired `resolved` key and reports it", () => {
+    const { data, errors, unknownKeys } = validateExtraction({ concepts: [], resolved: ["memory:abc123"] });
+    expect(data).not.toHaveProperty("resolved");
+    expect(unknownKeys).toEqual(["resolved"]);
+    expect(errors.join(" ")).toContain("resolved");
   });
 
   it("accepts empty arrays for all fields", () => {
     const input = {
-      causal: [], monologue: [], resolved: [], concepts: [],
+      causal: [], monologue: [], concepts: [],
       corrections: [], preferences: [], artifacts: [], decisions: [], skills: [],
     };
     const { errors } = validateExtraction(input);
@@ -102,5 +112,28 @@ describe("ExtractionResultSchema", () => {
     const raw = { concepts: [], rules_compliance: "0.9" };
     const converted = Value.Convert(ExtractionResultSchema, raw);
     expect((converted as any).rules_compliance).toBe(0.9);
+  });
+
+  // 2026-12 role-forging fix: the quote fields are required and bounded.
+  it("drops a correction or preference without user_turn / user_quote, or with a quote out of bounds", () => {
+    const ok = { original: "a", correction: "b", user_turn: 0, user_quote: "the user's own words" };
+    const { data, dropped } = validateExtraction({
+      corrections: [
+        ok,
+        { original: "a", correction: "b" },                                   // no quote fields
+        { original: "a", correction: "b", user_turn: 0, user_quote: "short" }, // < 12 chars
+        { ...ok, user_quote: "q".repeat(301) },                               // > 300 chars
+        { ...ok, user_turn: -1 },                                              // not an index
+      ],
+      preferences: [{ preference: "terse", user_quote: "please be terse in replies" }], // no user_turn
+    });
+    expect(data.corrections).toEqual([ok]);
+    expect(data.preferences).toEqual([]);
+    expect(dropped).toBe(5);
+  });
+
+  it("converts a numeric-string user_turn (loose model output) to an integer", () => {
+    const { data } = validateExtraction({ corrections: [{ original: "a", correction: "b", user_turn: "3", user_quote: "the user's own words" }] });
+    expect((data.corrections as Array<{ user_turn: unknown }>)[0].user_turn).toBe(3);
   });
 });

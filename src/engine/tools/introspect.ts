@@ -10,11 +10,13 @@ import type { GlobalPluginState, SessionState } from "../state.js";
 import { assertRecordId } from "../surreal.js";
 import { migrateWorkspace } from "../workspace-migrate.js";
 import { checkGraduation, formatGraduationReport, hasSoul } from "../soul.js";
+import { readSoulState, renderedSoulContent, soulConsolidationStalled, SOUL_CAP, SOUL_RESNAPSHOT_HINT } from "../soul-v2.js";
 import { computeTrends } from "../observability.js";
-import { recoverProjectIdRows, recoverDaemonOrphans } from "../recovery.js";
+import { recoverProjectIdRows, recoverDaemonOrphans, backfillSessionScopedProjectIds } from "../recovery.js";
 import { SECRET_PATTERNS } from "../redact.js";
 import { probeEmbeddingService as probeEmbeddingsRaw } from "../embeddings.js";
 import { pickPort, LEGACY_MANAGED_SURREAL_PORT } from "../bootstrap.js";
+import { MAX_WORK_ATTEMPTS, DRAIN_MAX_DAILY_DEFAULT } from "../work-queue.js";
 
 const ALLOWED_TABLES = new Set([
   "agent", "project", "task", "artifact", "concept",
@@ -22,7 +24,7 @@ const ALLOWED_TABLES = new Set([
   "core_memory", "monologue", "skill", "reflection",
   "retrieval_outcome", "orchestrator_metrics",
   "causal_chain", "compaction_checkpoint", "subagent",
-  "memory_utility_cache", "soul", "graduation_event", "maturity_stage", "pending_work",
+  "memory_utility_cache", "soul", "soul_history", "graduation_event", "maturity_stage", "pending_work",
   "turn_score",
 ]);
 
@@ -50,6 +52,28 @@ const TABLE_FILTER_OVERRIDES: Record<string, Record<string, string>> = {
     unresolved: "WHERE status = 'pending' AND (active = true OR active IS NONE)",
   },
 };
+
+/** Finding F1 (report only): the extractor could set `status='resolved'` on any
+ *  memory id it named, with `resolved_by` = the extraction's session UUID (a
+ *  plain string). The supersede path writes the correction's `memory:` id
+ *  instead. Rows resolved without a memory record id were therefore hidden
+ *  from recall by extraction (or by the unused resolveMemory, which leaves it
+ *  NONE). Nothing here changes data — reverting is an owner decision. */
+const EXTRACTION_RESOLVED_SQL = `SELECT count() AS total,
+    count(resolved_by IS NONE) AS resolved_by_none,
+    count(resolved_by IS NOT NONE AND string::starts_with(resolved_by ?? '', 'memory:') = false) AS resolved_by_not_record
+  FROM memory WHERE status = 'resolved' GROUP ALL`;
+
+export async function countExtractionResolvedMemories(
+  store: { queryFirst: (sql: string, b?: Record<string, unknown>) => Promise<unknown[]> },
+): Promise<{ total: number; resolvedByNone: number; resolvedByNotRecord: number; hidden: number }> {
+  const rows = (await store.queryFirst(EXTRACTION_RESOLVED_SQL)) as Array<Record<string, unknown>>;
+  const r = rows[0] ?? {};
+  const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const resolvedByNone = num(r.resolved_by_none);
+  const resolvedByNotRecord = num(r.resolved_by_not_record);
+  return { total: num(r.total), resolvedByNone, resolvedByNotRecord, hidden: resolvedByNone + resolvedByNotRecord };
+}
 
 const QUERY_TEMPLATES: Record<string, { sql: string; description: string; needsTable?: boolean }> = {
   recent: {
@@ -94,6 +118,34 @@ const QUERY_TEMPLATES: Record<string, { sql: string; description: string; needsT
           FROM turn_score GROUP ALL`,
     description: "Turn score counts: total, scored (composite filled), pending (awaiting backfill)",
   },
+  extraction_resolved_memories: {
+    sql: EXTRACTION_RESOLVED_SQL,
+    description: "Memories with status='resolved' whose resolved_by is not a memory record id (hidden from recall by the retired extractor `resolved` output, finding F1). Report only.",
+  },
+  unclaimed_legacy_projects: {
+    // Project rows from before repo-root identity (no root_key). A session
+    // claims one only when its repo root's name equals the row's name, so a
+    // row named after a subdirectory, a symlinked path or a renamed repo stays
+    // unclaimed and its history unscoped to the repo now in use. Read-only:
+    // reassigning a row is a manual decision.
+    sql: `SELECT id, name, created_at FROM project
+          WHERE root_key IS NONE
+          ORDER BY created_at ASC
+          LIMIT 100`,
+    description: "Legacy project rows (pre repo-root identity, no root_key) that no session has claimed yet — their history is not attached to any repo. Read-only report.",
+  },
+  seed_skill_forks: {
+    // Rows the boot reconcile moved aside under "<shipped>-local[-N]" because
+    // they differed from the shipped skill. They are kept untouched, never
+    // auto-injected or ranked by recall, and no tool can edit them; this
+    // list is how the owner finds them to review and deactivate. Read-only.
+    sql: `SELECT id, name, forked_from_seed, forked_at, source, active, body_len
+          FROM skill
+          WHERE forked_from_seed IS NOT NONE
+          ORDER BY forked_at ASC
+          LIMIT 200`,
+    description: "Preserved forks of shipped skills (rows renamed to <name>-local by the seed reconcile): kept untouched, excluded from skill injection and recall, not editable by tools. Review and deactivate them by hand. Read-only report.",
+  },
   orphan_concepts: {
     // Concepts older than 1h with no derived_from edge — flags provenance
     // gaps from the kind of silent edge-write failure that 0.7.23 fixed.
@@ -123,9 +175,9 @@ const introspectSchema = Type.Object({
     Type.Literal("migrate"),
     Type.Literal("trends"),
     Type.Literal("stats"),
-  ], { description: "Action: status (health overview), count (row counts), verify (confirm record), query (predefined reports), migrate (default: ingest workspace .md files; filter=backfill_derived_from for pre-0.7.23 orphan provenance, filter=backfill_project_id for pre-0.7.26 unscoped concepts/memories — ask user first), trends (daily rolling means + anomaly flags from orchestrator_metrics_daily), stats (usage/cost report: 7d/30d sessions+turns+tokens+extractions, auto-drain spawns vs daily budget, graph counts, DB size on disk)." }),
+  ], { description: "Action: status (health overview), count (row counts), verify (confirm record), query (predefined reports), migrate (default: ingest workspace .md files; filter=backfill_derived_from for pre-0.7.23 orphan provenance, filter=backfill_project_id for pre-0.7.26 unscoped concepts/memories — ask user first, filter=backfill_session_project for the additive session→project backfill of memories and gem concepts), trends (daily rolling means + anomaly flags from orchestrator_metrics_daily), stats (usage/cost report: 7d/30d sessions+turns+tokens+extractions, auto-drain extractor launches (one item each) vs daily budget, graph counts, DB size on disk)." }),
   table: Type.Optional(Type.String({ description: "Table name for count/query actions." })),
-  filter: Type.Optional(Type.String({ description: "For count: active, inactive, recent_24h, with_embedding, unresolved. For query: template name. For migrate: backfill_derived_from (pre-0.7.23 orphan edges) or backfill_project_id (pre-0.7.26 missing project scope on concepts/memories)." })),
+  filter: Type.Optional(Type.String({ description: "For count: active, inactive, recent_24h, with_embedding, unresolved. For query: template name. For migrate: backfill_derived_from (pre-0.7.23 orphan edges), backfill_project_id (pre-0.7.26 missing project scope on concepts/memories) or backfill_session_project (memories and gem concepts take their writing session's project; additive only)." })),
   record_id: Type.Optional(Type.String({ description: "Record ID for verify action (e.g. memory:abc123)." })),
 });
 
@@ -150,7 +202,7 @@ export function createIntrospectToolDef(state: GlobalPluginState, session: Sessi
           case "count": return await countAction(store, params.table, params.filter);
           case "verify": return await verifyAction(store, params.record_id);
           case "query": return await queryAction(store, params.table, params.filter);
-          case "migrate": return await migrateAction(state, params.filter);
+          case "migrate": return await migrateAction(state, params.filter, session.cwd);
           case "trends": return await trendsAction(state);
           case "stats": return await statsAction(state);
         }
@@ -223,6 +275,35 @@ async function statusAction(store: any, sessionId: string, embeddings: any) {
   lines.push(`Total records:     ${totalNodes}`);
   lines.push(`Total embeddings:  ${totalEmb}`);
 
+  // Finding F1 report (read-only).
+  try {
+    const f1 = await countExtractionResolvedMemories(store);
+    if (f1.hidden > 0) {
+      lines.push("");
+      lines.push("RESOLVED WITHOUT A CORRECTION (finding F1, report only)");
+      lines.push("═══════════════════════════════════");
+      lines.push(`  ${f1.hidden} of ${f1.total} resolved memories have no memory record id in resolved_by`);
+      lines.push(`  (${f1.resolvedByNotRecord} set by extraction, ${f1.resolvedByNone} with none). They are hidden`);
+      lines.push("  from recall. The extractor that set them was never shown memory ids; review before reverting.");
+    }
+  } catch { /* report is best-effort */ }
+
+  // 6b retry bound: parked work is kept but never retried without an operator.
+  try {
+    const rows = await store.queryFirst(
+      `SELECT work_type, count() AS n FROM pending_work WHERE status = 'parked' AND (active = true OR active IS NONE) GROUP BY work_type`,
+    );
+    const total = (rows as Array<{ n?: number }>).reduce((a, r) => a + (Number(r?.n) || 0), 0);
+    if (total > 0) {
+      lines.push("");
+      lines.push("WARNING: PARKED WORK");
+      lines.push("═══════════════════════════════════");
+      lines.push(`  ${total} pending_work item(s) failed ${MAX_WORK_ATTEMPTS} attempts (no commit) and are no longer retried:`);
+      for (const r of rows as Array<{ work_type?: string; n?: number }>) lines.push(`    ${String(r.work_type ?? "?")}: ${Number(r.n) || 0}`);
+      lines.push("  Inspect, requeue or dismiss with: node scripts/unpark-work.mjs");
+    }
+  } catch { /* report is best-effort */ }
+
   // Graduation status
   lines.push("");
   lines.push("SOUL GRADUATION");
@@ -231,6 +312,21 @@ async function statusAction(store: any, sessionId: string, embeddings: any) {
     const soulExists = await hasSoul(store);
     if (soulExists) {
       lines.push("Status: GRADUATED (soul document exists)");
+      const soul = await readSoulState(store).catch(() => null);
+      if (soul) {
+        const fmt = soul.format === 2 ? "v2 (self_knowledge)" : "legacy (frozen until migrated: node scripts/migrate-soul-v2.mjs)";
+        lines.push(`Format: ${fmt} | migration: ${soul.migrationState ?? "not started"} | version: ${soul.version}`);
+        if (soul.body !== null) {
+          const rendered = renderedSoulContent(soul.body, soul.entries).length;
+          lines.push(`Body: ${soul.body.length} chars | recent observations: ${soul.entries.length} | rendered: ${rendered}/${SOUL_CAP} chars`);
+        }
+        if (soul.migrationState === "snapshot_stale") lines.push(`Migration REFUSED: a legacy soul row changed after the snapshot; the legacy soul stays live — ${SOUL_RESNAPSHOT_HINT}`);
+        if (soul.overflow) lines.push(`Staged for consolidation: 1 entry (${soul.overflow.text.length} chars)`);
+        if (soul.consolidation?.state === "pending") {
+          lines.push(`Consolidation: pending (${soul.consolidation.mode ?? "normal"}), failures ${soul.consolidation.failures ?? 0}` +
+            (soulConsolidationStalled(soul) ? " — STALLED (retry: node scripts/migrate-soul-v2.mjs --retry --commit)" : ""));
+        }
+      }
     } else {
       const report = await checkGraduation(store);
       lines.push(formatGraduationReport(report));
@@ -475,17 +571,25 @@ async function verifyAction(store: any, recordId?: string) {
   };
 }
 
-async function migrateAction(state: GlobalPluginState, filter?: string) {
+async function migrateAction(state: GlobalPluginState, filter?: string, sessionCwd?: string) {
   if (filter === "backfill_derived_from") {
     return await backfillDerivedFromAction(state);
   }
   if (filter === "backfill_project_id") {
     return await backfillProjectIdAction(state);
   }
-  const { store, embeddings, workspaceDir } = state;
+  if (filter === "backfill_session_project") {
+    return await backfillSessionProjectAction(state);
+  }
+  const { store, embeddings } = state;
+  // Migration INGESTS and ARCHIVES (moves) files in a workspace. It must act
+  // on the calling session's own project directory. It used to act on
+  // state.workspaceDir — the cwd the shared per-host daemon happened to be
+  // started in, i.e. some other session's project.
+  const workspaceDir = sessionCwd ?? process.env.LAQRUMCODE_PROJECT_DIR;
   if (!workspaceDir) {
     return {
-      content: [{ type: "text" as const, text: "No workspace directory configured — cannot migrate." }],
+      content: [{ type: "text" as const, text: "This session's working directory is not known yet (no hook has reported it) — cannot migrate. Send a prompt first, or set LAQRUMCODE_PROJECT_DIR." }],
       details: null,
     };
   }
@@ -560,6 +664,7 @@ async function backfillProjectIdAction(state: GlobalPluginState) {
   lines.push(`Task rows backfilled:        ${r.tasks.fixed} / ${r.tasks.found}`);
   lines.push(`Session rows backfilled:     ${r.sessions.fixed} / ${r.sessions.found}`);
   lines.push(`Concept rows backfilled:     ${r.concepts.fixed} / ${r.concepts.found}`);
+  lines.push(`Gem concepts backfilled:     ${r.gemConcepts.fixed} / ${r.gemConcepts.found}`);
   lines.push(`Memory rows backfilled:      ${r.memories.fixed} / ${r.memories.found}`);
   lines.push(`Reflection rows backfilled:  ${r.reflections.fixed} / ${r.reflections.found}`);
   lines.push(`Skill rows backfilled:       ${r.skills.fixed} / ${r.skills.found}`);
@@ -571,6 +676,21 @@ async function backfillProjectIdAction(state: GlobalPluginState) {
     content: [{ type: "text" as const, text: lines.join("\n") }],
     details: r,
   };
+}
+
+/** Additive session→project backfill only (memories + gem concepts take their
+ *  writing session's project). No centroid guess, no global tagging. */
+async function backfillSessionProjectAction(state: GlobalPluginState) {
+  const r = await backfillSessionScopedProjectIds(state.store);
+  const lines = [
+    "BACKFILL project_id FROM THE WRITING SESSION",
+    "═══════════════════════════════════",
+    `Memory rows backfilled:      ${r.memories.fixed} / ${r.memories.found}`,
+    `Gem concepts backfilled:     ${r.gemConcepts.fixed} / ${r.gemConcepts.found}`,
+    "",
+    "Re-runnable: only updates rows where project_id IS NONE and the writing session has a project.",
+  ];
+  return { content: [{ type: "text" as const, text: lines.join("\n") }], details: r };
 }
 
 async function trendsAction(state: GlobalPluginState) {
@@ -626,8 +746,9 @@ function pad(s: string | number, w: number): string {
 
 /** Default DB-size alert threshold in GB. Override via LAQRUMCODE_DB_SIZE_ALERT_GB. */
 const DEFAULT_DB_SIZE_ALERT_GB = 2;
-/** Default auto-drain daily budget — mirrors daemon/index.ts drainMaxDaily. */
-const DEFAULT_DRAIN_MAX_DAILY = 50;
+/** Default auto-drain daily budget (extractor launches = items per day) —
+ *  the same constant the daemon uses. */
+const DEFAULT_DRAIN_MAX_DAILY = DRAIN_MAX_DAILY_DEFAULT;
 
 interface SpendingCounts {
   today: number;
@@ -832,7 +953,7 @@ export async function statsAction(state: GlobalPluginState) {
     alerts.push({
       code: "drain.budget_near_cap",
       severity: spend.today >= maxDaily ? "critical" : "warn",
-      message: `auto-drain spawns today (${spend.today}) are at ${Math.round((spend.today / maxDaily) * 100)}% of the daily budget (${maxDaily}) for ${spend.today_key}`,
+      message: `auto-drain extractor launches today (${spend.today}, one work item each) are at ${Math.round((spend.today / maxDaily) * 100)}% of the daily budget (${maxDaily}) for ${spend.today_key}`,
     });
   }
   const dbSizeAlertBytes = dbSizeAlertGb * 1024 ** 3;
@@ -869,9 +990,10 @@ export async function statsAction(state: GlobalPluginState) {
   lines.push("AUTO-DRAIN SPEND");
   lines.push("═══════════════════════════════════");
   const budgetStr = maxDaily > 0 ? `${spend.today} / ${maxDaily}` : `${spend.today} / unlimited`;
-  lines.push(`  spawns today:      ${budgetStr}  (${spend.today_key})`);
-  lines.push(`  spawns last 7d:    ${spend.last7d}`);
-  lines.push(`  spawns last 30d:   ${spend.last30d}`);
+  // One extractor launch = one work item (6a); the JSON keys keep their names.
+  lines.push(`  launches today:    ${budgetStr}  (${spend.today_key}; 1 launch = 1 item)`);
+  lines.push(`  launches last 7d:  ${spend.last7d}`);
+  lines.push(`  launches last 30d: ${spend.last30d}`);
   lines.push("");
   lines.push("GRAPH COUNTS");
   lines.push("═══════════════════════════════════");

@@ -29,6 +29,11 @@ export interface ProjectIdRecoveryResult {
         found: number;
         fixed: number;
     };
+    /** Gem concepts (create_knowledge_gems) via provenance.session_id. */
+    gemConcepts: {
+        found: number;
+        fixed: number;
+    };
     memories: {
         found: number;
         fixed: number;
@@ -76,6 +81,23 @@ export declare function findBestProjectMatch(embedding: number[], centroids: Map
  *  row doesn't exist (data imported from another instance). Idempotent
  *  via deterministic description naming. */
 export declare function synthesizePlaceholderTask(store: SurrealStore, kcSessionId: string): Promise<string | null>;
+/** The session-based part of the project_id backfill, on its own: memories
+ *  (session_id) and gem concepts (provenance.session_id) take the project of
+ *  the session that wrote them. Gems and record_finding/supersede memories were
+ *  written without a project (finding F2); this is the one place their project
+ *  is unambiguous. Strictly additive — only rows whose project_id IS NONE are
+ *  touched, nothing else is rewritten, and unlike recoverProjectIdRows it never
+ *  runs the centroid guess or the scope='global' tagging. Idempotent. */
+export declare function backfillSessionScopedProjectIds(store: SurrealStore): Promise<{
+    gemConcepts: {
+        found: number;
+        fixed: number;
+    };
+    memories: {
+        found: number;
+        fixed: number;
+    };
+}>;
 /** Recover project_id metadata across all knowledge tables. Runs the
  *  full backfill cascade: traversal → centroid assignment → scope=global
  *  tagging for unrecoverable rows. Idempotent. */

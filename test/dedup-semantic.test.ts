@@ -150,6 +150,22 @@ describe("semantic dedup — skills (Pass 4) + monologue (write)", () => {
     await commitSkill("build-dcf-model", "discounted cash flow valuation", unit(10));
     await commitSkill("build-lbo-model", "leveraged buyout valuation", atCosine(10, 0.70));
 
+    // 2026-12 seed protection (design §1): shipped seed rows and reconcile
+    // forks are never Pass 4's loser. E & F: two DIFFERENT seeds at 0.95 (the
+    // backup-* family is this close) — both must stay. G (non-seed) vs H
+    // (seed) at 0.95 — the seed wins whatever the success counts say. I (fork)
+    // vs J (non-seed) at 0.95 — the fork wins.
+    const raw = async (name: string, vec: number[], extra: string, sc = 1) => store!.queryExec(
+      `CREATE skill CONTENT { name: $n, description: $n, steps: [], embedding: $e, success_count: $sc, active: true, confidence: 1.0, ${extra} }`,
+      { n: name, e: vec, sc },
+    );
+    await raw("seed-backup-native", unit(20), "source: 'seed'");
+    await raw("seed-backup-jsonl", atCosine(20, 0.95), "source: 'seed'");
+    await raw("user-release-notes", unit(30), "source: 'create_skill_tool'", 99);
+    await raw("seed-release", atCosine(30, 0.95), "source: 'seed'", 1);
+    await raw("seed-release-local", unit(50), "source: 'migration-from-md', forked_from_seed: 'seed-release'", 1);
+    await raw("auto-release-variant", atCosine(50, 0.95), "source: 'causal_graduate'", 99);
+
     // Anti-regression for v0.7.92: different names are NOT collapsed on the WRITE
     // path — all four are active before consolidation runs.
     expect(await activeCount("diagnose-silent-failure")).toBe(1);
@@ -166,6 +182,15 @@ describe("semantic dedup — skills (Pass 4) + monologue (write)", () => {
     expect(ab).toBe(1);
     expect(await activeCount("build-dcf-model")).toBe(1);
     expect(await activeCount("build-lbo-model")).toBe(1);
+
+    // Seed protection: both seeds kept; the seed beats a higher-success
+    // non-seed; the fork beats a higher-success non-seed.
+    expect(await activeCount("seed-backup-native")).toBe(1);
+    expect(await activeCount("seed-backup-jsonl")).toBe(1);
+    expect(await activeCount("seed-release")).toBe(1);
+    expect(await activeCount("user-release-notes")).toBe(0);
+    expect(await activeCount("seed-release-local")).toBe(1);
+    expect(await activeCount("auto-release-variant")).toBe(0);
 
     // The collapsed loser is soft-archived with superseded_by pointing at the keeper
     // (NOT at itself — guards the v0.7.92 self-supersession class).

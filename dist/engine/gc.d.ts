@@ -50,7 +50,7 @@ import type { GlobalPluginState } from "./state.js";
  * test/lint-no-delete-content-tables.test.ts (the D4 lint). A table absent
  * here cannot be hard-deleted through this keystone.
  */
-export declare const GC_CONTENT_TABLES: readonly ["memory", "concept", "skill", "reflection", "monologue", "identity_chunk", "core_memory", "artifact", "turn_archive", "pending_work"];
+export declare const GC_CONTENT_TABLES: readonly ["memory", "concept", "skill", "reflection", "monologue", "identity_chunk", "core_memory", "artifact", "turn_archive", "pending_work", "soul_history"];
 export type GcContentTable = (typeof GC_CONTENT_TABLES)[number];
 /**
  * Every RELATION table declared in src/engine/schema.surql (lines 240–636,

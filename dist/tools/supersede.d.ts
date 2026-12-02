@@ -15,6 +15,12 @@
  * detect corrections from transcript text — useful when the bot KNOWS
  * a belief is stale and wants to mark it definitively rather than hope
  * the extractor catches it.
+ *
+ * Bounds (writepath #5): both texts ≤ SUPERSEDE_TEXT_MAX chars; at most
+ * SUPERSEDE_SESSION_MAX calls per session, counted from the correction rows
+ * this tool already wrote (so a restart does not reset it); at most
+ * COMMIT_SUPERSEDE_MAX_TARGETS targets per call, all in the session's project
+ * (or unscoped rows, which are visible everywhere) — enforced in commitCorrection.
  */
 import type { GlobalPluginState, SessionState } from "../engine/state.js";
 export declare function handleSupersede(state: GlobalPluginState, session: SessionState, args: Record<string, unknown>): Promise<{

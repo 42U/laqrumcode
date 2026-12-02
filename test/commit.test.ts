@@ -129,6 +129,7 @@ describe("commitKnowledge — memory kind", () => {
       "session:s1",
       undefined,
       undefined,
+      undefined, // source tag (new 8th param; defaults to the category)
     );
   });
 
@@ -173,7 +174,7 @@ describe("commitKnowledge — memory kind", () => {
     // K51: 7th positional arg is the persisted embedding target
     // (data.embeddingText), undefined here since this call omits it.
     expect(state.store.createMemory).toHaveBeenCalledWith(
-      "precomputed case", vec, 5, "test", undefined, undefined, undefined,
+      "precomputed case", vec, 5, "test", undefined, undefined, undefined, undefined,
     );
   });
 });

@@ -42,14 +42,14 @@ export declare const MCP_TOOLS: readonly [{
     };
 }, {
     readonly name: "core_memory";
-    readonly description: "Manage always-loaded memory directives. Tier 0 entries appear every turn (identity, rules). Tier 1 entries are session-pinned.";
+    readonly description: "Manage always-loaded memory directives. Tier 0 entries are injected verbatim into <active_directives> (identity, rules); Tier 1 entries are session-pinned. `list` previews entries with sizes; `get` returns one entry's full text.";
     readonly inputSchema: {
         readonly type: "object";
         readonly properties: {
             readonly action: {
                 readonly type: "string";
-                readonly enum: readonly ["list", "add", "update", "deactivate"];
-                readonly description: "Operation to perform";
+                readonly enum: readonly ["list", "get", "add", "update", "deactivate"];
+                readonly description: "Operation to perform (`get` needs `id`)";
             };
             readonly tier: {
                 readonly type: "number";
@@ -105,10 +105,16 @@ export declare const MCP_TOOLS: readonly [{
     };
 }, {
     readonly name: "fetch_pending_work";
-    readonly description: "Claim the next pending background work item for processing. Returns instructions and data for extraction, reflection, skill, or soul work. Call repeatedly until it returns empty.";
+    readonly description: "Claim the next pending background work item for processing. Returns instructions and data for extraction, reflection or skill work (soul work is served only to the daemon's own background extractor). One item per subagent: fetch your item, commit that item once with its work_id, then stop; a new subagent takes the next item (never loop over several items in one context). A large item is delivered in N segments: the result then says \"segment 1 of N\"; call this tool again with {\"segment\": 2} .. {\"segment\": N} to get the rest of that SAME item (this claims nothing new), and commit only after reading all N.";
     readonly inputSchema: {
         readonly type: "object";
-        readonly properties: {};
+        readonly properties: {
+            readonly segment: {
+                readonly type: "integer";
+                readonly minimum: 1;
+                readonly description: "Only when a previous result said the item is delivered in N segments: the segment (2..N) of that same item to return. Omit it to fetch your item.";
+            };
+        };
     };
 }, {
     readonly name: "commit_work_results";
@@ -129,7 +135,7 @@ export declare const MCP_TOOLS: readonly [{
     };
 }, {
     readonly name: "create_knowledge_gems";
-    readonly description: "Direct-write structured knowledge from an external source (PDF, article, doc) into the memory graph. Each gem becomes a concept; a source artifact is created and linked to every gem via 'derived_from'; cross-link edges between gems are created from the 'links' array. Use for foreground extraction tasks where there is no session transcript for the daemon to chew on.";
+    readonly description: "Direct-write structured knowledge from an external source (PDF, article, doc) into the memory graph. Each gem becomes a concept; a source artifact is created and linked to every gem via 'derived_from'; cross-link edges between gems are created from the 'links' array. Use for foreground extraction tasks where there is no session transcript for the daemon to chew on. Limits (an over-limit call writes nothing): 50 gems per call, 500 per session, gem content 2000 chars, gem name 120 chars, 200 links, source 500 chars.";
     readonly inputSchema: {
         readonly type: "object";
         readonly properties: {
@@ -293,7 +299,7 @@ export declare const MCP_TOOLS: readonly [{
     };
 }, {
     readonly name: "supersede";
-    readonly description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory and creates supersedes edges to the concept(s) that matched the old belief, decaying their stability so they lose priority in recall. Use when you KNOW a prior belief is wrong.";
+    readonly description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory and creates supersedes edges to the concept(s) that matched the old belief, decaying their stability so they lose priority in recall. Use when you KNOW a prior belief is wrong. Only items of the current project are superseded (unscoped legacy items only on an exact old_text match), at most 3 per call; old_text/new_text up to 2000 chars; 20 calls per session.";
     readonly inputSchema: {
         readonly type: "object";
         readonly properties: {
@@ -342,7 +348,7 @@ export declare const MCP_TOOLS: readonly [{
         readonly properties: {
             readonly name: {
                 readonly type: "string";
-                readonly description: "Kebab-case skill name (matches the slash command, e.g. 'laqrumcode-release')";
+                readonly description: "Kebab-case skill name: lowercase letters, digits, hyphens; 2-64 chars (matches the slash command, e.g. 'my-release-checklist'). Names of skills shipped with laqrumcode are reserved.";
             };
             readonly description: {
                 readonly type: "string";
@@ -369,7 +375,7 @@ export declare const MCP_TOOLS: readonly [{
     };
 }, {
     readonly name: "get_skill_body";
-    readonly description: "Fetch the full body markdown of a skill by name. Called from a 5-line SKILL.md stub to load real instructions, or from any agent that needs procedural detail of a known skill. Returns frontmatter (name + description) followed by the body.";
+    readonly description: "Fetch the full body markdown of a skill by name. Called from a 5-line SKILL.md stub to load real instructions, or from any agent that needs procedural detail of a known skill. Returns frontmatter (name + description) followed by the body. Skills shipped with laqrumcode are served from the plugin's own files.";
     readonly inputSchema: {
         readonly type: "object";
         readonly properties: {
@@ -382,7 +388,7 @@ export declare const MCP_TOOLS: readonly [{
     };
 }, {
     readonly name: "update_skill";
-    readonly description: "Revise an EXISTING skill in the laqrumcode DB (counterpart to create_skill, which rejects name collisions). Patches the provided fields on the skill matched by `name` and RE-EMBEDS so recall(scope=\"skills\") reflects the new content — a raw SurrealQL UPDATE would leave the old embedding stale. `name` identifies the skill and is not changed; provide at least one mutable field.";
+    readonly description: "Revise an EXISTING skill in the laqrumcode DB (counterpart to create_skill, which rejects name collisions). Patches the provided fields on the skill matched by `name` and RE-EMBEDS so recall(scope=\"skills\") reflects the new content — a raw SurrealQL UPDATE would leave the old embedding stale. `name` identifies the skill and is not changed; provide at least one mutable field. Skills shipped with laqrumcode cannot be edited (create your own under another name).";
     readonly inputSchema: {
         readonly type: "object";
         readonly properties: {
@@ -418,3 +424,39 @@ export declare const MCP_TOOLS: readonly [{
  *  (dotted camelCase, what the daemon expects). The thin client looks up here
  *  in handleToolCall to translate without runtime case conversion. */
 export declare const MCP_TO_IPC_METHOD: Record<string, IpcMethod>;
+export type McpToolName = (typeof MCP_TOOLS)[number]["name"];
+export declare const WRITE_TOOLS: ReadonlySet<McpToolName>;
+/**
+ * Write-tool arguments that are IDENTIFIERS by contract: record / work /
+ * session ids, enum values, skill names, artifact paths (artifact.path is
+ * UNIQUE), gem names (links refer to them). The write guard never rewrites
+ * these — a rewritten id points at nothing, a rewritten name silently renames
+ * the thing — and when one holds secret-shaped text the whole call is
+ * REFUSED with a message naming the argument (review 2026-12, findings 5 and
+ * 11). Paths: "a.b" is a nested key, "a[]" any element of array a.
+ * test/write-tools-redaction.test.ts checks one entry per write tool and
+ * exercises each listed field.
+ */
+export declare const WRITE_TOOL_IDENTIFIER_FIELDS: Readonly<Record<string, readonly string[]>>;
+/**
+ * READ-tool arguments that are IDENTIFIERS by contract. A read tool's
+ * arguments are never redacted, but these are declared so that the guard
+ * keeps them byte for byte even if the tool is ever reclassified as a write
+ * tool (write-guard.ts identifierFields consults both maps), and so the
+ * classification test pins them. fetch_pending_work.segment is a segment
+ * number naming one slice of an already fetched item.
+ */
+export declare const READ_TOOL_IDENTIFIER_FIELDS: Readonly<Record<string, readonly string[]>>;
+/** READ-tool arguments whose text becomes an embed() input. embed() redacts
+ *  it (a secret is never embedded or cached), which changes what the search
+ *  looks for — the guard tells the model when that happened. */
+export declare const READ_TOOL_QUERY_FIELDS: Readonly<Record<string, readonly string[]>>;
+export declare const READ_TOOLS: ReadonlySet<McpToolName>;
+export declare const DRAIN_SESSION_TOOL_NAMES: ReadonlySet<string>;
+export declare function isDrainSession(env?: NodeJS.ProcessEnv): boolean;
+/** The tools this relay advertises for its session. */
+export declare function toolsForSession(env?: NodeJS.ProcessEnv): Array<(typeof MCP_TOOLS)[number]>;
+/** Whether this relay may forward a call to `toolName`. */
+export declare function toolAllowedForSession(toolName: string, env?: NodeJS.ProcessEnv): boolean;
+/** The refusal text returned for a tool outside the drain scope. */
+export declare const DRAIN_SCOPE_REFUSAL: string;

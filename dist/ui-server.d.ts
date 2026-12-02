@@ -7,11 +7,12 @@
  * /api/ui/* that wraps SurrealStore reads — it never mutates the graph and
  * never binds anything but 127.0.0.1.
  *
- * Auth reuses the same secret as the hook API (src/http-api.ts authToken),
- * presented by the browser as an HttpOnly cookie. The cookie is minted via a
- * SINGLE-USE, 60s nonce (`POST /ui/mint` with the Bearer master token →
- * /ui/auth?nonce=…), so the master token never appears in a URL, the opener's
- * argv, or browser history (LAQ-SEC-001).
+ * Auth: the launcher exchanges a SINGLE-USE, 60s nonce (`POST /ui/mint`,
+ * authenticated by an HMAC proof in both directions) for a browser session
+ * via /ui/auth?nonce=…. The session id reaches the page in the redirect's URL
+ * fragment and is presented as an Authorization header — there is no cookie,
+ * and the master hook-API token never appears in a URL, argv, browser history
+ * or on the wire (LAQ-SEC-001, LAQ-SEC-011).
  *
  * The server is inert until the frontend is built: if dist/ui/index.html is
  * absent it logs once and skips binding. Start is EADDRINUSE-tolerant so the
@@ -46,7 +47,9 @@ declare function nodeDetail(state: GlobalPluginState, table: string, id: string)
 /** Tier 0/1 core directives, active only. Small set — no pagination. */
 declare function listDirectives(state: GlobalPluginState): Promise<unknown>;
 /** Self-authored identity: active identity_chunk rows + the distinct version
- *  history (soul evolution). Embedding is projected out. */
+ *  history, plus the soul v2 document (body, recent observations, state) and
+ *  its recent history (soul_history, newest 50; the legacy snapshot's JSON is
+ *  never shipped). Embedding is projected out. */
 declare function soulView(state: GlobalPluginState): Promise<unknown>;
 declare function listSessions(state: GlobalPluginState, limit: number, offset: number): Promise<unknown>;
 /** retrieval_outcome rows (ACAN training feed). query_embedding is deliberately

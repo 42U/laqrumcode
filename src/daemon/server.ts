@@ -18,6 +18,9 @@
 
 import { createServer, connect as netConnect, Socket as NetSocket, type Server, type Socket } from "node:net";
 import { unlinkSync, existsSync, chmodSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+import { listenPrivateUnixSocket } from "../shared/net.js";
+import { PROOF_LABEL, newNonce, proofHex, safeEqual } from "../shared/auth-proof.js";
 import {
   PROTOCOL_VERSION,
   IpcErrorCode,
@@ -42,6 +45,15 @@ export interface HandlerContext {
    *  allowed) when the daemon runs without handshake auth (UDS-only / no
    *  token), since the Unix socket's 0600 perms already isolate OS users. */
   markAuthed(): void;
+  /** True when the calling socket may invoke non-meta methods: it completed
+   *  the handshake, or the daemon runs without handshake auth (UDS-only).
+   *  Lets a pre-auth-reachable handler (meta.health) withhold detail from a
+   *  caller that has not proven who it is. */
+  isAuthed(): boolean;
+  /** Stable identity object for the calling connection (the socket). Handlers
+   *  use it as a WeakMap key for per-connection state — e.g. the pending
+   *  meta.challenge nonces that the following meta.handshake must answer. */
+  readonly conn: object;
 }
 
 /** E2: JSON-RPC error code for a non-meta call on a socket that has not
@@ -70,7 +82,19 @@ const RPC_UNAUTHORIZED = IpcErrorCode.UNAUTHORIZED;
 const PRE_AUTH_METHODS: ReadonlySet<IpcMethod> = new Set<IpcMethod>([
   "meta.handshake",
   "meta.health",
+  // LAQ-SEC-010: the mutual-auth challenge necessarily precedes the handshake
+  // (it is how the CLIENT authenticates the daemon). It reveals nothing but an
+  // HMAC over caller-chosen + daemon-chosen nonces.
+  "meta.challenge",
 ]);
+
+/** LAQ-SEC-012: line-buffer ceiling for a socket that has NOT authenticated
+ *  yet (handshake-auth mode only). The only things such a socket may send are
+ *  meta.challenge / meta.handshake / meta.health — all well under 1 KiB. The
+ *  general 8 MB ceiling applied before auth let any local user park
+ *  maxConnections x 8 MB in the daemon's heap without ever presenting a token. */
+const PRE_AUTH_MAX_BUFFER_BYTES = 64 * 1024;
+const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 
 /** M2(a): the JSON-RPC error codes the mcp-client actually retries on
  *  (src/mcp-client/index.ts ~271: DAEMON_RESTARTING / DAEMON_BOOTSTRAPPING /
@@ -171,7 +195,7 @@ export interface DaemonServerOpts {
    *  laqrumcode daemon. Daemon main passes the current per-user token-file
    *  contents (readDaemonToken). Optional — null/undefined means "probe
    *  unauthenticated", which is sufficient to classify the occupant. */
-  probeToken?: string | null;
+  probeToken?: string | null | (() => string | null);
   /** E10: how long the EADDRINUSE occupant probe waits for a meta.health reply
    *  before giving up and classifying the occupant as foreign/unresponsive.
    *  Small by design — a live local laqrumcode daemon answers meta.health in
@@ -230,6 +254,11 @@ export class DaemonServer {
   private supersedeGraceTimer: NodeJS.Timeout | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private idleSince: number | null = null;
+  /** Activity holds (holdActivity): while any is held, the daemon is not
+   *  idle even with zero clients — e.g. an auto-drain batch waiting on its
+   *  extractor, whose relay is connected only for part of the run. */
+  private activityHolds = new Map<number, string>();
+  private nextHoldId = 1;
   /** Periodic phantom-client reaper. Agent E flagged that pruneDeadClients
    *  previously ran ONLY from read paths (getStats, armIdleTimer, etc.) — so
    *  on an idle daemon with no reads firing, a phantom map entry can persist
@@ -310,6 +339,19 @@ export class DaemonServer {
    *  close() can clear them (unref'd so they never keep the loop alive). One per
    *  server that paused. */
   private acceptResumeTimers = new Set<NodeJS.Timeout>();
+
+  /** LAQ-SEC-012: how long a socket may stay connected WITHOUT completing the
+   *  handshake when handshake auth is required (TCP transport). Every real
+   *  client handshakes immediately after connect; a socket that never does is
+   *  either a liveness probe that forgot to close or a local user holding
+   *  connection slots (maxConnections) open to starve real sessions. Override
+   *  via LAQRUMCODE_DAEMON_AUTH_DEADLINE_MS (0 disables). */
+  private readonly authDeadlineMs = (() => {
+    const raw = process.env.LAQRUMCODE_DAEMON_AUTH_DEADLINE_MS;
+    if (raw === undefined || raw === "") return 10_000;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : 10_000;
+  })();
 
   constructor(private readonly opts: DaemonServerOpts) {}
 
@@ -411,11 +453,11 @@ export class DaemonServer {
       if (existsSync(this.opts.socketPath)) {
         try { unlinkSync(this.opts.socketPath); } catch { /* ignore */ }
       }
-      server.listen(this.opts.socketPath, this.listenBacklog, () => {
+      // LAQ-SEC-014: owner-only from creation (no bind→chmod window).
+      listenPrivateUnixSocket(server, this.opts.socketPath, () => {
         server.removeListener("error", onErr);
-        try { chmodSync(this.opts.socketPath!, 0o600); } catch { /* ignore */ }
         this.opts.log.info(`[daemon] ${label} resumed accepting after fd-exhaustion pause`);
-      });
+      }, this.listenBacklog);
     } else if (server === this.tcpServer && this.opts.tcpPort != null) {
       server.listen(this.opts.tcpPort, "127.0.0.1", this.listenBacklog, () => {
         server.removeListener("error", onErr);
@@ -456,11 +498,32 @@ export class DaemonServer {
       };
       const timer = setTimeout(() => done("foreign"), timeoutMs);
       timer.unref?.();
+      // LAQ-SEC-010: when the caller supplies a probeToken SOURCE (daemon main
+      // passes a reader for the per-user token file), the probe is
+      // AUTHENTICATED: the occupant must prove it holds that token via
+      // meta.challenge. "laqrumcode-daemon" then means "this user's own
+      // sibling daemon", not merely "something that speaks JSON-RPC" — a
+      // squatter (or another OS user's daemon on a hash-collided port) can no
+      // longer talk a starting daemon into standing down with exit 0.
+      // Without a source (unit tests, legacy callers) the unauthenticated
+      // meta.health shape check below is unchanged.
+      const authenticated = typeof this.opts.probeToken === "function";
+      const token = typeof this.opts.probeToken === "function" ? this.opts.probeToken() : (this.opts.probeToken ?? null);
+      const nonce = newNonce();
+      if (authenticated && !token) {
+        // No token file ⇒ no TCP daemon of ours has ever bound (it is written
+        // on bind), so whoever holds the port is not our sibling.
+        clearTimeout(timer);
+        settled = true;
+        resolve("foreign");
+        return;
+      }
       const sock = netConnect({ host: "127.0.0.1", port });
       let buffer = "";
       sock.on("connect", () => {
-        const req: Record<string, unknown> = { jsonrpc: "2.0", id: 1, method: "meta.health", params: {} };
-        if (this.opts.probeToken) (req.params as Record<string, unknown>).handshake = this.opts.probeToken;
+        const req: Record<string, unknown> = authenticated
+          ? { jsonrpc: "2.0", id: 1, method: "meta.challenge", params: { nonce } }
+          : { jsonrpc: "2.0", id: 1, method: "meta.health", params: {} };
         try { sock.write(JSON.stringify(req) + "\n"); } catch { done("foreign"); }
       });
       sock.on("data", (chunk) => {
@@ -471,7 +534,14 @@ export class DaemonServer {
           return;
         }
         try {
-          const resp = JSON.parse(buffer.slice(0, nl)) as { jsonrpc?: string; result?: { ok?: boolean }; error?: unknown };
+          const resp = JSON.parse(buffer.slice(0, nl)) as { jsonrpc?: string; result?: { ok?: boolean; proof?: unknown; serverNonce?: unknown }; error?: unknown };
+          if (authenticated) {
+            const r = resp?.result;
+            const ok = !!r && typeof r.serverNonce === "string" &&
+              safeEqual(r.proof, proofHex(token as string, PROOF_LABEL.daemon, nonce, r.serverNonce, port));
+            done(ok ? "laqrumcode-daemon" : "foreign");
+            return;
+          }
           // A laqrumcode daemon answers meta.health with jsonrpc:"2.0" and either
           // a result (ok:true + stats) or a structured JSON-RPC error. Either is
           // proof it speaks our protocol — a foreign squatter cannot produce
@@ -515,10 +585,15 @@ export class DaemonServer {
         this.udsServer!.once("error", reject);
         // H5: pass an explicit backlog (kernel accept-queue depth) instead of
         // relying on Node's default — makes the ceiling explicit + tunable.
-        this.udsServer!.listen(this.opts.socketPath!, this.listenBacklog, () => {
+        // LAQ-SEC-014: the socket's file mode IS the access control in UDS
+        // mode (no token), so it must be 0600 from the instant it exists —
+        // not chmod-ed after a window in which the umask decided who could
+        // connect. listenPrivateUnixSocket binds it inside a private directory
+        // and renames it into place.
+        listenPrivateUnixSocket(this.udsServer!, this.opts.socketPath!, () => {
           this.udsServer!.removeListener("error", reject);
           resolve();
-        });
+        }, this.listenBacklog);
       });
       try { chmodSync(this.opts.socketPath!, 0o600); } catch {}
       // H5: install the steady-state connection ceiling + EMFILE/ENFILE accept
@@ -563,7 +638,15 @@ export class DaemonServer {
         // listened.
         try { this.tcpServer!.close(); } catch {}
         this.tcpServer = null;
-        const occupant = await this.probeTcpOccupant(port);
+        let occupant = await this.probeTcpOccupant(port);
+        if (occupant === "foreign" && typeof this.opts.probeToken === "function") {
+          // A sibling that has bound but not yet published its token (it
+          // persists it right after the bind) fails the authenticated probe
+          // against the stale/absent file. Look once more before calling it
+          // foreign.
+          await new Promise<void>((r) => setTimeout(r, 500));
+          occupant = await this.probeTcpOccupant(port);
+        }
         if (occupant === "laqrumcode-daemon") {
           // A real laqrumcode daemon already owns the port. We can't (and must
           // not) double-bind — the singleton invariant means that daemon should
@@ -644,12 +727,15 @@ export class DaemonServer {
     // the timer from arming and the daemon stays alive indefinitely.
     this.pruneDeadClients();
     if (this.clients.size > 0) return;
+    // Busy without clients (holdActivity): re-armed when the last hold ends.
+    if (this.activityHolds.size > 0) return;
     this.idleSince = Date.now();
     this.opts.log.info(`[daemon] idle timer armed: will reap in ${Math.round(ms / 1000)}s if no client connects`);
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      // Re-check at fire time — race-safe against a connect that just landed.
-      if (this.clients.size === 0 && this.opts.onIdleReap) {
+      // Re-check at fire time — race-safe against a connect (or a hold) that
+      // just landed.
+      if (this.clients.size === 0 && this.activityHolds.size === 0 && this.opts.onIdleReap) {
         this.opts.log.info(`[daemon] idle reaper firing: zero clients for ${ms}ms, exiting`);
         try { this.opts.onIdleReap(); } catch (e) {
           this.opts.log.warn(`[daemon] onIdleReap callback threw: ${(e as Error).message}`);
@@ -658,6 +744,34 @@ export class DaemonServer {
     }, ms);
     // Don't keep the daemon alive just for this timer.
     this.idleTimer.unref?.();
+  }
+
+  /**
+   * Keep the daemon from exiting for lack of clients while background work it
+   * owns is in progress. Cancels a pending idle reap and blocks the idle
+   * reaper and the graceful supersede exit (both "last client gone" paths)
+   * until every hold is released; the release re-runs those checks. The E8
+   * supersede deadline still applies — it is the upper bound for a daemon
+   * that is never idle. Returns an idempotent release function.
+   */
+  holdActivity(reason: string): () => void {
+    const id = this.nextHoldId++;
+    this.activityHolds.set(id, reason);
+    this.disarmIdleTimer();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activityHolds.delete(id);
+      if (this.activityHolds.size > 0) return;
+      this.checkSupersedeReady();
+      if (this.clients.size === 0) this.armIdleTimer();
+    };
+  }
+
+  /** Reasons of the activity holds currently in place (for stats/tests). */
+  activeHolds(): string[] {
+    return [...this.activityHolds.values()];
   }
 
   /** Cancel the idle timer (a client just connected, or daemon is shutting
@@ -1000,6 +1114,7 @@ export class DaemonServer {
       this.pendingSupersede &&
       !this.supersedeFired &&
       this.clients.size === 0 &&
+      this.activityHolds.size === 0 &&
       this.opts.onSupersedeReady
     ) {
       this.supersedeFired = true;
@@ -1024,11 +1139,36 @@ export class DaemonServer {
     // A live client cancels any pending idle reap.
     this.disarmIdleTimer();
     let buffer = "";
+    // A multi-byte character can straddle two TCP/pipe chunks; decoding each
+    // chunk on its own turned both halves into U+FFFD and silently corrupted
+    // stored text. The decoder holds an incomplete tail until the rest arrives.
+    const decoder = new StringDecoder("utf8");
+
+    // LAQ-SEC-012: in handshake-auth mode, bound what an UNauthenticated socket
+    // can cost us — it gets a short deadline to authenticate and a small line
+    // buffer until it does. Neither applies to UDS-only daemons (no token; the
+    // socket's 0600 mode already admitted only this user).
+    let authDeadline: NodeJS.Timeout | null = null;
+    if (this.opts.requireHandshakeAuth && this.authDeadlineMs > 0) {
+      authDeadline = setTimeout(() => {
+        authDeadline = null;
+        if (!this.authedSockets.has(sock) && !sock.destroyed) {
+          this.opts.log.warn(`[daemon] closing socket that did not authenticate within ${this.authDeadlineMs}ms`);
+          sock.destroy();
+        }
+      }, this.authDeadlineMs);
+      authDeadline.unref?.();
+    }
+    const clearAuthDeadline = () => { if (authDeadline) { clearTimeout(authDeadline); authDeadline = null; } };
 
     sock.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      if (buffer.length > 8 * 1024 * 1024) {
-        this.opts.log.warn("[daemon] client buffer exceeded 8 MB, dropping connection");
+      buffer += decoder.write(chunk);
+      const preAuth = !!this.opts.requireHandshakeAuth && !this.authedSockets.has(sock);
+      const cap = preAuth ? PRE_AUTH_MAX_BUFFER_BYTES : MAX_BUFFER_BYTES;
+      if (buffer.length > cap) {
+        this.opts.log.warn(preAuth
+          ? `[daemon] unauthenticated client buffer exceeded ${cap} bytes, dropping connection`
+          : "[daemon] client buffer exceeded 8 MB, dropping connection");
         sock.destroy();
         return;
       }
@@ -1044,6 +1184,7 @@ export class DaemonServer {
     });
 
     sock.on("close", () => {
+      clearAuthDeadline();
       const info = this.clients.get(sock);
       this.clients.delete(sock);
       this.authedSockets.delete(sock); // E2: drop auth state with the socket
@@ -1065,6 +1206,7 @@ export class DaemonServer {
       if (code !== "ECONNRESET" && code !== "EPIPE") {
         this.opts.log.warn(`[daemon] client socket error: ${err.message}`);
       }
+      clearAuthDeadline();
       this.clients.delete(sock);
       this.authedSockets.delete(sock); // E2: drop auth state with the socket
       this.perSocketInFlight.delete(sock); // M2(b): drop in-flight count with the socket
@@ -1087,10 +1229,13 @@ export class DaemonServer {
       });
       return;
     }
-    if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
+    // `null`, a number, a string or an array all parse as JSON but are not a
+    // request object; reading `.jsonrpc` off null would throw out of dispatch.
+    if (req === null || typeof req !== "object" || Array.isArray(req) ||
+        req.jsonrpc !== "2.0" || typeof req.method !== "string") {
       this.sendResponse(sock, {
         jsonrpc: "2.0",
-        id: req?.id ?? null,
+        id: (req as { id?: number | string | null } | null)?.id ?? null,
         error: { code: -32600, message: "Invalid Request" },
       });
       return;
@@ -1216,6 +1361,8 @@ export class DaemonServer {
       markAuthed: () => {
         this.authedSockets.add(sock);
       },
+      isAuthed: () => !this.opts.requireHandshakeAuth || this.authedSockets.has(sock),
+      conn: sock,
     };
     try {
       const result = await handler(req.params, ctx);

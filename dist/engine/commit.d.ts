@@ -86,6 +86,8 @@ export interface CommitMemoryData {
     precomputedVec?: number[] | null;
     /** 0.7.26: project scope — see CommitConceptData.projectId. */
     projectId?: string;
+    /** Provenance tag for memory.source (defaults to the category). */
+    source?: string;
 }
 export interface CommitArtifactData {
     kind: "artifact";
@@ -281,11 +283,17 @@ export interface CommitCorrectionData {
      *  stored text has prefixes/rationale that dilute embedding quality for
      *  short query matching. */
     embeddingText?: string;
+    /** Project of the correcting session. oldText resolution only targets rows
+     *  of this project; rows of another project are reported, never decayed,
+     *  and unscoped rows (visible everywhere) under the same match rules. */
     projectId?: string;
     precomputedVec?: number[] | null;
     /** Optional turn id for trace provenance. Stored as part of the memory's
      *  category if set. */
     sourceTurnId?: string;
+    /** Provenance tag for the correction memory's `source` (e.g. the supersede
+     *  tool's tag, which its per-session cap counts). */
+    source?: string;
     /** Auto-seal `supersedes` edge to the resolved target. Default true.
      *  When false, commitCorrection just writes the memory and skips
      *  resolution + decay. */
@@ -325,7 +333,16 @@ export interface CommitResult {
         reason: string;
     }>;
 }
-export declare function commitKnowledge(deps: CommitDeps, data: CommitData): Promise<CommitResult>;
+export declare function commitKnowledge(deps: CommitDeps, input: CommitData): Promise<CommitResult>;
+/**
+ * A copy of `data` with each kind's text fields redacted. Ids, enums, numbers
+ * and flags are left alone. When any field the embedding is computed from
+ * changed, a caller-supplied precomputedVec is dropped — it was computed from
+ * the unredacted text — and the per-kind writer embeds the redacted text
+ * instead. Over-limit `steps` / `extras` throw WriteGuardLimitError: the write
+ * fails rather than landing unredacted.
+ */
+export declare function redactCommitData<T extends CommitData>(data: T): T;
 /**
  * Auto-seal the concept→project (`relevant_to`) or artifact→project
  * (`used_in`) edge for a freshly-written or existing row.
@@ -352,3 +369,5 @@ export declare function commitKnowledge(deps: CommitDeps, data: CommitData): Pro
  * invalid edge.
  */
 export declare function linkConceptCrossLink(deps: CommitDeps, fromId: string, toId: string, edge: "broader" | "narrower" | "related_to"): Promise<number>;
+/** Most rows one correction may supersede (highest similarity first). */
+export declare const COMMIT_SUPERSEDE_MAX_TARGETS = 3;

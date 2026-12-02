@@ -159,13 +159,23 @@ describe("synthesizeWakeup", () => {
     expect(result).toContain("[RECENT THINKING]");
   });
 
-  it("returns null when no handoff, monologues, or previous turns", async () => {
-    // Even with identity chunks, the guard at line 169 returns null
-    const store = mockStore({
-      identity: [{ text: "some identity" }],
-    });
+  // Rewritten 2026-12: this used to assert that identity alone yields null.
+  // Handoff/monologues/turns are per project now, so that rule hid the
+  // (global) identity from the first session of every new project.
+  it("identity alone is still delivered; nothing at all yields null", async () => {
+    expect(await synthesizeWakeup(mockStore({ identity: [{ text: "some identity" }] }))).toContain("some identity");
+    expect(await synthesizeWakeup(mockStore({}))).toBeNull();
+  });
+});
 
-    const result = await synthesizeWakeup(store);
-    expect(result).toBeNull();
+// A new project has no handoff, monologues or previous turns of its own (they
+// are project-scoped). The identity and depth sections are not project-scoped
+// and must still be delivered; before this fix the whole briefing was skipped.
+describe("synthesizeWakeup in a project with no history of its own", () => {
+  it("still delivers identity when the project has no handoff, monologues or turns", async () => {
+    const out = await synthesizeWakeup(mockStore({ identity: [{ text: "I am the memory-backed agent for this user." }] }), "sess-new", undefined, undefined, "project:brand_new");
+    expect(out).toBeTruthy();
+    expect(out).toContain("[IDENTITY]");
+    expect(out).toContain("I am the memory-backed agent");
   });
 });

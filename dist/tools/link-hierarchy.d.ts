@@ -18,7 +18,7 @@
  * where the substrate's pattern-match wouldn't have found it.
  */
 import type { GlobalPluginState, SessionState } from "../engine/state.js";
-export declare function handleLinkHierarchy(state: GlobalPluginState, _session: SessionState, args: Record<string, unknown>): Promise<{
+export declare function handleLinkHierarchy(state: GlobalPluginState, session: SessionState, args: Record<string, unknown>): Promise<{
     content: Array<{
         type: "text";
         text: string;

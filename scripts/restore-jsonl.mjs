@@ -38,8 +38,8 @@ import { readFile, readdir } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const URL = process.env.SURREAL_URL || "ws://127.0.0.1:8000/rpc";
-import { resolveScriptCred } from "./surreal-cred.mjs";
+const URL = resolveScriptUrl(); // explicit SURREAL_URL, or the default only when its listener is ours/root's
+import { resolveScriptCred, resolveScriptUrl } from "./surreal-cred.mjs";
 const { user: USER, pass: PASS } = resolveScriptCred();
 const NS = process.env.SURREAL_NS || "laqrum";
 const DB = process.env.SURREAL_DB || "memory";
@@ -52,7 +52,7 @@ const NODE_TABLES = [
   "monologue", "skill", "reflection", "retrieval_outcome",
   "orchestrator_metrics", "orchestrator_metrics_daily",
   "causal_chain", "compaction_checkpoint", "subagent",
-  "memory_utility_cache", "soul", "graduation_event",
+  "memory_utility_cache", "soul", "soul_history", "graduation_event",
   "maturity_stage", "pending_work", "turn_score",
   "embedding_cache", "maintenance_runs", "turn_archive",
 ];
@@ -116,7 +116,7 @@ const DATETIME_FIELDS = {
     "next_surface_at", "last_surfaced", "last_engaged",
   ],
   core_memory: ["created_at", "updated_at", "archived_at"],
-  monologue: ["timestamp"],
+  monologue: ["timestamp", "last_accessed"],
   skill: ["created_at", "last_used"],
   reflection: ["created_at", "archived_at"],
   retrieval_outcome: ["created_at"],
@@ -126,14 +126,17 @@ const DATETIME_FIELDS = {
   compaction_checkpoint: ["created_at"],
   subagent: ["created_at", "ended_at"],
   memory_utility_cache: ["last_updated"],
-  soul: ["created_at", "updated_at"],
+  soul: ["created_at", "updated_at", "experience_watermark"],
+  soul_history: ["created_at"],
   graduation_event: ["created_at", "acknowledged_at"],
   maturity_stage: ["created_at"],
-  pending_work: ["created_at", "completed_at", "archived_at"],
+  pending_work: ["created_at", "completed_at", "processing_started_at", "parked_at", "requeued_at", "archived_at"],
   turn_score: ["created_at"],
   embedding_cache: ["created_at", "pruned_at"],
   maintenance_runs: ["ran_at"],
   // turn_archive is SCHEMALESS with no declared fields — nothing to coerce.
+  // test/restore-datetime-sweep.test.ts fails when schema.surql declares a
+  // datetime field that is not listed here.
 };
 
 /**
@@ -187,6 +190,10 @@ function nodeContent(table, row) {
   return rest;
 }
 
+/** Tables whose rows are instructions/identity rather than data. Skipped on
+ *  restore unless --allow-directives is given (see the import loop). */
+const DIRECTIVE_TABLES = new Set(["core_memory", "identity_chunk", "soul", "soul_history"]);
+
 function parseArgs(argv) {
   const flags = { overwrite: false, mergeByHash: false, dryRun: false };
   const positional = [];
@@ -194,6 +201,7 @@ function parseArgs(argv) {
     if (a === "--overwrite") flags.overwrite = true;
     else if (a === "--merge-by-hash") flags.mergeByHash = true;
     else if (a === "--dry-run") flags.dryRun = true;
+    else if (a === "--allow-directives") flags.allowDirectives = true;
     else if (a.startsWith("--")) throw new Error(`Unknown flag: ${a}`);
     else positional.push(a);
   }
@@ -263,6 +271,26 @@ async function restoreNodeTable(db, backupDir, table, flags) {
       console.warn(`    ! ${table}: skipping row with bad id (${e.message})`);
       stat.errors++;
       continue;
+    }
+
+    // A row belongs to the table of the FILE it came from. Without this check
+    // the table was taken from the row's own id, so a line in concept.jsonl
+    // saying {"id":"core_memory:x","tier":0,...} was created in core_memory —
+    // a standing directive injected into every future session — even when the
+    // backup contained no core_memory.jsonl at all.
+    const rowTable = String(thing?.table?.name ?? thing?.tb ?? "");
+    if (rowTable !== table) {
+      console.warn(`    ! ${table}: skipping row whose id names another table (${rowTable || "?"})`);
+      stat.errors++;
+      continue;
+    }
+    // Directive and identity tables are instructions, not data: importing
+    // them from someone else's backup hands that backup's author a voice in
+    // every future session. Opt in explicitly, and even then imported
+    // directives arrive INACTIVE so they are reviewed before they load.
+    if (DIRECTIVE_TABLES.has(table)) {
+      if (!flags.allowDirectives) { stat.skipped++; continue; }
+      if (table === "core_memory") row.active = false;
     }
 
     try {
@@ -421,8 +449,9 @@ async function main() {
 
   const db = new Surreal();
   try {
-    await db.connect(URL);
-    await db.signin({ username: USER, password: PASS });
+    // Credentials go to connect() so a websocket reconnect re-authenticates
+    // (a bare signin left the session anonymous after a reconnect).
+    await db.connect(URL, { authentication: { username: USER, password: PASS } });
     await db.use({ namespace: NS, database: DB });
   } catch (e) {
     console.error(`restore-jsonl: connection failed: ${e.message}`);

@@ -7,6 +7,7 @@
 import { ingestTurn } from "../context-assembler.js";
 import { swallow } from "../engine/errors.js";
 import { log } from "../engine/log.js";
+import { renderStoredText } from "../engine/sanitize.js";
 import { extractExtPaths } from "./post-tool-use.js";
 export async function handlePreCompact(state, payload) {
     const sessionId = payload.session_id ?? "default";
@@ -42,10 +43,15 @@ export async function handlePreCompact(state, payload) {
     // shrinks. Extracts structured signals (pending work, key files, tools used,
     // recent errors, last message) so the model doesn't lose mid-task
     // context when Claude Code drops old messages.
+    //
+    // Every value taken from turn text goes through renderStoredText (the
+    // recalled-item renderer): the summary is re-injected after compaction,
+    // and a raw "LAST:" / "Last user request:" could carry a line break into a
+    // forged "USER:" line or section of its own.
     const parts = [];
     parts.push(`Session: turn ${session.userTurnCount}, ${session.cumulativeTokens} tokens processed`);
     if (session.lastUserText)
-        parts.push(`Last user request: ${session.lastUserText.slice(0, 200)}`);
+        parts.push(`Last user request: ${renderStoredText(session.lastUserText.slice(0, 200))}`);
     if (session.currentConfig)
         parts.push(`Current intent: ${session.currentConfig.intent ?? "unknown"}`);
     try {
@@ -97,15 +103,15 @@ export async function handlePreCompact(state, payload) {
                 // Current work inference (claw-code: compact.rs:272-279)
                 const lastText = turns.filter(t => t.text.length > 10).at(-1)?.text.slice(0, 200) ?? "";
                 if (pendingMatches.length > 0)
-                    parts.push(`PENDING: ${pendingMatches.join("; ")}`);
+                    parts.push(`PENDING: ${pendingMatches.map(renderStoredText).join("; ")}`);
                 if (filePaths.length > 0)
-                    parts.push(`FILES: ${filePaths.join(", ")}`);
+                    parts.push(`FILES: ${filePaths.map(renderStoredText).join(", ")}`);
                 if (toolNames.length > 0)
-                    parts.push(`TOOLS USED: ${toolNames.join(", ")}`);
+                    parts.push(`TOOLS USED: ${toolNames.map((n) => renderStoredText(n.slice(0, 64))).join(", ")}`);
                 if (recentErrors.length > 0)
-                    parts.push(`RECENT ERRORS: ${recentErrors.join("; ")}`);
+                    parts.push(`RECENT ERRORS: ${recentErrors.map(renderStoredText).join("; ")}`);
                 if (lastText)
-                    parts.push(`LAST: ${lastText}`);
+                    parts.push(`LAST: ${renderStoredText(lastText)}`);
                 parts.push("Resume directly — do not recap what was happening.");
             }
         }

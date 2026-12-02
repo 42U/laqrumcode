@@ -28,7 +28,8 @@ import { join, dirname } from "node:path";
 import { homedir, platform } from "node:os";
 import { randomBytes } from "node:crypto";
 import { applyGpuPin } from "./gpu-pin.js";
-import { resolveTcpPort, resolveDaemonTokenPath } from "../mcp-client/daemon-spawn.js";
+import { resolveTcpPort, resolveDaemonTokenPath, readDaemonToken } from "../mcp-client/daemon-spawn.js";
+import { DaemonAuth } from "./mutual-auth.js";
 import { ensureEdgeIndexes } from "../engine/edge-indexes.js";
 import { runBootstrapMaintenance } from "../engine/maintenance.js";
 import {
@@ -40,7 +41,7 @@ import {
   type ToolOrHookRequest,
 } from "../shared/ipc-types.js";
 import { DaemonServer, TcpPortInUseError } from "./server.js";
-import { log } from "../engine/log.js";
+import { log, trimInheritedLogIfOversized, LOG_ROTATE_CAP_BYTES } from "../engine/log.js";
 import { parsePluginConfig } from "../engine/config.js";
 import { bootstrap, resolvePluginDir, shutdownManagedSurreal } from "../engine/bootstrap.js";
 import { SurrealStore } from "../engine/surreal.js";
@@ -64,18 +65,22 @@ import { handleWhatIsMissing } from "../tools/what-is-missing.js";
 import { handleCreateSkill } from "../tools/create-skill.js";
 import { handleGetSkillBody } from "../tools/get-skill-body.js";
 import { handleUpdateSkill } from "../tools/update-skill.js";
-import { handleSessionStart } from "../hook-handlers/session-start.js";
+import { handleSessionStart, makeSessionStartPartHandler } from "../hook-handlers/session-start.js";
+import { EXTRA_PARTS } from "../engine/hook-parts.js";
 import { handleSessionEnd } from "../hook-handlers/session-end.js";
-import { handleUserPromptSubmit } from "../hook-handlers/user-prompt-submit.js";
+import { handleUserPromptSubmit, makeUserPromptPartHandler } from "../hook-handlers/user-prompt-submit.js";
 import { handlePreToolUse } from "../hook-handlers/pre-tool-use.js";
 import { handlePostToolUse } from "../hook-handlers/post-tool-use.js";
 import { handleStop } from "../hook-handlers/stop.js";
 import { handlePreCompact } from "../hook-handlers/pre-compact.js";
 import { handlePostCompact } from "../hook-handlers/post-compact.js";
 import { handleTaskCreated, handleSubagentStop } from "../hook-handlers/subagent.js";
+import { ensureSessionProject } from "../engine/project-identity.js";
 import { startHttpApi, stopHttpApi, registerHookHandler } from "../http-api.js";
 import type { HookResponse } from "../http-api.js";
-import { startDrainScheduler, stopDrainScheduler } from "./auto-drain.js";
+import { startDrainScheduler, stopDrainScheduler, resolveDrainMaxDaily, resolveDrainItemsPerRun, resolveDrainItemTimeoutMs } from "./auto-drain.js";
+import { checkDrainToolAccess } from "../engine/drain-registry.js";
+import { runGuardedTool } from "../engine/write-guard.js";
 import { configureReranker, disposeReranker, initReranker, isRerankerActive } from "../engine/graph-context.js";
 import { disposeSharedLlama } from "../engine/llama-loader.js";
 import { detectResourceProfile } from "../engine/resource-tier.js";
@@ -133,6 +138,14 @@ let daemonServer: DaemonServer | null = null;
  *  backstop. Unref'd so it never keeps the event loop alive past idle-reap.
  *  Cleared in gracefulCleanup. */
 let sessionReaperTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Soak finding 4: daemon.log is rotated only when a daemon is spawned, and the
+ *  daemon writes to it through its inherited stdout/stderr — so a daemon that
+ *  stays up for weeks grew it without limit. Hourly size check (copy to .1,
+ *  truncate in place; see trimInheritedLogIfOversized). Unref'd; cleared in
+ *  gracefulCleanup. */
+const DAEMON_LOG_CHECK_INTERVAL_MS = 60 * 60_000;
+let daemonLogTrimTimer: ReturnType<typeof setInterval> | null = null;
 
 /** 0.8.7: called by SurrealStore's wedge escalation (either store — a process
  *  wedge poisons every store in it). main() re-arms this to route through
@@ -273,7 +286,10 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
   store.setIrrecoverableWedgeHandler((info) => wedgeExitHandler(info));
   const embeddings = new EmbeddingService(config.embedding, resourceProfile);
   globalState = new GlobalPluginState(config, store, embeddings);
-  globalState.workspaceDir = process.env.LAQRUMCODE_PROJECT_DIR ?? process.cwd();
+  // Only an explicit pin. The daemon's own cwd is NOT a workspace: it is shared
+  // by every session on the host (each session's real directory arrives in its
+  // hook payload and is kept on SessionState.cwd).
+  globalState.workspaceDir = process.env.LAQRUMCODE_PROJECT_DIR || undefined;
 
   // Wire session-removed cleanup so per-session staged retrieval entries
   // (now keyed by sessionId after the Map refactor) get purged when a
@@ -309,6 +325,16 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
     log.info(`[daemon] stale-session reaper armed (every ${Math.round(SESSION_REAP_INTERVAL_MS / 60_000)}min)`);
   }
 
+  if (!daemonLogTrimTimer) {
+    const daemonLogPath = join(config.paths.cacheDir, "daemon.log");
+    daemonLogTrimTimer = setInterval(() => {
+      if (trimInheritedLogIfOversized(daemonLogPath)) {
+        log.warn(`[daemon] daemon.log exceeded ${Math.round(LOG_ROTATE_CAP_BYTES / 1_048_576)}MB — copied to daemon.log.1 and truncated`);
+      }
+    }, DAEMON_LOG_CHECK_INTERVAL_MS);
+    daemonLogTrimTimer.unref?.();
+  }
+
   // Start auto-drain scheduler EARLY — before any `await store.initialize()`
   // or `await embeddings.initialize()` so the periodic timer arms even when
   // a downstream init step hangs or takes a long time. The scheduler only
@@ -336,19 +362,19 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
       }
       return resourceProfile.drainIntervalMs;
     })();
-    const drainMaxDaily = (() => {
-      const env = process.env.LAQRUMCODE_AUTO_DRAIN_MAX_DAILY;
-      if (env !== undefined) {
-        const n = Number(env);
-        return Number.isFinite(n) && n >= 0 ? n : 50;
-      }
-      return 50;
-    })();
+    // Extractor launches per UTC day. One launch = one work item (6a), so
+    // the default is sized for items, not for the old multi-item spawns.
+    const drainMaxDaily = resolveDrainMaxDaily();
     startDrainScheduler(globalState, {
       threshold: drainThreshold,
       intervalMs: drainIntervalMs,
       cacheDir: config.paths.cacheDir,
       maxDaily: drainMaxDaily,
+      itemsPerRun: resolveDrainItemsPerRun(),
+      itemTimeoutMs: resolveDrainItemTimeoutMs(),
+      // A batch waits on its extractor for minutes; the daemon must not
+      // idle-exit under it (looked up lazily: the server is created in main).
+      holdActivity: (reason) => daemonServer?.holdActivity(reason) ?? (() => {}),
     });
   }
 
@@ -461,6 +487,15 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
   registerHookHandler("session-start", handleSessionStart);
   registerHookHandler("session-end", handleSessionEnd);
   registerHookHandler("user-prompt-submit", handleUserPromptSubmit);
+  // Multi-part delivery (engine/hook-parts.ts): Claude Code caps one hook
+  // command's added context at 10,000 chars, so hooks.json registers extra
+  // "-part-N" commands that each fetch one further part of the same turn.
+  for (let i = 1; i <= EXTRA_PARTS["user-prompt-submit"]; i++) {
+    registerHookHandler(`user-prompt-submit-part-${i}`, makeUserPromptPartHandler(i));
+  }
+  for (let i = 1; i <= EXTRA_PARTS["session-start"]; i++) {
+    registerHookHandler(`session-start-part-${i}`, makeSessionStartPartHandler(i));
+  }
   registerHookHandler("pre-tool-use", handlePreToolUse);
   registerHookHandler("post-tool-use", handlePostToolUse);
   registerHookHandler("stop", handleStop);
@@ -469,10 +504,12 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
   registerHookHandler("task-created", handleTaskCreated);
   registerHookHandler("subagent-stop", handleSubagentStop);
 
-  const homeDir = process.env.HOME || process.env.USERPROFILE || "/tmp";
+  const homeDir = process.env.HOME || process.env.USERPROFILE || homedir(); // never world-writable /tmp
   const hookSocketPath = `${homeDir}/.laqrumcode-${process.pid}.sock`;
   try {
-    await startHttpApi(globalState!, hookSocketPath, homeDir);
+    // The daemon holds the per-user singleton lock, so its token is the
+    // authoritative one for the self-heal (http-api healAuthTokenFile).
+    await startHttpApi(globalState!, hookSocketPath, homeDir, { ownsTokenFile: true });
     log.info(`[daemon] hook HTTP API listening on ${hookSocketPath}`);
   } catch (err) {
     log.error("[daemon] failed to start hook HTTP API:", err);
@@ -567,7 +604,10 @@ let daemonLockFd: number | null = null;
  *    - File exists, PID alive AND cmdline matches daemon  → REFUSE (exit 1). */
 function acquireDaemonSingletonLock(): void {
   const path = pidFilePath();
-  try { mkdirSync(dirname(path), { recursive: true }); } catch {}
+  // 0700: the cache dir holds the hook-API token, logs that quote graph
+  // content, and lock files. Mode applies to directories this call creates;
+  // bootstrap converges pre-existing ones.
+  try { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }); } catch {}
 
   const writeMarker = (fd: number) => {
     const marker: DaemonPidMarker = {
@@ -744,20 +784,40 @@ let daemonHandshakeToken: string | null = null;
  *  the token (also stored in daemonHandshakeToken). Best-effort persist: if the
  *  write fails we still keep the in-memory token so the daemon enforces auth
  *  (clients just can't read it → they're rejected, which fails safe). */
-function initDaemonHandshakeToken(): string {
+function mintDaemonHandshakeToken(): string {
   const token = randomBytes(32).toString("hex");
   daemonHandshakeToken = token;
+  return token;
+}
+
+/** Persist the minted token. Called only AFTER the TCP bind succeeded.
+ *
+ *  LAQ-SEC-010: this used to run BEFORE listen() with O_TRUNC. When the bind
+ *  then failed with EADDRINUSE because a sibling daemon already served the
+ *  port, the sibling's token file had already been overwritten with a secret
+ *  the sibling never knew — every later client read the wrong token and was
+ *  rejected by the one daemon that was actually running. Writing after the
+ *  bind means the file always holds the token of the daemon that owns the
+ *  port. The token is enforced from the first accepted connection regardless
+ *  (it is minted in memory before listen); a client that races the write just
+ *  fails verification once and retries. */
+function persistDaemonHandshakeToken(): void {
+  const token = daemonHandshakeToken;
+  if (token === null) return;
   const path = resolveDaemonTokenPath();
   try {
     // O_TRUNC so a stale token from a crashed predecessor is overwritten; 0600
     // so only this OS user can read it (the whole point of the defense layer).
-    const fd = openSync(path, fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_WRONLY, 0o600);
+    // Unlink first: O_CREAT's mode only applies to a file it CREATES, so
+    // truncating a pre-existing file would inherit whatever (possibly loose)
+    // mode it already had.
+    try { unlinkSync(path); } catch { /* absent — fine */ }
+    const fd = openSync(path, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
     try { writeSync(fd, token); } finally { closeSync(fd); }
     log.info(`[daemon] wrote per-user handshake token at ${path} (0600)`);
   } catch (e) {
     log.warn(`[daemon] couldn't persist handshake token at ${path}: ${(e as Error).message} — clients will be unable to authenticate over TCP`);
   }
-  return token;
 }
 
 /** Remove our token file on shutdown, but only if it still holds OUR token —
@@ -828,7 +888,7 @@ async function main(): Promise<void> {
   // meta.handshake doesn't require it; the socket's 0600 perms isolate users).
   const tcpBound = typeof tcpPort === "number" && Number.isFinite(tcpPort) && tcpPort > 0;
   if (tcpBound) {
-    initDaemonHandshakeToken();
+    mintDaemonHandshakeToken();
     log.info(`[daemon] TCP transport on 127.0.0.1:${tcpPort} — per-user handshake token enforced`);
   }
 
@@ -888,11 +948,17 @@ async function main(): Promise<void> {
       process.exit(1);
     }, 8_000);
     watchdog.unref();
-    stopDrainScheduler();
+    // Waits (bounded, well inside the watchdog) until a running extractor's
+    // process tree is gone, SIGKILLing it if SIGTERM was not enough.
+    await stopDrainScheduler().catch(() => { /* best-effort on shutdown */ });
     // K1: stop the periodic stale-session reaper.
     if (sessionReaperTimer) {
       clearInterval(sessionReaperTimer);
       sessionReaperTimer = null;
+    }
+    if (daemonLogTrimTimer) {
+      clearInterval(daemonLogTrimTimer);
+      daemonLogTrimTimer = null;
     }
     try { await server.close(); } catch {}
     try { await stopHttpApi(); } catch (e) { log.warn(`[daemon] stopHttpApi: ${(e as Error).message}`); }
@@ -936,6 +1002,11 @@ async function main(): Promise<void> {
     // loopback port. UDS-only daemons (no token) leave this false: the socket's
     // 0600 perms isolate users and the handshake stays optional there.
     requireHandshakeAuth: tcpBound,
+    // LAQ-SEC-010: authenticate the EADDRINUSE occupant probe against the
+    // token CURRENTLY on disk — which, since we persist ours only after a
+    // successful bind, is the token of whichever daemon owns the port. Only
+    // an occupant that proves it holds that token is our own sibling.
+    probeToken: () => readDaemonToken(),
     log: {
       info: (m) => log.info(m),
       warn: (m) => log.warn(m),
@@ -967,6 +1038,10 @@ async function main(): Promise<void> {
   // reaping sessions whose client socket is still connected.
   daemonServer = server;
 
+  // LAQ-SEC-010: mutual authentication for the TCP transport. Inert (no auth
+  // required) for a UDS-only daemon, where the token is null.
+  const daemonAuth = new DaemonAuth(daemonHandshakeToken, () => server.getTcpPort());
+
   // ── Meta handlers (always available, no bootstrap dependency) ──
 
   server.register("meta.handshake", async (params, ctx) => {
@@ -974,22 +1049,17 @@ async function main(): Promise<void> {
     // params and stay anonymous (still counted in activeClients but absent
     // from the per-client registry). 0.7.22+ clients send {clientInfo}.
     const p = (params as { clientInfo?: { pid: number; version: string; sessionId: string }; handshake?: string }) ?? {};
-    // S6: when serving over TCP (daemonHandshakeToken set), the client MUST
-    // present the per-user secret read from our 0600 token file. A different OS
-    // user who hash-collided onto our loopback port can't read that file, so
-    // they arrive with a missing/wrong token and are turned away here BEFORE any
-    // identity registration or graph access. UDS daemons leave the token null
-    // and skip this entirely (the socket's 0600 perms already isolate users),
-    // so the existing Unix-socket handshake path is unchanged. Constant-time-ish
-    // compare via length+equality; the token is 256-bit random so timing leakage
-    // is not a practical concern, but we still avoid early-exit on the prefix.
-    if (daemonHandshakeToken !== null) {
-      const presented = typeof p.handshake === "string" ? p.handshake : "";
-      const ok = presented.length === daemonHandshakeToken.length && presented === daemonHandshakeToken;
-      if (!ok) {
-        log.warn(`[daemon] REJECTED meta.handshake over TCP — missing/invalid per-user token (possible cross-OS-user adoption attempt on shared loopback port)`);
-        throw new Error("handshake token mismatch — this daemon belongs to a different OS user");
-      }
+    // S6 + LAQ-SEC-010: when serving over TCP (token set), the client MUST
+    // prove it holds the per-user secret from our 0600 token file — as an HMAC
+    // over the nonces of the preceding meta.challenge (current clients), or
+    // the raw token (clients <= 0.9.0). A different OS user who reached our
+    // loopback port cannot read that file and is turned away here BEFORE any
+    // identity registration or graph access. UDS-only daemons have no token
+    // and skip this (the socket's 0600 mode already isolates users).
+    // Comparison is constant-time (DaemonAuth / safeEqual).
+    if (!daemonAuth.verifyHandshake(params, ctx.conn)) {
+      log.warn(`[daemon] REJECTED meta.handshake over TCP — missing/invalid per-user token proof (possible cross-OS-user adoption attempt on shared loopback port)`);
+      throw new Error("handshake token mismatch — this daemon belongs to a different OS user");
     }
     // E2 (TCP auth bypass fix): reaching here means either no token is required
     // (UDS-only — markAuthed is then a no-op since the dispatcher's gate is off)
@@ -1011,7 +1081,16 @@ async function main(): Promise<void> {
     return resp;
   });
 
-  server.register("meta.health", async () => {
+  // LAQ-SEC-010: the daemon proves it holds the per-user token before the
+  // client sends it anything. Pre-auth by necessity.
+  server.register("meta.challenge", async (params, ctx) => daemonAuth.challenge(params, ctx.conn));
+
+  server.register("meta.health", async (_params, ctx) => {
+    // LAQ-SEC-012: on the TCP transport meta.health is reachable WITHOUT the
+    // token (liveness must not need it), and the full stats include every
+    // attached session's pid + Claude Code session id. An unauthenticated
+    // caller — any local user — gets liveness only.
+    if (!ctx.isAuthed()) return { ok: true } satisfies MetaHealthResponse;
     // Decorate the base server stats with daemon-owned subsystem health
     // (reranker, future: ACAN, embeddings) so callers can verify init
     // succeeded without inferring from RSS or grepping logs.
@@ -1077,12 +1156,29 @@ async function main(): Promise<void> {
       const env = params as ToolOrHookRequest | undefined;
       const sessionId = env?.sessionId ?? "daemon-default";
       const args = (env?.args ?? {}) as Record<string, unknown>;
+      // LAQ-SEC-015, daemon side: an auto-drain session this daemon launched
+      // may call only fetch_pending_work / commit_work_results; one that
+      // claims to be a drain session but was not launched by this daemon gets
+      // nothing (fail closed). Checked before any session state is created.
+      const refusal = checkDrainToolAccess(handlerName, sessionId, env?.drainSession === true);
+      if (refusal) {
+        log.warn(`[daemon] refused ${handlerName} for drain session ${sessionId}`);
+        return { content: [{ type: "text", text: refusal }], isError: true };
+      }
       const session = globalState.getOrCreateSession(sessionId, sessionId);
+      // Lazy project resolution: a session recreated after a reap or daemon
+      // restart has its cwd back from its hooks but no project, and its MCP
+      // writes (record_finding, supersede, gems, skills) would land unscoped.
+      // Cached per cwd; never throws; no-op once the session has a project.
+      if (!session.projectId) await ensureSessionProject(globalState.store, session);
       // Outer try/catch so handler exceptions surface as tool-result content
       // (which the model can interpret) instead of raw JSON-RPC transport
       // errors. Mirrors the wrapper added to mcp-server.ts handleToolCall.
       try {
-        return await handler(globalState, session, args);
+        // Write tools get their arguments redacted before the handler (and
+        // so before any embedding) sees them — engine/write-guard.ts.
+        const state = globalState;
+        return await runGuardedTool(handlerName, args, (a) => handler(state, session, a));
       } catch (err) {
         log.error("toolCall failed", { name: handlerName, err });
         return {
@@ -1202,6 +1298,9 @@ async function main(): Promise<void> {
     throw e;
   }
   writeOwnPidFile();
+  // LAQ-SEC-010: the bind succeeded, so the port is ours — only now publish
+  // our token (see persistDaemonHandshakeToken).
+  persistDaemonHandshakeToken();
 
   // Server is up and serving meta.* immediately. Stack initialization runs
   // async — clients that connect during this window see bootstrapPhase

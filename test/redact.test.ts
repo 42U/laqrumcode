@@ -20,7 +20,10 @@ describe("redactSecrets — built-in provider patterns", () => {
     // secret-shaped literal trips GitHub push protection (GH013). The runtime value
     // is identical, so redaction is exercised the same — do NOT inline these back.
     ["Anthropic", "sk-ant-" + "api03-AbCdEf012345_-AbCdEf012345"],
-    ["AWS access key", "AKIA" + "IOSFODNN7EXAMPLE"],
+    // Not the AWS documentation example id (AKIA…EXAMPLE): that one is left
+    // alone since review 2026-12 finding 5 (see the "documentation example"
+    // test below).
+    ["AWS access key", "AKIA" + "FAKE0TEST1KEY2ID"],
     ["GitHub PAT", "ghp_" + "AbCdEf0123456789AbCdEf0123456789"],
     ["GitHub server", "ghs_" + "AbCdEf0123456789AbCdEf0123456789"],
     ["GitHub fine-grained", "github_pat_" + "11ABCDEFG0123456789_abcdefABCDEF0123456789"],
@@ -54,10 +57,19 @@ describe("redactSecrets — built-in provider patterns", () => {
 
   it("masks multiple secrets in one string and is idempotent", () => {
     const ghp = "ghp_" + "AbCdEf0123456789AbCdEf0123456789"; // split: see fixtures note
-    const akia = "AKIA" + "IOSFODNN7EXAMPLE";
+    const akia = "AKIA" + "FAKE0TEST1KEY2ID";
     const once = redactSecrets(`a ${ghp} b ${akia} c`);
     expect((once.match(/redacted-secret-pattern/g) || []).length).toBe(2);
     expect(redactSecrets(once)).toBe(once);
+  });
+
+  it("leaves the AWS documentation example key id alone; keeps the jwt.io sample redacted (documented choice)", () => {
+    const docs = "AKIA" + "IOSFODNN7" + "EXAMPLE";
+    expect(redactSecrets(`the docs use ${docs} as the example`)).toBe(`the docs use ${docs} as the example`);
+    // The jwt.io sample is a well-formed token; telling it apart would mean
+    // embedding its exact value here. It stays redacted.
+    const jwtIo = ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"].join(".");
+    expect(redactSecrets(`sample ${jwtIo}`)).toBe(`sample ${REDACTION_PLACEHOLDER}`);
   });
 
   it("is pure / empty-safe", () => {
@@ -102,10 +114,19 @@ describe("parsePrivacyConfig", () => {
 
 describe("isIgnoredProject / isIgnoredPath", () => {
   const cfg = parsePrivacyConfig({ ignore_projects: ["client-x-confidential"], ignore_paths: [".env", "*.pem"] });
-  it("matches a project by exact id and by substring; safe on empty", () => {
-    expect(isIgnoredProject("client-x-confidential", cfg)).toBe(true);
-    expect(isIgnoredProject("project:client-x-confidential-2024", cfg)).toBe(true);
-    expect(isIgnoredProject("other-project", cfg)).toBe(false);
+  it("matches a project by NAME, by working directory or path segment, and by exact id; safe on empty", () => {
+    // The real project id is an opaque record id that does not contain the
+    // name — matching entries against it alone (the old behaviour) meant a
+    // documented entry like "client-x-confidential" never matched anything.
+    const real = { id: "project:8m2kq9xv0rj1t5ucl3wa", cwd: "/home/u/work/client-x-confidential" };
+    expect(isIgnoredProject(real, cfg)).toBe(true);
+    expect(isIgnoredProject({ id: "project:abc", cwd: "/home/u/work/client-x-confidential/sub/dir" }, cfg)).toBe(true); // a path segment
+    expect(isIgnoredProject({ id: "project:abc", name: "client-x-confidential" }, cfg)).toBe(true);
+    expect(isIgnoredProject("client-x-confidential", cfg)).toBe(true); // exact id / legacy string form
+    // exact matching only: no accidental substring hits in either direction
+    expect(isIgnoredProject({ id: "project:abc", cwd: "/home/u/work/client-x-confidential-notes" }, cfg)).toBe(false);
+    expect(isIgnoredProject({ id: "project:8m2kq9xv0rj1t5ucl3wa", cwd: "/x/y" }, { ...cfg, ignoreProjects: ["ject"] })).toBe(false);
+    expect(isIgnoredProject({ id: "project:abc", cwd: "/home/u/other-project" }, cfg)).toBe(false);
     expect(isIgnoredProject(undefined, cfg)).toBe(false);
   });
   it("matches an artifact path against ignore fragments", () => {

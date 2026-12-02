@@ -14,19 +14,31 @@ export class SessionState {
     lastUserEmbedding = null;
     toolCallCount = 0;
     toolLimit = DEFAULT_TOOL_LIMIT;
-    turnTextLength = 0;
     toolCallsSinceLastText = 0;
     softInterrupted = false;
     turnStartMs = Date.now();
     userTurnCount = 0;
-    // Thinking capture
-    pendingThinking = [];
+    /** Monotonic count of UserPromptSubmit events handled for this session.
+     *  Unlike userTurnCount (bumped asynchronously after the turn row lands) this
+     *  increments synchronously at the top of the hook, so context assembly can
+     *  rely on it. Never reset. Drives the directive refresh cadence. */
+    promptSeq = 0;
+    /** promptSeq at which the FULL <active_directives>/<session_directives>
+     *  blocks were last injected. -1 = never in this context window. */
+    directivesInjectedAtSeq = -1;
+    /** How many entries each tier carried at the last full injection — rendered
+     *  into the per-turn reminder line so the model knows what it has in context. */
+    directivesInjectedCounts = { tier0: 0, tier1: 0 };
+    /** Which soul the last full directive delivery assumed: "legacy" (the
+     *  pre-migration soul rows rendered in tier 0) or "v2" (<self_knowledge>).
+     *  A change forces a re-delivery so the two never coexist as current. */
+    soulRenderMode;
+    /** promptSeq at which <self_knowledge> was last injected. */
+    soulInjectedAtSeq = -1;
     // Cumulative session token tracking (for mid-session cleanup trigger)
     cumulativeTokens = 0;
     lastCleanupTokens = 0;
     midSessionCleanupThreshold = 25_000;
-    /** Last cumulative usage total seen — used to compute per-call deltas. */
-    lastSeenUsageTotal = 0;
     // Stats batching (accumulated in-memory, flushed every 5 responses)
     _pendingInputTokens = 0;
     _pendingOutputTokens = 0;
@@ -94,10 +106,8 @@ export class SessionState {
     // Tool call optimization state (claw-code patterns)
     /** Query vector from this turn's context retrieval — used to detect redundant recall calls. */
     lastQueryVec = null;
-    /** Summary of what graphTransformContext injected — shown in planning gate. */
+    /** Summary of what graphTransformContext injected — shown in the redundant-recall notice. */
     lastRetrievalSummary = "";
-    /** API request cycle counter — hard cap prevents runaway token spend. */
-    apiCycleCount = 0;
     /** Tracks which static context sections the model has already seen in the conversation window.
      *  Persists across turns (NOT cleared in resetTurn) — cleared only when messages drop from window. */
     injectedSections = new Set();
@@ -115,10 +125,26 @@ export class SessionState {
     _compactionSummary;
     /** Promise resolving to wakeup briefing text (synthesized at session start). */
     _wakeupPromise;
+    /** The wakeup went out in the SessionStart briefing. It is delivered on ONE
+     *  channel only: the first prompt includes it only when SessionStart could
+     *  not (the synthesis outran SessionStart's wait). */
+    _wakeupDelivered;
+    /** The (sanitised) wakeup text placed in the context now being split into
+     *  hook parts. It counts as delivered only once the splitter confirms its
+     *  lines were kept (settleWakeupDelivery); until then this is set. */
+    _wakeupInContext;
+    /** A delivery attempt was dropped (tail overflow, or a hook that ran past
+     *  its client budget): prompts after the first may carry the wakeup until
+     *  one delivery is confirmed. */
+    _wakeupRetry;
     /** Graduation celebration payload for context injection. */
     _graduationCelebration;
     /** Whether workspace has files from the default context engine that can be migrated. */
     _hasMigratableFiles;
+    /** This session's own working directory, as reported by Claude Code in the
+     *  hook payload. The daemon is shared by every session on the host, so its
+     *  own cwd says nothing about which project a given session is in. */
+    cwd;
     /** Cached previous-session turns (stable within a session). */
     _cachedPrevTurns;
     /** Prefetch promise for previous-session turns — fires at session start, awaited in ensureRecentTurns. */
@@ -131,15 +157,13 @@ export class SessionState {
     resetTurn() {
         this.toolCallCount = 0;
         this.toolLimit = DEFAULT_TOOL_LIMIT;
-        this.turnTextLength = 0;
         this.toolCallsSinceLastText = 0;
         this.softInterrupted = false;
         this.turnStartMs = Date.now();
-        this.pendingThinking.length = 0;
         this.lastRetrievalSummary = "";
-        this.apiCycleCount = 0;
-        // NOTE: lastQueryVec and injectedSections are NOT cleared here —
-        // they persist across turns within the session.
+        // NOTE: lastQueryVec, injectedSections, promptSeq and the directive
+        // bookkeeping are NOT cleared here — they persist across turns within the
+        // session (PostCompact clears injectedSections when the window is rebuilt).
     }
 }
 /** Singleton shared state: config, SurrealDB store, embedding service, and session map. */

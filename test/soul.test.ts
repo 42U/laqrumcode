@@ -1,9 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
 import {
-  checkGraduation, computeQualityScore, seedSoulAsCoreMemory,
+  checkGraduation, computeQualityScore, createSoul,
   formatGraduationReport,
 } from "../src/engine/soul.js";
-import type { QualitySignals, SoulDocument, GraduationReport } from "../src/engine/soul.js";
+import type { QualitySignals, GraduationReport } from "../src/engine/soul.js";
 
 // Mock SurrealStore that returns configurable signal counts + quality data.
 //
@@ -318,115 +318,37 @@ describe("checkGraduation", () => {
   });
 });
 
-// ── seedSoulAsCoreMemory ────────────────────────────────────────────────────
+// ── Soul v2 replaces the tier-0 seeding ─────────────────────────────────────
+//
+// Rewritten for soul v2: seedSoulAsCoreMemory is gone. The soul is no longer
+// copied into tier-0 core_memory rows (that competed with the owner's rules
+// and grew ~70K of archived rows per evolve); createSoul writes one v2 body
+// and the renderer shows it once, in <self_knowledge>.
 
-describe("seedSoulAsCoreMemory", () => {
-  function mockSoulStore(existingRows: { id: string; text: string }[] = []) {
-    const records: { text: string; category: string; priority: number; tier: number }[] = [];
-    const deleted: string[] = [];
-    const archiveSql: string[] = [];
-    return {
+describe("soul v2: no tier-0 seeding", () => {
+  it("soul.ts no longer exports a core_memory seeder", async () => {
+    const mod = await import("../src/engine/soul.js") as Record<string, unknown>;
+    expect(mod.seedSoulAsCoreMemory).toBeUndefined();
+    expect(mod.reviseSoulGuarded).toBeUndefined();
+  });
+
+  it("createSoul writes a v2 soul row and no core_memory row", async () => {
+    const execs: string[] = [];
+    const store = {
       isAvailable: () => true,
-      // v0.8.8 create-first reseed: seedSoulAsCoreMemory now enumerates the
-      // active soul-category rows up front so it can archive superseded rows
-      // by id AFTER the new entries land.
-      queryFirst: async (sql: string) => {
-        if (sql.includes("FROM core_memory")) return existingRows;
-        return [];
-      },
-      queryExec: async (_sql: string, params?: any) => {
-        // v0.7.93 append-only: was DELETE — now UPDATE...SET active=false with
-        // matching archive_reason. Mock the soft-archive shape so the existing
-        // test contract (deleted array contains the cleared category) keeps
-        // working without coupling tests to the exact SQL form.
-        if ((_sql.includes("DELETE") || /UPDATE\s+core_memory[\s\S]+active\s*=\s*false/.test(_sql))
-            && params?.cat) {
-          deleted.push(params.cat);
-          archiveSql.push(_sql);
-        }
-      },
-      createCoreMemory: async (text: string, category: string, priority: number, tier: number) => {
-        records.push({ text, category, priority, tier });
-        return `core_memory:${records.length}`;
-      },
-      _records: records,
-      _deleted: deleted,
-      _archiveSql: archiveSql,
+      queryFirst: vi.fn(async () => []),
+      queryExec: vi.fn(async (sql: string) => { execs.push(sql); }),
+      createCoreMemory: vi.fn(),
     };
-  }
-
-  const fakeSoul: SoulDocument = {
-    id: "soul:laqrumbrain",
-    agent_id: "laqrumbrain",
-    working_style: ["I verify before acting", "I prefer small incremental changes"],
-    emotional_dimensions: [{ dimension: "patience", description: "waited for tests", adopted_at: "2026-01-01" }],
-    self_observations: ["I tend to over-plan", "I'm good at debugging"],
-    earned_values: [{ value: "correctness over speed", grounded_in: "caught a bug by double-checking" }],
-    revisions: [],
-    created_at: "2026-01-01",
-    updated_at: "2026-01-01",
-  };
-
-  it("seeds 4 core memory entries from soul", async () => {
-    const store = mockSoulStore();
-    const count = await seedSoulAsCoreMemory(fakeSoul, store as any);
-    expect(count).toBe(4);
-    expect(store._records.length).toBe(4);
-  });
-
-  it("all entries are Tier 0 with category 'soul'", async () => {
-    const store = mockSoulStore();
-    await seedSoulAsCoreMemory(fakeSoul, store as any);
-    for (const r of store._records) {
-      expect(r.tier).toBe(0);
-      expect(r.category).toBe("soul");
-    }
-  });
-
-  it("working style has priority 90", async () => {
-    const store = mockSoulStore();
-    await seedSoulAsCoreMemory(fakeSoul, store as any);
-    const ws = store._records.find(r => r.text.startsWith("Working style:"));
-    expect(ws).toBeDefined();
-    expect(ws!.priority).toBe(90);
-    expect(ws!.text).toContain("I verify before acting");
-  });
-
-  it("earned values include grounding evidence", async () => {
-    const store = mockSoulStore();
-    await seedSoulAsCoreMemory(fakeSoul, store as any);
-    const ev = store._records.find(r => r.text.startsWith("Earned values:"));
-    expect(ev).toBeDefined();
-    expect(ev!.text).toContain("caught a bug by double-checking");
-  });
-
-  it("archives superseded soul entries by id after seeding (create-first)", async () => {
-    // v0.8.8: the old archive-then-create order had a crash window with NO
-    // soul entries in Tier-0. Now creation happens first and only enumerated
-    // old rows whose prefix matches a successfully re-seeded section are
-    // archived, by explicit id.
-    const store = mockSoulStore([
-      { id: "core_memory:old1", text: "Working style: obsolete style" },
-      { id: "core_memory:old2", text: "Persona: old persona line" },
-    ]);
-    await seedSoulAsCoreMemory(fakeSoul, store as any);
-    expect(store._records.length).toBe(4); // creates still land
-    expect(store._deleted).toContain("soul");
-    // The archive targets the enumerated ids, not the whole category.
-    expect(store._archiveSql.some(sql => sql.includes("core_memory:old1") && sql.includes("core_memory:old2"))).toBe(true);
-  });
-
-  it("does not archive anything when no old soul entries exist", async () => {
-    const store = mockSoulStore([]);
-    await seedSoulAsCoreMemory(fakeSoul, store as any);
-    expect(store._records.length).toBe(4);
-    expect(store._deleted).not.toContain("soul");
-  });
-
-  it("returns 0 when store unavailable", async () => {
-    const store = { ...mockSoulStore(), isAvailable: () => false };
-    const count = await seedSoulAsCoreMemory(fakeSoul, store as any);
-    expect(count).toBe(0);
+    const out = await createSoul("I verify before acting, and I keep my changes small and reviewable.", store as any);
+    expect(out).toBe("created");
+    const create = execs.find((s) => s.includes("CREATE soul:laqrumbrain"))!;
+    expect(create).toContain("format: 2");
+    expect(create).toContain("migration_state: 'done'");
+    expect(store.createCoreMemory).not.toHaveBeenCalled();
+    expect(execs.some((s) => /core_memory/.test(s))).toBe(false);
+    // the pinned "generated" history row
+    expect(execs.some((s) => s.includes("CREATE soul_history"))).toBe(true);
   });
 });
 

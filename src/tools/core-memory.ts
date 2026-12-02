@@ -13,7 +13,7 @@ export async function handleCoreMemory(
 ): Promise<{ content: Array<{ type: "text"; text: string }> }> {
   const toolDef = createCoreMemoryToolDef(state, session);
   const result = await toolDef.execute("mcp-core-memory", {
-    action: String(args.action ?? "list") as "list" | "add" | "update" | "deactivate",
+    action: String(args.action ?? "list") as "list" | "get" | "add" | "update" | "deactivate",
     tier: args.tier as number | undefined,
     category: args.category as string | undefined,
     text: args.text as string | undefined,

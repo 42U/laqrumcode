@@ -12,6 +12,7 @@ import { swallow, isUniqueViolation } from "../engine/errors.js";
 import { runGates } from "../engine/hooks/gate-registry.js";
 import { commitKnowledge } from "../engine/commit.js";
 import { countToolCallsSinceText, deriveTranscriptPath } from "../engine/transcript-reader.js";
+import { recordToolCall } from "../engine/orchestrator.js";
 import { homedir } from "node:os";
 
 /** Tools that touch a file via an explicit `file_path` argument. The gate
@@ -30,6 +31,10 @@ export async function handlePreToolUse(
 
   const toolName = (payload.tool_name as string) ?? "";
   session.toolCallCount++;
+  // Steering telemetry (runaway / budget-warning candidates → orchestrator_metrics
+  // via postflight). Until 2026-09-24 the only caller lived in a test-only hook
+  // module that was never registered, so steering_candidates was always 0.
+  recordToolCall(session, toolName);
 
   // ── Observation pass (must run before any gate) ───────────────────────
   // Record every file path the agent has touched via a file-aware tool so

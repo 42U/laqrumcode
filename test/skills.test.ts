@@ -198,6 +198,18 @@ describe("supersedeOldSkills", () => {
     expect(bindings).toMatchObject({ newName: "my-skill", sid: "skill:new1" });
   });
 
+  // 2026-12 (design §1): a shipped seed row, or a reconcile fork holding a
+  // hand-edited body, is never a supersede candidate (second guard behind
+  // commitSkill refusing seed names). Real-DB check: seed-skills-db.test.ts.
+  it("excludes seed rows and reconcile forks from the candidate set", async () => {
+    const store = mockStore();
+    store.queryFirst.mockResolvedValue([]);
+    await supersedeOldSkills("skill:new1", "my-skill", new Array(1024).fill(0.1), store);
+    const [sql] = store.queryFirst.mock.calls[0]!;
+    expect(sql).toContain("(source IS NONE OR source != 'seed')");
+    expect(sql).toContain("forked_from_seed IS NONE");
+  });
+
   it("no-ops when newName is empty", async () => {
     const store = mockStore();
     await supersedeOldSkills("skill:new1", "", new Array(1024).fill(0.1), store);

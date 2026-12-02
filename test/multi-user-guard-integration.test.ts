@@ -273,65 +273,42 @@ describe("findExistingLaqrumcodeSurreal owner guard (GH #13 integrated)", () => 
     expect(result?.pid).toBeNull();
   }, 15_000);
 
-  // ── CROSS-PLATFORM (Windows): no getuid → guard skipped → legacy allow ──
-  // When process.getuid is absent, ourUid is null, the entire guard block is
-  // bypassed, and a fingerprinted port is adopted regardless of resolver.
-  itLive("WINDOWS PATH: no getuid → guard skipped → port adopted even with FOREIGN resolver", async () => {
-    const cacheDir = mkTmp("cache-windows");
+  // ── CROSS-PLATFORM (Windows): no uid model → only OUR live managed child ──
+  // Without getuid there is no owner to check, so discovery may not hand a
+  // credential to whatever answers on a port: only the managed port, and only
+  // while we hold a live pid file for the child we spawned there, is eligible.
+  itLive("WINDOWS PATH: no getuid → nothing is adopted without our own live pid file; with it, the managed port is", async () => {
     const orig = process.getuid;
     // @ts-expect-error — simulate non-POSIX (Windows): remove getuid.
     delete process.getuid;
     try {
-      const result = await findExistingLaqrumcodeSurreal(
-        cacheDir,
-        TEST_PORT,
-        USER,
-        PASS,
-        () => FOREIGN_UID, // would skip every port on POSIX; MUST be ignored here
-      );
-      // getuid absent → ourUid null → guard block entirely bypassed → the first
-      // live, fingerprinted candidate is adopted despite the foreign resolver.
-      // Candidate order is [8000, 8042, managedPort(TEST_PORT), 18765]; whichever
-      // fingerprinted DB responds first is adopted. The load-bearing assertion is
-      // that adoption HAPPENED (foreign owner did not block it on the Windows path).
-      expect(result).not.toBeNull();
-      expect([8000, 8042, TEST_PORT]).toContain(result?.port);
+      const noPid = await findExistingLaqrumcodeSurreal(mkTmp("cache-windows-nopid"), TEST_PORT, USER, PASS, () => FOREIGN_UID);
+      expect(noPid).toBeNull();
+      const cacheDir = mkTmp("cache-windows-pid");
+      writeFileSync(join(cacheDir, "surreal.pid"), String(process.pid), "utf-8");
+      const withPid = await findExistingLaqrumcodeSurreal(cacheDir, TEST_PORT, USER, PASS, () => FOREIGN_UID);
+      expect(withPid?.port).toBe(TEST_PORT);
     } finally {
       process.getuid = orig;
     }
   }, 15_000);
 });
 
-// ── EXTERNAL shared-infra ALLOW, undetermined owner (8000/8042 contract) ──
-// Regression guard: the pre-#13 external-DB reuse must still hold. A
-// fingerprinted laqrumcode DB on an EXTERNAL port (8000/8042) with an
-// UNDETERMINED owner must still be ADOPTED (it is NOT in managedSurfacePorts,
-// so the conservative skip cannot fire). Asserted against the live 8000 DB
-// READ-ONLY (findExistingLaqrumcodeSurreal performs only /health + INFO FOR DB).
-describe("findExistingLaqrumcodeSurreal external-port allow (GH #13, undetermined owner)", () => {
-  itLive("ADOPTS external port 8000 (live, read-only) when owner is undetermined", async () => {
-    if (!(await httpAlive(8000))) return; // requires the production-style DB on 8000
-    const cacheDir = mkTmp("cache-extallow-8000");
+// ── EXTERNAL ports (8000/8042): the owner must be KNOWN and be us or root ──
+// (2026-12 audit.) These ports used to be probed — with our database
+// credential — before any owner check, and adopted when the owner could not be
+// determined. The policy tests live in test/fix-laq-sec-2026-11.test.ts, where
+// they run against a local stand-in so that no test ever sends a credential to
+// whatever really listens on this machine's port 8000.
+describe("findExistingLaqrumcodeSurreal external ports (owner must be determined)", () => {
+  itLive("does NOT adopt an external port whose owner is undetermined", async () => {
     const result = await findExistingLaqrumcodeSurreal(
-      cacheDir,
-      19999, // dead managed port → 8000 is the first live, fingerprinted candidate
+      mkTmp("cache-ext-unknown"),
+      19999, // dead managed port
       USER,
       PASS,
-      () => null, // owner cannot be determined; external port must still ALLOW
-      // Phase 3: the live 8000 instance may be HARDENED (root rotated away),
-      // so resolve credentials exactly like production does — this machine's
-      // managed cred file first, legacy root:root last. On an unhardened box
-      // the chain degenerates to root:root and the pre-Phase-3 assertion is
-      // unchanged.
-      buildExternalCredChain({
-        credsExplicit: false,
-        configured: { user: USER, pass: PASS },
-        fileCred: readManagedCred(join(homedir(), ".laqrumcode", "cache")),
-      }),
+      () => null,
     );
-    expect(result).not.toBeNull();
-    expect(result?.port).toBe(8000);
-    // External port → not managed-surface → pid stays null (no lifecycle mgmt).
-    expect(result?.pid).toBeNull();
+    expect(result).toBeNull();
   }, 15_000);
 });

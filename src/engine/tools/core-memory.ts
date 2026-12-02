@@ -5,14 +5,14 @@
 
 import { Type } from "@sinclair/typebox";
 import type { GlobalPluginState, SessionState } from "../state.js";
-import { stripStructuralTags } from "../sanitize.js";
+import { stripStructuralTags, renderStoredText } from "../sanitize.js";
 import { log } from "../log.js";
 import type { CoreMemoryEntry } from "../surreal.js";
 import {
-  calcBudgets,
-  getTier0BudgetChars,
+  getTier0AdmissionCap,
+  getTier1BudgetChars,
   applyCoreBudgetVerbose,
-  DEFAULT_CONTEXT_WINDOW,
+  isSoulDirectiveRow,
 } from "../graph-context.js";
 
 const TIER0_MAX_PER_SESSION = 5;
@@ -71,13 +71,14 @@ export interface Tier0AdmissionResult {
 }
 
 /**
- * Test a candidate tier-0 entry against the SAME character budget the renderer
- * enforces (graph-context `applyCoreBudget`), rather than a separate entry count.
+ * Test a candidate tier-0 entry against the admission cap (graph-context
+ * TIER0_ADMISSION_CAP, below the render ceiling), measured the same way the
+ * renderer measures, rather than a separate entry count.
  *
  * The candidate is only blamed for evictions it actually causes. Tier 0 can
- * already be over budget when this runs — `cognitive-bootstrap.ts`,
- * `hooks/profile.ts` and `soul.ts` all create tier-0 rows without passing
- * through this tool — so the drop set is diffed against a baseline computed
+ * already be over the cap when this runs — `cognitive-bootstrap.ts` and
+ * `hooks/profile.ts` create tier-0 rows without passing through this tool —
+ * so the drop set is diffed against a baseline computed
  * WITHOUT the candidate. Skipping that diff means a single pre-existing
  * overflow makes every later write fail with a `would_evict` naming entries
  * that had already stopped loading, and tier 0 closes to writes permanently.
@@ -92,7 +93,31 @@ export function checkTier0Admission(
   candidate: CoreMemoryEntry,
   replacingId?: string,
 ): Tier0AdmissionResult {
-  const budgetChars = getTier0BudgetChars(calcBudgets(DEFAULT_CONTEXT_WINDOW));
+  // R4: the owner's rules are admitted against TIER0_ADMISSION_CAP (60K),
+  // below the 70K render ceiling, so every admitted rule is delivered. The
+  // legacy soul rows are not rules: they are never counted (and never compete
+  // with rules at render time either).
+  return checkTierAdmission(existing.filter((e) => !isSoulDirectiveRow(e)), candidate, getTier0AdmissionCap(), replacingId);
+}
+
+/** Tier-1 (session-pinned) admission against the tier-1 render budget. Until
+ *  2026-12 tier 1 had no write-time check, so an entry could be accepted and
+ *  then silently dropped at render time. `existing` = the tier-1 entries of
+ *  the session the candidate is pinned to. */
+export function checkTier1Admission(
+  existing: CoreMemoryEntry[],
+  candidate: CoreMemoryEntry,
+  replacingId?: string,
+): Tier0AdmissionResult {
+  return checkTierAdmission(existing, candidate, getTier1BudgetChars(), replacingId);
+}
+
+function checkTierAdmission(
+  existing: CoreMemoryEntry[],
+  candidate: CoreMemoryEntry,
+  budgetChars: number,
+  replacingId?: string,
+): Tier0AdmissionResult {
   const byPriorityDesc = (a: CoreMemoryEntry, b: CoreMemoryEntry) =>
     (b.priority ?? 50) - (a.priority ?? 50);
 
@@ -152,7 +177,9 @@ function tier0Refusal(
   candidate: CoreMemoryEntry,
   incumbents: CoreMemoryEntry[],
   subject: "this entry" | "this update",
+  tierLabel: "Tier 0" | "Tier 1" = "Tier 0",
 ) {
+  const tierLower = tierLabel === "Tier 0" ? "tier-0" : "tier-1";
   if (v.reason === "budget_full") {
     const weakest = [...incumbents]
       .sort((a, b) => (a.priority ?? 50) - (b.priority ?? 50))
@@ -161,7 +188,7 @@ function tier0Refusal(
       .join("; ");
     return {
       content: [{ type: "text" as const, text:
-        `Tier 0 budget full: ${v.usedChars}/${v.budgetChars} chars across ${incumbents.length} entries. ` +
+        `${tierLabel} budget full: ${v.usedChars}/${v.budgetChars} chars across ${incumbents.length} entries. ` +
         `${subject[0].toUpperCase()}${subject.slice(1)} (p${candidate.priority}, ${candidate.text.length} chars) ` +
         `does not fit. Shorten it, raise its priority, or deactivate one of the lowest-priority ` +
         `entries: ${weakest}.` + preExistingNote(v) }],
@@ -173,7 +200,7 @@ function tier0Refusal(
   return {
     content: [{ type: "text" as const, text:
       `Refused: ${subject} (p${candidate.priority}) would push ${n} lower-priority ` +
-      `entr${n === 1 ? "y" : "ies"} out of the tier-0 budget, and ${n === 1 ? "it" : "they"} would ` +
+      `entr${n === 1 ? "y" : "ies"} out of the ${tierLower} budget, and ${n === 1 ? "it" : "they"} would ` +
       `silently stop loading: ${list}. Deactivate ${n === 1 ? "it" : "them"} explicitly first, or ` +
       `lower this entry's priority.` + preExistingNote(v) }],
     details: { error: true, reason: "would_evict", evicted: v.evicted },
@@ -183,10 +210,11 @@ function tier0Refusal(
 const coreMemorySchema = Type.Object({
   action: Type.Union([
     Type.Literal("list"),
+    Type.Literal("get"),
     Type.Literal("add"),
     Type.Literal("update"),
     Type.Literal("deactivate"),
-  ], { description: "Action to perform on core memory." }),
+  ], { description: "Action to perform on core memory. `get` returns one entry's FULL text (list shows a preview)." }),
   tier: Type.Optional(Type.Number({ description: "Filter by tier (0=always loaded, 1=session-pinned). Default: list all." })),
   category: Type.Optional(Type.String({ description: "Category (identity/rules/tools/operations/general)." })),
   text: Type.Optional(Type.String({ description: "Text content for add/update actions." })),
@@ -203,10 +231,10 @@ export function createCoreMemoryToolDef(state: GlobalPluginState, session: Sessi
   return {
     name: "core_memory",
     label: "Core Memory",
-    description: "Manage always-loaded core directives (Tier 0) and session-pinned context (Tier 1). Tier 0 entries are present in EVERY turn — use for identity, rules, tool patterns. Tier 1 entries are pinned for the current session.",
+    description: "Manage always-loaded core directives (Tier 0) and session-pinned context (Tier 1). Tier 0 entries are injected VERBATIM (never truncated) into <active_directives> — use for identity, rules, tool patterns. Tier 1 entries are pinned for the current session. `list` previews entries with their sizes; `get` returns one entry's full text.",
     parameters: coreMemorySchema,
     execute: async (_toolCallId: string, params: {
-      action: "list" | "add" | "update" | "deactivate";
+      action: "list" | "get" | "add" | "update" | "deactivate";
       tier?: number; category?: string; text?: string;
       priority?: number; id?: string; session_id?: string;
     }) => {
@@ -214,6 +242,42 @@ export function createCoreMemoryToolDef(state: GlobalPluginState, session: Sessi
       if (!store.isAvailable()) {
         return { content: [{ type: "text" as const, text: "Database unavailable." }], details: null };
       }
+      // ── Input bounds (2026-12 audit) ──────────────────────────────────────
+      // This tool edits the text injected into every future prompt, and its
+      // arguments come from a model that may be acting on something it read.
+      //  - `id` must name a core_memory row. It used to be any record id: the
+      //    store then ran UPDATE <id> SET active=false / text=… on whatever
+      //    table it named (a memory, a skill, a pending_work row).
+      //  - tier is 0 or 1; priority is clamped to the documented 0–100.
+      //  - the `soul` category belongs to the soul pipeline alone.
+      //  - an empty session_id would create a tier-1 row matching EVERY session.
+      if (params.id !== undefined && !/^core_memory:[A-Za-z0-9_-]+$/.test(params.id)) {
+        return { content: [{ type: "text" as const, text: `Error: '${String(params.id).slice(0, 80)}' is not a core_memory id (expected core_memory:<id>).` }], details: { error: true, reason: "bad_id" } };
+      }
+      if (params.tier !== undefined && params.tier !== 0 && params.tier !== 1) {
+        return { content: [{ type: "text" as const, text: "Error: tier must be 0 or 1." }], details: { error: true, reason: "bad_tier" } };
+      }
+      if (params.priority !== undefined && typeof params.priority !== "number") {
+        params.priority = Number(params.priority); // a string "1000" must not skip the clamp
+      }
+      if (typeof params.category === "string") {
+        // Compare and store the category in one canonical spelling, so a
+        // zero-width or look-alike "soul" cannot pass as another word.
+        params.category = params.category.normalize("NFKC").replace(/[\u0000-\u001f\u00ad\u180e\u200b-\u200d\u2060\ufeff\[\]]/g, "").trim();
+      }
+      if (typeof params.priority === "number") {
+        params.priority = Number.isFinite(params.priority) ? Math.min(100, Math.max(0, params.priority)) : 50;
+      }
+      if (params.category !== undefined && /^\s*soul\s*$/i.test(params.category)) {
+        return { content: [{ type: "text" as const, text: "Error: the 'soul' category is written only by soul graduation/evolution, not through this tool." }], details: { error: true, reason: "reserved_category" } };
+      }
+      // 'persona' belonged to the legacy soul seeding: such rows are not
+      // counted as rules and stop rendering once the soul is migrated, so an
+      // owner rule filed under it would silently vanish. Refuse it up front.
+      if (params.category !== undefined && /^\s*persona\s*$/i.test(params.category)) {
+        return { content: [{ type: "text" as const, text: "Error: the 'persona' category is reserved for the soul pipeline; file this under identity, rules or general instead." }], details: { error: true, reason: "reserved_category" } };
+      }
+      if (params.session_id !== undefined && !String(params.session_id).trim()) params.session_id = undefined;
 
       try {
         switch (params.action) {
@@ -224,11 +288,35 @@ export function createCoreMemoryToolDef(state: GlobalPluginState, session: Sessi
             }
             const formatted = entries.map((e, i) => {
               const sid = e.session_id ? ` session:${e.session_id}` : "";
-              return `${i + 1}. [T${e.tier}/${e.category}/p${e.priority}${sid}] ${e.id}\n   ${e.text.slice(0, 120)}`;
+              // A preview, rendered like recalled text (renderStoredText): a
+              // seeded or legacy row's newline cannot start a forged entry
+              // line. `get` stays verbatim — it is what an update is made from.
+              return `${i + 1}. [T${e.tier}/${renderStoredText(String(e.category ?? ""))}/p${e.priority}${sid}] ${e.id} (${e.text.length} chars)\n   ${renderStoredText(e.text.slice(0, 120))}${e.text.length > 120 ? "…" : ""}`;
             }).join("\n\n");
+            const totalChars = entries.reduce((s, e) => s + e.text.length, 0);
             return {
-              content: [{ type: "text" as const, text: `${entries.length} core memory entries:\n\n${formatted}` }],
-              details: { count: entries.length },
+              content: [{ type: "text" as const, text: `${entries.length} core memory entries (${totalChars} chars total; previews truncated at 120 chars — use action=get with an id for the full text):\n\n${formatted}` }],
+              details: { count: entries.length, total_chars: totalChars },
+            };
+          }
+
+          case "get": {
+            // Full text of ONE entry. Until 2026-09-24 there was no tool path
+            // to read a directive in full: `list` previewed 120 chars and the
+            // injection truncated at 800, so a rule's specifics were unreachable
+            // from inside a turn.
+            if (!params.id) {
+              return { content: [{ type: "text" as const, text: "Error: 'id' is required for get action (e.g. core_memory:abc123)." }], details: null };
+            }
+            const all = await store.getAllCoreMemory();
+            const e = all.find((x) => String(x.id) === params.id);
+            if (!e) {
+              return { content: [{ type: "text" as const, text: `No active core memory entry with id ${params.id}.` }], details: { error: true, reason: "not_found" } };
+            }
+            const sid = e.session_id ? ` session:${e.session_id}` : "";
+            return {
+              content: [{ type: "text" as const, text: `[T${e.tier}/${e.category}/p${e.priority}${sid}] ${e.id} (${e.text.length} chars)\n\n${e.text}` }],
+              details: { id: String(e.id), tier: e.tier, category: e.category, priority: e.priority, chars: e.text.length },
             };
           }
 
@@ -261,7 +349,7 @@ export function createCoreMemoryToolDef(state: GlobalPluginState, session: Sessi
                 active: true,
               };
               const verdict = checkTier0Admission(existing, candidate);
-              if (!verdict.ok) return tier0Refusal(verdict, candidate, existing, "this entry");
+              if (!verdict.ok) return tier0Refusal(verdict, candidate, existing.filter((e) => !isSoulDirectiveRow(e)), "this entry");
               if (verdict.preExistingDropped.length) {
                 log.warn(`[core-memory] tier 0 is over budget: ${verdict.preExistingDropped.length} ` +
                   `entr${verdict.preExistingDropped.length === 1 ? "y" : "ies"} not loading ` +
@@ -270,9 +358,18 @@ export function createCoreMemoryToolDef(state: GlobalPluginState, session: Sessi
               log.warn(`[core-memory] tier-0 write: "${sanitized.slice(0, 120)}..." (session=${session.sessionId})`);
             }
             const sid = tier === 1 ? (params.session_id ?? session.sessionId) : undefined;
+            if (tier === 1) {
+              const existing1 = await store.getAllCoreMemory(1, sid);
+              const candidate1: CoreMemoryEntry = {
+                id: CANDIDATE_ID, text: sanitized, category: stripStructuralTags(params.category ?? "general"),
+                priority: params.priority ?? 50, tier: 1, active: true, ...(sid ? { session_id: sid } : {}),
+              };
+              const v1 = checkTier1Admission(existing1, candidate1);
+              if (!v1.ok) return tier0Refusal(v1, candidate1, existing1, "this entry", "Tier 1");
+            }
             const id = await store.createCoreMemory(
               sanitized,
-              params.category ?? "general",
+              stripStructuralTags(params.category ?? "general"),
               params.priority ?? 50,
               tier,
               sid,
@@ -329,9 +426,47 @@ export function createCoreMemoryToolDef(state: GlobalPluginState, session: Sessi
               const verdict = checkTier0Admission(tier0, candidate, current.id);
               if (!verdict.ok) {
                 return tier0Refusal(
-                  verdict, candidate, tier0.filter((e) => e.id !== current.id), "this update",
+                  verdict, candidate, tier0.filter((e) => e.id !== current.id && !isSoulDirectiveRow(e)), "this update",
                 );
               }
+            }
+            if (current && newTier === 1 && newText !== undefined) {
+              // The session the row is (or stays) pinned to.
+              const pinned = current.session_id || session.sessionId;
+              const tier1 = all.filter((e) => e.tier === 1 && (!e.session_id || e.session_id === pinned));
+              const candidate: CoreMemoryEntry = {
+                ...current,
+                text: newText,
+                category: params.category ?? current.category,
+                priority: params.priority ?? current.priority ?? 50,
+                tier: 1,
+              };
+              const verdict = checkTier1Admission(tier1, candidate, current.id);
+              if (!verdict.ok) {
+                return tier0Refusal(verdict, candidate, tier1.filter((e) => String(e.id) !== String(current.id)), "this update", "Tier 1");
+              }
+            }
+            if (!current) {
+              return { content: [{ type: "text" as const, text: `No active core memory entry with id ${params.id}.` }], details: { error: true, reason: "not_found" } };
+            }
+            if (/^soul$/i.test(String(current.category ?? "").trim())) {
+              // Soul rows are regenerated from the soul document; their text,
+              // tier and priority are not edited here (deactivate still works).
+              return { content: [{ type: "text" as const, text: "Soul entries are maintained by soul graduation/evolution and cannot be edited through core_memory. Deactivate is allowed." }], details: { error: true, reason: "reserved_category" } };
+            }
+            // Moving an entry INTO tier 0 is a tier-0 write: it counts against
+            // the same per-session cap as `add` (which it otherwise bypassed —
+            // add at tier 1, then update tier to 0).
+            const promoting = current.tier !== 0 && newTier === 0;
+            if (promoting) {
+              const used = tier0WritesPerSession.get(session.sessionId) ?? 0;
+              if (used >= TIER0_MAX_PER_SESSION) {
+                return {
+                  content: [{ type: "text" as const, text: `Tier 0 write limit reached (${TIER0_MAX_PER_SESSION}/session).` }],
+                  details: { error: true, reason: "session_rate_limit" },
+                };
+              }
+              tier0WritesPerSession.set(session.sessionId, used + 1);
             }
             const fields: Record<string, unknown> = {};
             if (params.text !== undefined) {
@@ -361,6 +496,7 @@ export function createCoreMemoryToolDef(state: GlobalPluginState, session: Sessi
             if (!params.id) {
               return { content: [{ type: "text" as const, text: "Error: 'id' is required for deactivate action." }], details: null };
             }
+            log.warn(`[core-memory] deactivate ${params.id} (session=${session.sessionId})`);
             await store.deleteCoreMemory(params.id);
             // Invalidate both tiers so removal is reflected next turn
             session.injectedSections.delete("tier0");

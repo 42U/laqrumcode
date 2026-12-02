@@ -28,7 +28,12 @@ export async function handleRecordFinding(state, session, args) {
     const findingType = String(args.finding_type ?? "").trim();
     const text = String(args.text ?? "").trim();
     const why = typeof args.why === "string" ? args.why.trim() : "";
-    const importance = typeof args.importance === "number" ? args.importance : undefined;
+    // Clamped to the documented 1–10 scale. Retrieval scores scale with
+    // importance, so an unbounded value (1000) made any memory the top hit in
+    // every project regardless of relevance.
+    const importance = typeof args.importance === "number" && Number.isFinite(args.importance)
+        ? Math.min(10, Math.max(1, args.importance))
+        : undefined;
     if (!findingType || !["decision", "correction", "preference", "fact"].includes(findingType)) {
         return {
             content: [{
@@ -60,6 +65,10 @@ export async function handleRecordFinding(state, session, args) {
         importance: importance ?? DEFAULT_IMPORTANCE[findingType],
         category: findingType,
         sessionId: session.sessionId,
+        // Finding F2: without this the row had no project_id, and retrieval's
+        // soft project filter lets NONE rows through — so every finding showed
+        // up in every project.
+        projectId: session.projectId || undefined,
     });
     return {
         content: [{

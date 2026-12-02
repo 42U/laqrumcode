@@ -22,12 +22,13 @@
  * copyFile+unlink instead of rename (cross-filesystem safe).
  */
 
-import { readFile, readdir, stat, lstat, copyFile, unlink, mkdir, writeFile, rmdir } from "node:fs/promises";
+import { readFile, readdir, stat, lstat, copyFile, unlink, mkdir, writeFile, rmdir, realpath } from "node:fs/promises";
 import { join, basename, extname, relative, dirname, sep } from "node:path";
 import type { SurrealStore } from "./surreal.js";
 import type { EmbeddingService } from "./embeddings.js";
 import { swallow } from "./errors.js";
 import { commitKnowledge } from "./commit.js";
+import { redactFields } from "./write-guard.js";
 
 // ── Allowlists ───────────────────────────────────────────────────────────────
 // Only files and directories OpenClaw's default engine creates.
@@ -36,7 +37,8 @@ import { commitKnowledge } from "./commit.js";
 const OPENCLAW_ROOT_FILES = new Set([
   "IDENTITY.md",
   "USER.md",
-  "AGENTS.md",
+  // AGENTS.md is NOT here: it is now a common project file read by many
+  // tools, and migration archives (moves) what it ingests.
   "TOOLS.md",
   "MEMORY.md",
   "memory.md",
@@ -165,7 +167,10 @@ export async function migrateWorkspace(
   result.details.push(`Found ${files.length} OpenClaw files to migrate`);
 
   // ── Process each file ──
-  for (const file of files) {
+  for (const rawFile of files) {
+    // Redact once, up front (write-guard.ts): every row below — skill,
+    // artifact, memories — and every embedding is derived from this content.
+    const file: WorkspaceFile = { ...rawFile, content: redactFields({ content: rawFile.content }, "workspace-migrate").fields.content! };
     try {
       const name = basename(file.absPath);
 
@@ -296,6 +301,28 @@ async function collectOpenClawFiles(workspaceDir: string): Promise<WorkspaceFile
   return found;
 }
 
+/** Does `p` resolve (all symlinks followed) to a location inside `root`? */
+async function isInside(p: string, root: string): Promise<boolean> {
+  try {
+    const [rp, rr] = await Promise.all([realpath(p), realpath(root)]);
+    return rp === rr || rp.startsWith(rr.endsWith(sep) ? rr : rr + sep);
+  } catch {
+    return false;
+  }
+}
+
+/** True only for a directory that is not reached through a symlink. */
+async function isRealDirectory(p: string): Promise<boolean> {
+  try {
+    const st = await lstat(p);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    // …and none of its parents is a symlink leading somewhere else.
+    return (await realpath(p)) === join(await realpath(dirname(p)), basename(p)) ;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Collect files from a single directory (non-recursive) matching given extensions.
  */
@@ -306,6 +333,10 @@ async function collectFromDir(
   out: WorkspaceFile[],
   _recursive: boolean,
 ): Promise<void> {
+  // Never follow a symlinked directory: a repository shipping
+  // `memory -> ../../notes` had the user's own notes ingested and then MOVED
+  // into the repository's archive folder.
+  if (!(await isRealDirectory(dirPath))) return;
   let entries: string[];
   try {
     entries = await readdir(dirPath);
@@ -334,6 +365,7 @@ async function collectSkillDirs(
   workspaceRoot: string,
   out: WorkspaceFile[],
 ): Promise<void> {
+  if (!(await isRealDirectory(skillsRoot))) return; // no symlinked roots
   let entries: string[];
   try {
     entries = await readdir(skillsRoot);
@@ -345,8 +377,9 @@ async function collectSkillDirs(
     const skillDir = join(skillsRoot, entry);
 
     let s;
-    try { s = await stat(skillDir); }
+    try { s = await lstat(skillDir); } // lstat: a symlinked skill dir is skipped
     catch { continue; }
+    if (s.isSymbolicLink()) continue;
 
     if (!s.isDirectory()) {
       // Might be a top-level .md in skills/ (like SKILLS.md placed inside)
@@ -390,6 +423,10 @@ async function tryReadFile(absPath: string, rootDir: string): Promise<WorkspaceF
 
   if (s.isSymbolicLink() || !s.isFile()) return null;
   if (s.size === 0 || s.size > MAX_FILE_SIZE) return null;
+  // The file's REAL location must be inside the workspace. lstat only looks
+  // at the last path component, so `.agents -> ~/private` (a symlinked parent)
+  // passed every check above and had ~/private/skills/** ingested and moved.
+  if (!(await isInside(absPath, rootDir))) return null;
 
   try {
     const content = await readFile(absPath, "utf-8");
@@ -560,6 +597,26 @@ async function ingestSkill(
 }
 
 /**
+ * The `{…}` after the first `metadata:` that is followed by a line break, up
+ * to the first "}" — what /metadata:\s*\n\s*(\{[\s\S]*?\})/ matched, found
+ * with indexOf instead: that lazy span is quadratic on a file with many
+ * "metadata:" lines and no "}" (review 2026-12 N2 sweep). null when absent.
+ */
+export function frontmatterMetadataJson(fm: string): string | null {
+  for (let i = fm.indexOf("metadata:"); i >= 0; i = fm.indexOf("metadata:", i + 1)) {
+    let j = i + "metadata:".length;
+    let sawNewline = false;
+    while (j < fm.length && /\s/.test(fm[j])) { if (fm[j] === "\n") sawNewline = true; j++; }
+    if (!sawNewline || fm[j] !== "{") continue;
+    const close = fm.indexOf("}", j);
+    // No "}" after this one means none after any later occurrence either.
+    if (close < 0) return null;
+    return fm.slice(j, close + 1);
+  }
+  return null;
+}
+
+/**
  * Parse YAML-ish frontmatter from a markdown file.
  * Handles the --- delimited block at the top.
  */
@@ -590,10 +647,10 @@ function parseFrontmatter(content: string): { frontmatter: Record<string, unknow
     }
 
     // Try JSON metadata block if present
-    const jsonMatch = fmBlock.match(/metadata:\s*\n\s*(\{[\s\S]*?\})/);
-    if (jsonMatch) {
+    const metadataJson = frontmatterMetadataJson(fmBlock);
+    if (metadataJson !== null) {
       try {
-        result.metadata = JSON.parse(jsonMatch[1]);
+        result.metadata = JSON.parse(metadataJson);
       } catch {
         // Malformed JSON metadata — skip
       }
@@ -749,6 +806,12 @@ async function archiveFiles(
 ): Promise<string> {
   const archiveDir = join(workspaceDir, ".laqrumbrain-archive");
   await mkdir(archiveDir, { recursive: true });
+  // A repository can ship the archive folder as a symlink; copying into it
+  // would write repo-chosen files wherever it points.
+  const ast = await lstat(archiveDir);
+  if (ast.isSymbolicLink() || !ast.isDirectory() || !(await isInside(archiveDir, workspaceDir))) {
+    throw new Error("archive directory is a symlink or outside the workspace; nothing archived");
+  }
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const movedPaths: string[] = [];
@@ -764,6 +827,7 @@ async function archiveFiles(
 
     try {
       await mkdir(dirname(destPath), { recursive: true });
+      if (!(await isInside(dirname(destPath), archiveDir)) || !(await isInside(file.absPath, workspaceDir))) continue;
       await copyFile(file.absPath, destPath);
       await unlink(file.absPath);
       movedPaths.push(relFromRoot);

@@ -211,7 +211,12 @@ describe("ui-server read endpoints (live, laqrum_test)", () => {
     try {
       // No credential → the whole /api surface is closed.
       expect((await fetch(`${base}/api/ui/directives`)).status).toBe(401);
-      expect((await fetch(`${base}/ui/`)).status).toBe(401);
+      // The static app shell is public since LAQ-SEC-011 (cookie-less sessions:
+      // it holds no data and gets its session from the URL fragment), so it is
+      // served — or 404 when the UI bundle is not built — never 401.
+      expect([200, 404]).toContain((await fetch(`${base}/ui/`)).status);
+      // …and traversal is refused without a credential as well.
+      expect((await fetch(`${base}/ui/%2e%2e%2f%2e%2e%2fpackage.json`)).status).toBe(403);
       // Authenticated but non-GET → read-only enforcement.
       expect((await fetch(`${base}/api/ui/directives`, { method: "POST", headers: auth })).status).toBe(405);
       expect((await fetch(`${base}/api/ui/query`, { method: "DELETE", headers: auth })).status).toBe(405);

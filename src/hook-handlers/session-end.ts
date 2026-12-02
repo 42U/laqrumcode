@@ -13,13 +13,16 @@
  * deferredCleanup running on a sibling SessionStart.
  */
 
+import { isIgnoredProject, loadPrivacyConfig, redactSecrets } from "../engine/redact.js";
 import type { GlobalPluginState } from "../engine/state.js";
 import type { HookResponse } from "../http-api.js";
 import { hasSoul, checkStageTransition } from "../engine/soul.js";
+import { ensureSoulConsolidationQueued } from "../engine/soul-v2.js";
 import { writeHandoffFileSync } from "../engine/handoff-file.js";
 import { swallow } from "../engine/errors.js";
 import { log } from "../engine/log.js";
 import { triggerDrainCheck } from "../daemon/auto-drain.js";
+import { DRAIN_MAX_DAILY_DEFAULT } from "../engine/work-queue.js";
 
 export async function handleSessionEnd(
   state: GlobalPluginState,
@@ -138,6 +141,8 @@ export async function handleSessionEnd(
     );
   }
 
+  // Soul work runs only in the opus soul lane (pending-work.ts), so its
+  // priority only orders it among soul items; 0 = served first there.
   const soulExists = await hasSoul(store).catch(() => false);
   const soulWorkType = soulExists ? "soul_evolve" : "soul_generate";
   if (!(await store.hasPendingWorkOfType(soulWorkType))) {
@@ -149,10 +154,16 @@ export async function handleSessionEnd(
           surreal_session_id: session.surrealSessionId,
           task_id: session.taskId,
           project_id: session.projectId,
-          priority: 9,
+          priority: 0,
         },
       }),
     );
+  }
+  // A staged soul entry waits on a consolidation; re-enqueue one if it is due
+  // and none is waiting (covers a failed item whose backoff has passed and an
+  // item lost to the 7-day purge). Not part of the claim accounting below.
+  if (soulExists) {
+    await ensureSoulConsolidationQueued(store).catch(e => swallow.warn("sessionEnd:soulConsolidate", e));
   }
 
   const results = await Promise.allSettled(queueOps);
@@ -187,14 +198,20 @@ export async function handleSessionEnd(
   // Write handoff file (sync, for crash safety). Only the claim-winner
   // writes the handoff — a losing sibling would just stomp identical data.
   try {
-    writeHandoffFileSync({
-      sessionId: session.sessionId,
-      timestamp: new Date().toISOString(),
-      userTurnCount: session.userTurnCount,
-      lastUserText: session.lastUserText.slice(0, 500),
-      lastAssistantText: session.lastAssistantText.slice(0, 500),
-      unextractedTokens: 0,
-    }, state.workspaceDir ?? process.cwd());
+    // Per project (keyed by the session's directory), never for a project the
+    // user listed in ignore_projects, and with the same secret redaction as
+    // stored turns — this text is shown to the next session in that project.
+    const privacy = loadPrivacyConfig();
+    if (session.cwd && !isIgnoredProject({ id: session.projectId, cwd: session.cwd }, privacy)) {
+      writeHandoffFileSync({
+        sessionId: session.sessionId,
+        timestamp: new Date().toISOString(),
+        userTurnCount: session.userTurnCount,
+        lastUserText: redactSecrets(session.lastUserText.slice(0, 500), privacy.redactPatterns),
+        lastAssistantText: redactSecrets(session.lastAssistantText.slice(0, 500), privacy.redactPatterns),
+        unextractedTokens: 0,
+      }, state.config.paths.cacheDir, session.cwd); // never a project dir — see writeHandoffFileSync
+    }
   } catch (e) {
     swallow.warn("sessionEnd:handoff", e);
   }
@@ -222,7 +239,9 @@ export async function handleSessionEnd(
       threshold: Number(process.env.LAQRUMCODE_AUTO_DRAIN_THRESHOLD ?? 5),
       intervalMs: 0,
       cacheDir: state.config.paths.cacheDir,
-      maxDaily: Number(process.env.LAQRUMCODE_AUTO_DRAIN_MAX_DAILY ?? 50),
+      // Used only when the daemon's scheduler is not armed (it otherwise
+      // supplies its own options); launches = items per day.
+      maxDaily: Number(process.env.LAQRUMCODE_AUTO_DRAIN_MAX_DAILY ?? DRAIN_MAX_DAILY_DEFAULT),
     },
     "session-end",
   );

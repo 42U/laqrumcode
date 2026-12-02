@@ -16,6 +16,10 @@
  * supersede or update directly for changes to an existing skill.
  */
 import type { GlobalPluginState, SessionState } from "../engine/state.js";
+/** Skill names are slash-command identifiers. Shared with the causal_graduate
+ *  commit (pending-work.ts validateGraduationResult), so a synthesized skill is
+ *  named by the same rule as a hand-made one. */
+export declare const SKILL_NAME_RE: RegExp;
 export declare function handleCreateSkill(state: GlobalPluginState, session: SessionState, args: Record<string, unknown>): Promise<{
     content: Array<{
         type: "text";

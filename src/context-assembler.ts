@@ -23,10 +23,25 @@ import { stripStructuralTags } from "./engine/sanitize.js";
  * Flow: classifyIntent → vectorSearch → graphExpand → WMR/ACAN scoring
  *       → dedup → budgetTrim → formatContextMessage → extract text
  */
+export interface AssembleOptions {
+  /** Include the system section (pillars, tier 0/1 directives,
+   *  <self_knowledge>). Default true. PostCompact passes false: its ONE hook
+   *  command is previewed past 10,000 chars, so the static sections go out in
+   *  full on the next prompt instead (post-compact.ts). */
+  systemSection?: boolean;
+  /** Offer the wakeup briefing when it is still owed. Default true. */
+  wakeup?: boolean;
+}
+
+/** Prompts after the first that may still carry a wakeup whose earlier
+ *  delivery was dropped (`_wakeupRetry`). Past this the briefing is stale. */
+const WAKEUP_RETRY_LAST_PROMPT = 3;
+
 export async function assembleContextString(
   state: GlobalPluginState,
   session: SessionState,
   userPrompt: string,
+  opts: AssembleOptions = {},
 ): Promise<string | undefined> {
   const { store, embeddings } = state;
 
@@ -81,8 +96,8 @@ export async function assembleContextString(
 
     const parts: string[] = [];
 
-    // System prompt section (pillars + tier 0 core directives)
-    if (result.systemPromptSection) {
+    // System prompt section (pillars, tier 0/1 directives, <self_knowledge>)
+    if (result.systemPromptSection && opts.systemSection !== false) {
       parts.push(result.systemPromptSection);
     }
 
@@ -101,8 +116,15 @@ export async function assembleContextString(
       }
     }
 
-    // Include wakeup briefing if available and this is the first turn
-    if (session.userTurnCount <= 1 && session._wakeupPromise) {
+    // The wakeup briefing, on the first prompt — but only when SessionStart
+    // did not already deliver it (one channel per session; see
+    // session-start.ts). It is the last part of the body, so on an
+    // over-capacity turn the part splitter drops it before any rule; the
+    // caller then leaves it undelivered (settleWakeupDelivery) and the next
+    // prompt carries it (`_wakeupRetry`).
+    const wakeupOwed = opts.wakeup !== false && session._wakeupPromise && !session._wakeupDelivered &&
+      (session.userTurnCount <= 1 || (session._wakeupRetry === true && session.promptSeq <= WAKEUP_RETRY_LAST_PROMPT));
+    if (wakeupOwed) {
       let wakeupTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         const wakeup = await Promise.race([
@@ -112,12 +134,20 @@ export async function assembleContextString(
           }),
         ]);
         // Sanitize: synthesizeWakeup interpolates verbatim previous-session
-        // turn text, handoff text and identity/soul fields, none of which are
+        // turn text, handoff text and identity fields, none of which are
         // sanitized at write time. Since v0.8.5 the injection wrapper no longer
         // strips structural tags from the assembled string (it was deleting
         // laqrumcode's own section tags), so every contributor to that string
         // has to sanitize its own content.
-        if (wakeup) parts.push(stripStructuralTags(wakeup));
+        if (wakeup) {
+          const clean = stripStructuralTags(wakeup);
+          parts.push(clean);
+          // Delivered only once the caller confirms the splitter kept it.
+          session._wakeupInContext = clean;
+        } else {
+          // Not ready within the wait: a later prompt may still carry it.
+          session._wakeupRetry = true;
+        }
       } catch { /* non-critical */ } finally {
         // Clear so a fast-resolving wakeupPromise doesn't leak a 2s pending
         // Timeout per first-turn context assembly.
@@ -271,7 +301,7 @@ export async function ingestTurn(
   // them, and downstream extractions inherit the redaction (concept/memory
   // extraction derives from this stored turn text).
   const privacy = loadPrivacyConfig();
-  if (isIgnoredProject(session.projectId, privacy)) return;
+  if (isIgnoredProject({ id: session.projectId, cwd: session.cwd }, privacy)) return;
   const redacted = redactSecrets(text, privacy.redactPatterns);
   if (redacted !== text) {
     log.warn(`[privacy] redacted secret(s) from a ${role} turn before storage`);
@@ -319,6 +349,10 @@ export async function ingestTurn(
       role,
       text,
       embedding,
+      // The single turn write site stamps the project (absent, never null, when
+      // unknown — NONE stays backfillable). archiveOldTurns copies the whole
+      // row, so turn_archive inherits it.
+      ...(session.projectId ? { project_id: session.projectId } : {}),
     });
 
     if (turnId) {

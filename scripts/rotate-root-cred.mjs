@@ -23,8 +23,9 @@ import { Surreal } from "surrealdb";
 import { readFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
+import { resolveScriptUrl } from "./surreal-cred.mjs";
 
-const URL = process.env.SURREAL_URL || "ws://localhost:8000/rpc";
+const URL = resolveScriptUrl(); // explicit SURREAL_URL, or the default only when its listener is ours/root's
 const OLD_USER = process.env.SURREAL_ADMIN_USER || "root";
 const OLD_PASS = process.env.SURREAL_ADMIN_PASS || "root";
 const ADMIN_CRED_PATH = homedir() + "/.laqrumcode/surreal-admin-cred.json";

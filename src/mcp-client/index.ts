@@ -33,11 +33,11 @@ import {
 
 import { IpcClient, IpcError } from "./ipc-client.js";
 import { ensureDaemon, resolveTransport } from "./daemon-spawn.js";
-import { MCP_TOOLS, MCP_TO_IPC_METHOD } from "../shared/tool-defs.js";
+import { MCP_TOOLS, MCP_TO_IPC_METHOD, toolsForSession, toolAllowedForSession, isDrainSession, DRAIN_SCOPE_REFUSAL } from "../shared/tool-defs.js";
 import { IpcErrorCode } from "../shared/ipc-types.js";
 import { log } from "../engine/log.js";
 
-const CLIENT_VERSION = "0.9.0";
+const CLIENT_VERSION = "0.9.1";
 
 let ipc: IpcClient | null = null;
 /** In-flight connect promise — concurrent callers share it so we never
@@ -285,6 +285,13 @@ const TOOL_TIMEOUT_MS: Record<string, number> = {
   supersede: 120_000,
 };
 
+/** The IPC params for one tool call. A drain relay says so: the daemon then
+ *  holds the session to the one work item it launched it for, and refuses it
+ *  outright if it did not launch it. */
+function toolEnvelope(args: Record<string, unknown>): { sessionId: string; args: Record<string, unknown>; drainSession?: true } {
+  return isDrainSession() ? { sessionId: SESSION_ID, args, drainSession: true } : { sessionId: SESSION_ID, args };
+}
+
 async function handleToolCall(
   toolName: string,
   args: Record<string, unknown>,
@@ -297,7 +304,7 @@ async function handleToolCall(
     const client = await getOrConnectIpc();
     const result = await client.call<{ content: Array<{ type: "text"; text: string }> }>(
       ipcMethod,
-      { sessionId: SESSION_ID, args },
+      toolEnvelope(args),
       TOOL_TIMEOUT_MS[toolName],
     );
     return result;
@@ -325,7 +332,7 @@ async function handleToolCall(
         const client = await getOrConnectIpc();
         const result = await client.call<{ content: Array<{ type: "text"; text: string }> }>(
           ipcMethod,
-          { sessionId: SESSION_ID, args },
+          toolEnvelope(args),
           TOOL_TIMEOUT_MS[toolName],
         );
         return result;
@@ -357,10 +364,16 @@ async function main(): Promise<void> {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: MCP_TOOLS,
+    // LAQ-SEC-015: a background extraction session is offered only the two
+    // tools its job needs (see shared/tool-defs.ts).
+    tools: toolsForSession(),
   }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
+    if (!toolAllowedForSession(name)) {
+      log.warn(`refused out-of-scope tool call in a drain session: ${name}`);
+      return { content: [{ type: "text" as const, text: DRAIN_SCOPE_REFUSAL }], isError: true };
+    }
     return handleToolCall(name, (args ?? {}) as Record<string, unknown>);
   });
 

@@ -4,7 +4,9 @@ import { swallow, isUniqueViolation, safeId, RECORD_ID_RE } from "./errors.js";
 import { log } from "./log.js";
 import { loadSchema } from "./schema-loader.js";
 import { parseDatetimeMs } from "./observability.js";
+import { MONOLOGUE_CATEGORIES } from "./daemon-types.js";
 import { registerSurrealSupervisorStore } from "./bootstrap.js";
+import { redactFields, redactForWrite, WriteGuardRefusal } from "./write-guard.js";
 /** SurrealDB transaction-conflict detector. Used to differentiate expected
  *  contention (silent retry/swallow) from real errors that should surface
  *  via swallow.warn. Structured-field check first (err.kind/err.name) before
@@ -75,6 +77,12 @@ function consolidateKeepOuter(outerImp, innerImp, outerSecondary, innerSecondary
     // Equal ids cannot occur (id != self is enforced in the dupe query), so this
     // is never a self-keep; the relation is antisymmetric and direction-stable.
     return outerId > innerId;
+}
+/** Consolidation Pass 4: skill rows that are never archived as a duplicate —
+ *  shipped seed rows and boot-reconcile forks of them (see seed-skills.ts and
+ *  maintenance.seedSkillsFromJson). Exported for the unit test. */
+export function isProtectedSkill(row) {
+    return row.source === "seed" || (typeof row.forked_from_seed === "string" && row.forked_from_seed.length > 0);
 }
 /** K21 — read-time mean for memory_utility_cache rows. The race-free writer
  *  stores commutative accumulators (util_sum, retrieval_count) instead of a
@@ -900,6 +908,11 @@ export class SurrealStore {
         const projectFilter = projectId
             ? ` AND (project_id IS NONE OR project_id = $pid OR scope = 'global')`
             : "";
+        // Monologue traces are model-written notes about ONE project's work, so
+        // they are strict-scoped: only this project's rows. Legacy rows (no
+        // project_id) are excluded, and an unscoped call gets none at all (fail
+        // closed). The slot stays in the batch (`RETURN []`) so result positions
+        // are stable.
         // Batch all 8 vector searches into a single round-trip (limits inlined — per-table)
         // HNSW KNN over-fetch (validated against the live DB: ~26x faster than the
         // full linear cosine scan — 18ms vs 474ms at 10K concepts — with recall@10
@@ -953,11 +966,13 @@ export class SurrealStore {
          FROM artifact WHERE ${vc(lim.artifact)}${projectFilter}
          ORDER BY score DESC LIMIT ${lim.artifact}`,
                 // COSINE_GUARD_OK: read-only vector retrieval batch (monologue + identity_chunk).
-                `SELECT id, content AS text, category AS source, 0.5 AS importance, 0 AS accessCount,
+                projectId
+                    ? `SELECT id, content AS text, category AS source, 0.5 AS importance, 0 AS accessCount,
                 timestamp, 'monologue' AS table,
                 vector::similarity::cosine(embedding, $vec) AS score${emb}
-         FROM monologue WHERE ${vc(lim.monologue)}
-         ORDER BY score DESC LIMIT ${lim.monologue}`,
+         FROM monologue WHERE ${vc(lim.monologue)} AND project_id = $pid
+         ORDER BY score DESC LIMIT ${lim.monologue}`
+                    : `RETURN []`,
                 `SELECT id, text, importance, 0 AS accessCount,
                 'identity_chunk' AS table,
                 vector::similarity::cosine(embedding, $vec) AS score${emb}
@@ -1104,12 +1119,57 @@ export class SurrealStore {
         const created = await this.queryFirst(`CREATE agent CONTENT { name: $name, model: $model } RETURN id`, { name, ...(model != null ? { model } : {}) });
         return String(created[0]?.id ?? "");
     }
-    async ensureProject(name) {
-        const rows = await this.queryFirst(`SELECT id FROM project WHERE name = $name LIMIT 1`, { name });
-        if (rows.length > 0)
-            return String(rows[0].id);
-        const created = await this.queryFirst(`CREATE project CONTENT { name: $name } RETURN id`, { name });
+    /**
+     * Resolve a project by its root identity (engine/project-identity.ts):
+     * `root_key` = sha256 of the normalised real path of the repo root, so two
+     * repos with the same directory name are different projects and a renamed
+     * checkout is not silently merged with another.
+     *
+     * Order: an existing row with this root_key; else CLAIM the oldest legacy
+     * row with the same display name and no root_key (keeps every edge and
+     * project_id that already points at it — the past same-name merge stays
+     * merged, later same-name repos get their own rows); else create a row.
+     * The claim is a conditional UPDATE on one record (`WHERE root_key IS
+     * NONE`), so two claimers cannot both take the same legacy row. root_key is
+     * indexed but NOT unique (an index build over existing rows must never be
+     * able to fail at boot); callers serialise per key in-process and lookups
+     * take the oldest row, so a lost race cannot split a project.
+     */
+    async ensureProjectByRoot(rootKey, rootPath, name) {
+        const findByKey = async () => {
+            const rows = await this.queryFirst(`SELECT id, created_at FROM project WHERE root_key = $rk ORDER BY created_at ASC LIMIT 1`, { rk: rootKey });
+            return rows[0]?.id ? String(rows[0].id) : "";
+        };
+        const existing = await findByKey();
+        if (existing)
+            return existing;
+        const legacy = await this.queryFirst(`SELECT id, created_at FROM project WHERE name = $name AND root_key IS NONE ORDER BY created_at ASC LIMIT 5`, { name });
+        for (const row of legacy) {
+            const id = String(row.id);
+            assertRecordId(id);
+            const claimed = await this.queryFirst(`UPDATE ${id} SET root_key = $rk, root_path = $rp WHERE root_key IS NONE RETURN id`, { rk: rootKey, rp: rootPath });
+            if (claimed.length > 0) {
+                // Every claim is logged: the match is by name only (oldest row,
+                // first resolver wins), so the log is how a wrong attachment — two
+                // repos with the same name — is found and undone.
+                log.info(`[project] claimed legacy project ${id} (name "${name}", no recorded path) for repo root "${name}" at ${rootPath}`);
+                return id;
+            }
+        }
+        // A concurrent resolver may have claimed or created the row meanwhile.
+        const raced = await findByKey();
+        if (raced)
+            return raced;
+        const created = await this.queryFirst(`CREATE project CONTENT { name: $name, root_key: $rk, root_path: $rp } RETURN id`, { name, rk: rootKey, rp: rootPath });
         return String(created[0]?.id ?? "");
+    }
+    /** Set a session row's project when it has none (lazy resolution for a
+     *  session that started without SessionStart). Never re-points a session. */
+    async stampSessionProject(surrealSessionId, projectId) {
+        if (!surrealSessionId || !projectId)
+            return;
+        assertRecordId(surrealSessionId);
+        await this.queryExec(`UPDATE ${surrealSessionId} SET project_id = $pid WHERE project_id IS NONE`, { pid: projectId });
     }
     async createTask(description, projectId) {
         // W2-23 (2026-06-10): omit absent keys instead of binding null. Stored
@@ -1384,19 +1444,28 @@ export class SurrealStore {
      * #7290 — the fresh/near-empty-index corpus-stats edge case). Per-table failures
      * (e.g. index not yet built on a fresh install) are swallowed, not fatal.
      */
-    async fulltextSearch(queryText, limits = {}) {
+    async fulltextSearch(queryText, limits = {}, 
+    /** Same soft project scope as vectorSearch: rows of this project, legacy
+     *  rows without a project, and (for knowledge tables) scope='global' rows.
+     *  Omit for the legacy cross-project search. Skills stay global. */
+    projectId) {
         const terms = extractFtsTerms(queryText);
         if (terms.length === 0)
             return [];
         const scoreSum = terms.map((_, i) => `search::score(${i + 1})`).join(" + ");
         const params = {};
         terms.forEach((t, i) => { params[`t${i}`] = t; });
+        if (projectId)
+            params.pid = projectId;
+        const knowledgeScope = projectId ? " AND (project_id IS NONE OR project_id = $pid OR scope = 'global')" : "";
+        const turnScope = projectId ? " AND (project_id IS NONE OR project_id = $pid)" : "";
         const TABLES = [
-            { table: "concept", field: "content", limit: limits.concept ?? 0, extra: "AND superseded_at IS NONE" },
-            { table: "turn", field: "text", limit: limits.turn ?? 0, extra: "AND pruned_at IS NONE" },
-            { table: "memory", field: "text", limit: limits.memory ?? 0, extra: "" },
-            { table: "artifact", field: "description", limit: limits.artifact ?? 0, extra: "" },
-            { table: "skill", field: "description", limit: limits.skill ?? 0, extra: "" },
+            { table: "concept", field: "content", limit: limits.concept ?? 0, extra: `AND superseded_at IS NONE${knowledgeScope}` },
+            { table: "turn", field: "text", limit: limits.turn ?? 0, extra: `AND pruned_at IS NONE${turnScope}` },
+            { table: "memory", field: "text", limit: limits.memory ?? 0, extra: knowledgeScope },
+            { table: "artifact", field: "description", limit: limits.artifact ?? 0, extra: knowledgeScope },
+            // Never a reconcile fork of a shipped skill (see skills.ts findRelevantSkills).
+            { table: "skill", field: "description", limit: limits.skill ?? 0, extra: "AND forked_from_seed IS NONE" },
         ];
         const out = [];
         for (const { table, field, limit, extra } of TABLES) {
@@ -1600,6 +1669,19 @@ export class SurrealStore {
     async upsertConcept(content, embedding, source, provenance, projectId, embeddingTarget) {
         if (!content?.trim())
             return { id: "", existed: false };
+        // Store backstop (write-guard.ts): a secret in the content or embed
+        // target is redacted here even if the caller skipped commitKnowledge, and
+        // the caller's vector — computed from the unredacted text — is dropped so
+        // the row is stored un-embedded and backfillConceptEmbeddings re-embeds
+        // it from the redacted target.
+        {
+            const g = redactFields({ content, embeddingTarget }, "upsertConcept");
+            if (g.changed) {
+                content = g.fields.content;
+                embeddingTarget = g.fields.embeddingTarget;
+                embedding = null;
+            }
+        }
         content = content.trim();
         // Two-stage dedup. Stage 1: candidate generation by embedding similarity.
         // K20 (batch-3 KNN rewrite): use the `concept_vec_idx` HNSW index via the
@@ -1801,6 +1883,21 @@ export class SurrealStore {
      *  re-edit of the same file (~5 duplicate edges + one wasted embed per
      *  Write/Edit before the fix). */
     async createArtifact(path, type, description, embedding, projectId) {
+        // Store backstop (write-guard.ts): redact; a vector computed from the
+        // unredacted text is dropped (backfillArtifactEmbeddings re-embeds).
+        // `path` is the UNIQUE identity key and is never rewritten — every
+        // secret-shaped path used to collapse into one placeholder row — so a
+        // secret-shaped path refuses the write (review 2026-12, finding 11).
+        if (typeof path === "string" && redactForWrite(path) !== path) {
+            throw new WriteGuardRefusal("artifact path holds secret-shaped text; identifiers are never rewritten, so the artifact was not stored");
+        }
+        {
+            const g = redactFields({ description }, "createArtifact");
+            if (g.changed) {
+                description = g.fields.description;
+                embedding = null;
+            }
+        }
         // Dedup by `path`: PostToolUse re-fires (duplicate-row bug class)
         // would otherwise produce duplicate artifact rows for the same file.
         // The schema has no session_id on artifact (artifacts are global by
@@ -1860,8 +1957,22 @@ export class SurrealStore {
             throw createErr;
         }
     }
-    async createMemory(text, embedding, importance, category, sessionId, projectId, embeddingTarget) {
+    async createMemory(text, embedding, importance, category, sessionId, projectId, embeddingTarget, 
+    /** Provenance tag stored in `source` (defaults to the category). Lets a
+     *  caller's writes be counted separately, e.g. supersede's session cap. */
+    sourceTag) {
         const source = category ?? "general";
+        // Store backstop (write-guard.ts): redact text and embed target; a vector
+        // computed from the unredacted text is dropped (backfillMemoryEmbeddings
+        // re-embeds from the redacted embedding_target ?? text).
+        {
+            const g = redactFields({ text, embeddingTarget }, "createMemory");
+            if (g.changed) {
+                text = g.fields.text;
+                embeddingTarget = g.fields.embeddingTarget;
+                embedding = null;
+            }
+        }
         // v0.7.93 append-only: was a cosine-≥0.92 dedup that silently DISCARDED
         // the incoming text and bumped the existing row's importance/access_count.
         // That's the family-2 silent-data-loss bug (text never persists).
@@ -1888,7 +1999,7 @@ export class SurrealStore {
                 return existingId;
             }
         }
-        const record = { text, importance, category: source, source };
+        const record = { text, importance, category: source, source: sourceTag || source };
         if (embedding?.length)
             record.embedding = embedding;
         if (sessionId)
@@ -1903,7 +2014,25 @@ export class SurrealStore {
         const rows = await this.queryFirst(`CREATE memory CONTENT $record RETURN id`, { record });
         return String(rows[0]?.id ?? "");
     }
-    async createMonologue(sessionId, category, content, embedding) {
+    async createMonologue(sessionId, category, content, embedding, 
+    /** The work item's project. Stored so the wake-up briefing and retrieval
+     *  only show a project its own traces. */
+    projectId) {
+        // Category allow-list (daemon-types MONOLOGUE_CATEGORIES): the writer
+        // already filters, this keeps any other caller from minting categories.
+        if (!MONOLOGUE_CATEGORIES.has(category)) {
+            swallow.warn("surreal:createMonologue", new Error(`monologue category "${String(category).slice(0, 40)}" is not allowed — not stored`));
+            return "";
+        }
+        // Store backstop (write-guard.ts): redact; a vector computed from the
+        // unredacted text is dropped (backfillMonologueEmbeddings re-embeds).
+        {
+            const g = redactFields({ content }, "createMonologue");
+            if (g.changed) {
+                content = g.fields.content;
+                embedding = null;
+            }
+        }
         // Exact-content dedup on write, mirroring createMemory above. The daemon
         // re-extracts a session's transcript on retries / re-runs, and a bare CREATE
         // would duplicate every monologue each time. Monologue feeds soul generation
@@ -1926,6 +2055,8 @@ export class SurrealStore {
         const record = { session_id: sessionId, category, content };
         if (embedding?.length)
             record.embedding = embedding;
+        if (projectId)
+            record.project_id = projectId;
         const rows = await this.queryFirst(`CREATE monologue CONTENT $record RETURN id`, { record });
         return String(rows[0]?.id ?? "");
     }
@@ -1963,6 +2094,8 @@ export class SurrealStore {
         }
     }
     async createCoreMemory(text, category, priority, tier, sessionId) {
+        // Store backstop (write-guard.ts). core_memory has no embedding.
+        text = redactFields({ text }, "createCoreMemory").fields.text;
         const record = { text, category, priority, tier, active: true };
         if (sessionId)
             record.session_id = sessionId;
@@ -1974,6 +2107,10 @@ export class SurrealStore {
     }
     async updateCoreMemory(id, fields) {
         assertRecordId(id);
+        // Store backstop (write-guard.ts).
+        if (typeof fields.text === "string") {
+            fields = { ...fields, text: redactFields({ text: fields.text }, "updateCoreMemory").fields.text };
+        }
         const ALLOWED_FIELDS = new Set(["text", "category", "priority", "tier", "active"]);
         const sets = [];
         const bindings = {};
@@ -1994,9 +2131,15 @@ export class SurrealStore {
         await this.queryExec(`UPDATE ${id} SET active = false, updated_at = time::now()`);
     }
     // ── Wakeup & lifecycle queries ─────────────────────────────────────────
-    async getLatestHandoff() {
+    /** Latest handoff note of ONE project. No project → null: handoff notes are
+     *  model-written summaries of a project's session, and an unscoped lookup
+     *  handed repo A's note to whichever repo started next. Legacy notes without
+     *  a project_id are therefore never shown again (not deleted). */
+    async getLatestHandoff(projectId) {
+        if (!projectId)
+            return null;
         try {
-            const rows = await this.queryFirst(`SELECT text, created_at FROM memory WHERE category = "handoff" ORDER BY created_at DESC LIMIT 1`);
+            const rows = await this.queryFirst(`SELECT text, created_at FROM memory WHERE category = "handoff" AND project_id = $pid ORDER BY created_at DESC LIMIT 1`, { pid: projectId });
             return rows[0] ?? null;
         }
         catch (e) {
@@ -2004,9 +2147,11 @@ export class SurrealStore {
             return null;
         }
     }
-    async countResolvedSinceHandoff(handoffCreatedAt) {
+    async countResolvedSinceHandoff(handoffCreatedAt, projectId) {
+        if (!projectId)
+            return 0;
         try {
-            const rows = await this.queryFirst(`SELECT count() AS count FROM memory WHERE status = 'resolved' AND resolved_at > $ts GROUP ALL`, { ts: handoffCreatedAt });
+            const rows = await this.queryFirst(`SELECT count() AS count FROM memory WHERE status = 'resolved' AND resolved_at > $ts AND project_id = $pid GROUP ALL`, { ts: handoffCreatedAt, pid: projectId });
             return rows[0]?.count ?? 0;
         }
         catch (e) {
@@ -2025,19 +2170,28 @@ export class SurrealStore {
             return [];
         }
     }
-    async getRecentMonologues(limit = 5) {
+    /** Recent monologue traces of ONE project. Legacy rows without a project_id
+     *  and calls without a project return nothing (fail closed). */
+    async getRecentMonologues(limit = 5, projectId) {
+        if (!projectId)
+            return [];
         try {
-            return await this.queryFirst(`SELECT category, content, timestamp FROM monologue ORDER BY timestamp DESC LIMIT $lim`, { lim: limit });
+            return await this.queryFirst(`SELECT category, content, timestamp FROM monologue WHERE project_id = $pid ORDER BY timestamp DESC LIMIT $lim`, { lim: limit, pid: projectId });
         }
         catch (e) {
             swallow.warn("surreal:getRecentMonologues", e);
             return [];
         }
     }
-    async getPreviousSessionTurns(currentSessionId, limit = 10) {
+    /** Last turns of the most recent OTHER session of the same project. Without
+     *  a project there is no "previous session" to show: picking the newest
+     *  session globally showed a new session in repo B the last turns of repo A. */
+    async getPreviousSessionTurns(currentSessionId, limit = 10, projectId) {
+        if (!projectId)
+            return [];
         try {
             let prevSessionQuery;
-            const bindings = { lim: limit };
+            const bindings = { lim: limit, pid: projectId };
             if (currentSessionId) {
                 // currentSessionId is the kc-session UUID (the hook payload's
                 // session_id) — NOT a session Thing. The previous form cast it with
@@ -2045,11 +2199,11 @@ export class SurrealStore {
                 // every call (swallowed below → []), silently killing prev-session
                 // context since introduction. Compare against kc_session_id instead;
                 // rows predating kc ids (NONE) stay eligible as "previous".
-                prevSessionQuery = `SELECT id, started_at FROM session WHERE kc_session_id IS NONE OR kc_session_id != $current ORDER BY started_at DESC LIMIT 1`;
+                prevSessionQuery = `SELECT id, started_at FROM session WHERE project_id = $pid AND (kc_session_id IS NONE OR kc_session_id != $current) ORDER BY started_at DESC LIMIT 1`;
                 bindings.current = currentSessionId;
             }
             else {
-                prevSessionQuery = `SELECT id, started_at FROM session ORDER BY started_at DESC LIMIT 1`;
+                prevSessionQuery = `SELECT id, started_at FROM session WHERE project_id = $pid ORDER BY started_at DESC LIMIT 1`;
             }
             const sessionRows = await this.queryFirst(prevSessionQuery, bindings);
             if (sessionRows.length === 0)
@@ -2508,7 +2662,7 @@ export class SurrealStore {
         }
     }
     /**
-     * Drop pending_work rows older than 7 days, regardless of status.
+     * Archive pending_work rows older than 7 days, whatever their status except "parked".
      *
      * The queue is consumer-pull (subagents call fetch_pending_work). Without
      * this purge, stale items from long-gone sessions accumulate and pollute
@@ -2526,8 +2680,15 @@ export class SurrealStore {
             // v0.7.95 append-only: was DELETE — now soft-archives stale pending_work
             // rows so historical queue activity stays auditable. Readers filter on
             // (active = true OR active IS NONE) so archived rows never claim CPU.
+            // Parked rows (retry bound reached) are exempt: they wait for an
+            // operator decision (scripts/unpark-work.mjs), and archiving them here
+            // would silently clear the memory_health warning that asks for one.
+            // Age is measured from requeued_at when an operator requeued the row
+            // (scripts/unpark-work.mjs): created_at of an item parked for a week
+            // would archive it right after the requeue, before any drain.
             const purged = await this.queryMulti(`LET $stale = (SELECT id FROM pending_work
-           WHERE created_at < time::now() - 7d
+           WHERE (requeued_at ?? created_at) < time::now() - 7d
+             AND status != "parked"
              AND (active = true OR active IS NONE));
          FOR $p IN $stale {
            UPDATE $p.id SET
@@ -2645,7 +2806,10 @@ export class SurrealStore {
             const cutoff = cutoffRows[0]?.ran_at;
             if (!cutoff)
                 return 0;
-            await this.queryExec(`DELETE maintenance_runs WHERE ran_at < $cutoff`, { cutoff });
+            // Pinned rows are state records, not history (the one-time stored-text
+            // rewrite keeps its cursor and completion marker in one): trimming one
+            // would make a one-time job run again.
+            await this.queryExec(`DELETE maintenance_runs WHERE ran_at < $cutoff AND pinned != true`, { cutoff });
             const afterRows = await this.queryFirst(`SELECT count() AS count FROM maintenance_runs GROUP ALL`);
             const n = count - (afterRows[0]?.count ?? count);
             await this.recordMaintenanceRun("purgeOldMaintenanceRuns", n, Date.now() - started);
@@ -3006,7 +3170,7 @@ export class SurrealStore {
             // blocks most at the source; this weekly pass sweeps the 0.80–0.85 band.
             // Soft-archive shape mirrors supersedeOldSkills (active=false +
             // superseded_by), so recall's (active=true OR IS NONE) gate hides losers.
-            const embSkills = await this.queryFirst(`SELECT id, name, success_count, embedding, created_at
+            const embSkills = await this.queryFirst(`SELECT id, name, success_count, embedding, created_at, source, forked_from_seed
          FROM skill
          WHERE embedding != NONE AND array::len(embedding) > 0
            AND (active = true OR active IS NONE)
@@ -3018,7 +3182,7 @@ export class SurrealStore {
                 // COSINE_GUARD_OK: read-only skill-dedup ranking — flat namespace (no category/name axis; Pass 4 exists to catch DIFFERENT-named near-dupes), so the >=0.80 threshold + per-row soft-archive keep-winner is the safety, mirroring Pass 1/Pass 3.
                 // K19: HNSW KNN over-fetch (skill_vec_idx) replaces the full linear
                 // cosine scan — flat namespace so the only post-filter is self + active.
-                const dupes = await this.queryFirst(`SELECT id, success_count,
+                const dupes = await this.queryFirst(`SELECT id, success_count, source, forked_from_seed,
                   vector::similarity::cosine(embedding, $vec) AS score
            FROM skill
            WHERE embedding <|48,96|> $vec
@@ -3034,7 +3198,17 @@ export class SurrealStore {
                     // Keep the more-proven skill (higher success_count); K9: on a tie the
                     // id tie-break makes the decision total + direction-independent so two
                     // opposite-direction scans can't mutually archive.
-                    const keepSk = consolidateKeepOuter(sk.success_count ?? 0, dupe.success_count ?? 0, 0, 0, String(sk.id), String(dupe.id));
+                    //
+                    // Shipped seed rows and reconcile forks are never the loser: a seed
+                    // is the canonical shipped procedure (two different seeds can be
+                    // this close — the backup-* family — and both must stay), and a fork
+                    // holds a hand-edited body moved aside by the boot reconcile. If
+                    // both sides are protected, keep both; if one is, it wins.
+                    const skProt = isProtectedSkill(sk);
+                    const dupeProt = isProtectedSkill(dupe);
+                    if (skProt && dupeProt)
+                        continue;
+                    const keepSk = skProt ? true : dupeProt ? false : consolidateKeepOuter(sk.success_count ?? 0, dupe.success_count ?? 0, 0, 0, String(sk.id), String(dupe.id));
                     const [keep, drop] = keepSk ? [sk.id, dupe.id] : [dupe.id, sk.id];
                     assertRecordId(String(keep));
                     assertRecordId(String(drop));

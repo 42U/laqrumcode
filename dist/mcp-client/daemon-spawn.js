@@ -145,7 +145,7 @@ function tryAcquireSpawnLock(lockPath) {
     // EEXIST in that window read "" → Number("")=0 → isPidAlive(0)=false (pid<=0)
     // → it stole the lock and spawned a second daemon concurrently.
     const openWithPid = () => {
-        const fd = openSync(lockPath, "wx", 0o644);
+        const fd = openSync(lockPath, "wx", 0o600);
         try {
             writeSync(fd, String(process.pid));
         }
@@ -259,36 +259,96 @@ function daemonCmdlineMatches(pid) {
         return false;
     }
 }
-/** Attempt a real RPC against the daemon over the resolved transport. A
- *  successful meta.health means the daemon is up AND past bootstrap enough to
- *  serve — works identically over UDS and TCP (same dispatcher, same wire
- *  format). In TCP mode this doubles as the readiness probe: a closed port
- *  rejects the connect fast. */
-async function pingDaemon(target, timeoutMs = 1500) {
-    const c = target.tcpPort !== undefined
+/** LAQ-SEC-010: thrown by ensureDaemon when the TCP endpoint is persistently
+ *  held by a process that fails daemon authentication. Distinct from "daemon
+ *  failed to become ready" so the user sees WHY and what to do, immediately,
+ *  instead of a five-minute readiness timeout. */
+export class DaemonUntrustedError extends Error {
+    code = -32007 /* IpcErrorCode.DAEMON_UNTRUSTED */;
+    constructor(message) {
+        super(message);
+        this.name = "DaemonUntrustedError";
+    }
+}
+/** How long a TCP endpoint may keep failing authentication before ensureDaemon
+ *  gives up on it. Covers the legitimate transients: a starting daemon that
+ *  has bound but not yet published its token, and a token file replaced by a
+ *  restart between our read and the challenge. */
+const UNTRUSTED_GRACE_MS = 10_000;
+/** Probe the daemon over the resolved transport.
+ *
+ *  UDS: a successful meta.health means the daemon is up — the socket's 0600
+ *  mode in our own home already says whose daemon it is.
+ *
+ *  TCP (LAQ-SEC-010): liveness is NOT enough. The port is derived from the OS
+ *  user, so any local process can be listening on it; a bare meta.health
+ *  "ok" used to get that process adopted as the daemon. The probe now runs
+ *  the same meta.challenge the handshake does and only reports "ok" when the
+ *  peer proves it holds this user's token. */
+export async function probeDaemon(target, timeoutMs = 1500) {
+    const tcp = target.tcpPort !== undefined;
+    const c = tcp
         ? new IpcClient({ socketPath: null, tcpHost: target.tcpHost, tcpPort: target.tcpPort, defaultTimeoutMs: timeoutMs })
         : new IpcClient({ socketPath: target.socketPath, defaultTimeoutMs: timeoutMs });
     try {
         await c.connect();
-        await c.call("meta.health", {}, timeoutMs);
-        c.close();
-        return true;
     }
     catch {
         c.close();
-        return false;
+        return { state: "down" };
+    }
+    try {
+        if (tcp) {
+            const verified = await c.challengeDaemon(undefined, timeoutMs);
+            // null = opt-in legacy daemon (no meta.challenge): fall back to liveness.
+            if (verified === null)
+                await c.call("meta.health", {}, timeoutMs);
+        }
+        else {
+            await c.call("meta.health", {}, timeoutMs);
+        }
+        return { state: "ok" };
+    }
+    catch (e) {
+        const err = e;
+        if (err?.code === -32007 /* IpcErrorCode.DAEMON_UNTRUSTED */)
+            return { state: "untrusted", reason: err.message };
+        return { state: "down" };
+    }
+    finally {
+        c.close();
     }
 }
-async function pollSocketReady(target, deadline, log) {
+async function pollSocketReady(target, deadline, log, untrustedGraceMs = UNTRUSTED_GRACE_MS) {
     const tcpMode = target.tcpPort !== undefined;
+    let untrustedSince = null;
+    let lastUntrustedAt = 0;
     while (Date.now() < deadline) {
         // UDS: gate on the socket file existing before paying for a connect
         // attempt (cheap existsSync vs an ECONNREFUSED round-trip). TCP: there is
         // no socket file (daemon binds a port), so skip the existsSync gate
         // entirely and let the connect attempt itself be the readiness signal.
         if (tcpMode || existsSync(target.socketPath)) {
-            if (await pingDaemon(target, 1500))
+            const probe = await probeDaemon(target, 1500);
+            if (probe.state === "ok")
                 return true;
+            if (probe.state === "untrusted") {
+                // Measured from the first untrusted answer of the current streak and
+                // NOT reset by a single intervening "down": a squatter that drops
+                // every other connection would otherwise keep the clock at zero and
+                // stretch this into the full readiness timeout.
+                // A streak also ENDS when no untrusted answer has been seen for a
+                // whole grace period: an early squatter that then went away must not
+                // be held against a daemon of ours that later shows up mid-start
+                // (bound, token not yet published) and would pass a moment later.
+                const now = Date.now();
+                if (untrustedSince === null || now - lastUntrustedAt > untrustedGraceMs)
+                    untrustedSince = now;
+                lastUntrustedAt = now;
+                if (now - untrustedSince >= untrustedGraceMs) {
+                    throw new DaemonUntrustedError(probe.reason);
+                }
+            }
         }
         await new Promise((r) => setTimeout(r, 500));
     }
@@ -323,6 +383,7 @@ export async function ensureDaemon(opts = {}) {
     const pidFile = join(cacheDir, "daemon.pid");
     const lockPath = join(cacheDir, "daemon.spawn.lock");
     const readyTimeoutMs = opts.readyTimeoutMs ?? 300_000; // 5 min cold first run
+    const untrustedGraceMs = opts.untrustedGraceMs ?? UNTRUSTED_GRACE_MS;
     // Resolve transport ONCE, symmetric with the daemon. In TCP mode every
     // readiness probe and the returned endpoint must use {tcpHost,tcpPort};
     // existsSync(socketPath) is meaningless there (no socket file exists).
@@ -338,10 +399,21 @@ export async function ensureDaemon(opts = {}) {
     const endpoint = (spawned) => tcpMode ? { socketPath, tcpHost, tcpPort, spawned } : { socketPath, spawned };
     // Fast path: daemon already reachable. UDS gates on the socket file first;
     // TCP just attempts the connect (no file to stat).
-    if ((tcpMode || existsSync(socketPath)) && (await pingDaemon(probe))) {
-        if (tcpMode)
-            log.info(`[daemon-spawn] reached existing daemon over TCP ${tcpHost}:${tcpPort}`);
-        return endpoint(false);
+    if (tcpMode || existsSync(socketPath)) {
+        const first = await probeDaemon(probe);
+        if (first.state === "ok") {
+            if (tcpMode)
+                log.info(`[daemon-spawn] reached existing daemon over TCP ${tcpHost}:${tcpPort} (authenticated)`);
+            return endpoint(false);
+        }
+        if (first.state === "untrusted") {
+            // LAQ-SEC-010: something holds our TCP port without proving it is our
+            // daemon. Do NOT adopt it. Fall through: a live daemon of ours that is
+            // mid-start will pass within the grace window inside pollSocketReady;
+            // a squatter makes that poll (or the post-spawn one) throw
+            // DaemonUntrustedError with the reason, well before readyTimeoutMs.
+            log.warn(`[daemon-spawn] TCP ${tcpHost}:${tcpPort} is in use but NOT authenticated as this user's daemon: ${first.reason}`);
+        }
     }
     // PID file probe with identity verification. If a live laqrumcode daemon
     // owns the singleton lock but isn't serving its socket yet (still
@@ -360,7 +432,7 @@ export async function ensureDaemon(opts = {}) {
             if (cmdline !== false) {
                 log.info(`[daemon-spawn] live laqrumcode daemon detected at pid=${marker.pid} v${marker.daemonVersion} — waiting for ${tcpMode ? `TCP ${tcpHost}:${tcpPort}` : "socket"} instead of spawning`);
                 const deadline = Date.now() + readyTimeoutMs;
-                const ok = await pollSocketReady(probe, deadline, log);
+                const ok = await pollSocketReady(probe, deadline, log, untrustedGraceMs);
                 if (ok)
                     return endpoint(false);
                 log.warn(`[daemon-spawn] daemon pid=${marker.pid} alive but ${tcpMode ? "TCP endpoint" : "socket"} never became ready — proceeding to spawn fresh`);
@@ -372,12 +444,13 @@ export async function ensureDaemon(opts = {}) {
     }
     // Acquire spawn lock; if held by another client racing us, wait for them
     // to finish (poll socket up to readyTimeoutMs).
-    await mkdir(cacheDir, { recursive: true });
+    // 0700 on create: the cache dir holds the hook-API token, logs and locks.
+    await mkdir(cacheDir, { recursive: true, mode: 0o700 });
     let lockFd = tryAcquireSpawnLock(lockPath);
     if (lockFd === null) {
         log.info(`[daemon-spawn] another client holds spawn lock — waiting for daemon ready`);
         const deadline = Date.now() + readyTimeoutMs;
-        const ok = await pollSocketReady(probe, deadline, log);
+        const ok = await pollSocketReady(probe, deadline, log, untrustedGraceMs);
         if (ok)
             return endpoint(false);
         // Lock holder died without spawning — remove stale lock and try again
@@ -424,12 +497,17 @@ export async function ensureDaemon(opts = {}) {
             detached: true,
             stdio: ["ignore", logFd, logFd],
             env: process.env,
+            // The daemon serves every session on the host for hours or days. It must
+            // not live in (and resolve relative paths against, and launch its drain
+            // subprocess in) the project directory of whichever session happened to
+            // start it.
+            cwd: DEFAULT_HOME,
         });
         child.unref();
         closeSync(logFd);
         log.info(`[daemon-spawn] daemon spawned pid=${child.pid} — waiting for ${tcpMode ? `TCP ${tcpHost}:${tcpPort}` : "ready"}`);
         const deadline = Date.now() + readyTimeoutMs;
-        const ok = await pollSocketReady(probe, deadline, log);
+        const ok = await pollSocketReady(probe, deadline, log, untrustedGraceMs);
         if (!ok) {
             throw new Error(`daemon failed to become ready within ${readyTimeoutMs}ms`);
         }

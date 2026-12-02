@@ -49,7 +49,9 @@ describe("commit-claim ownership guard (C1)", () => {
 
     await handleCommitWorkResults(state, sess, { work_id: "pending_work:abc", results: {} });
     expect(casSql).toContain('status = "committing"');
-    expect(casSql).toContain('WHERE status = "processing"');
+    // 2026-12 (rev-b finding 7): a session without a drain binding may only
+    // take a row no drain session holds (was: any "processing" row).
+    expect(casSql).toContain('WHERE (status = "processing" AND drain_session IS NONE)');
     expect(casSql).toContain("RETURN BEFORE");
   });
 

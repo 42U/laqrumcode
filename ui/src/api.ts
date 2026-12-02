@@ -1,12 +1,37 @@
 // Typed client for the daemon's read-only /api/ui/* endpoints (src/ui-server.ts).
-// Cookie auth is same-origin; a 401 means the session cookie is missing/expired.
+//
+// Auth: the launcher redirects the browser to /ui/#s=<session id>. The id is
+// kept in sessionStorage — scoped to this exact origin, port included — and
+// sent only as an explicit Authorization header on our own API calls. It is
+// deliberately NOT a cookie: cookies are host-scoped, so the browser would
+// attach one to every other service on 127.0.0.1. A 401 means the session is
+// missing or expired.
+
+const SESSION_KEY = "laqrumcode_ui_session";
+let memorySession: string | null = null; // fallback when sessionStorage is unavailable
+
+/** Move a session id out of the URL fragment into sessionStorage and scrub
+ *  it from the address bar / history entry. Call once, before first render. */
+export function adoptSessionFromHash(): void {
+  const m = /^#s=([0-9a-f]{64})$/.exec(location.hash);
+  if (!m) return;
+  memorySession = m[1];
+  try { sessionStorage.setItem(SESSION_KEY, m[1]); } catch { /* private mode etc. */ }
+  history.replaceState(null, "", location.pathname + "#/dashboard");
+}
+
+function currentSession(): string | null {
+  try { return sessionStorage.getItem(SESSION_KEY) ?? memorySession; } catch { return memorySession; }
+}
 
 export class UnauthorizedError extends Error {
   constructor() { super("unauthorized"); }
 }
 
 async function get<T>(path: string): Promise<T> {
-  const r = await fetch(path, { credentials: "same-origin" });
+  const session = currentSession();
+  if (!session) throw new UnauthorizedError();
+  const r = await fetch(path, { credentials: "omit", headers: { authorization: `Bearer ${session}` } });
   if (r.status === 401) throw new UnauthorizedError();
   if (!r.ok) throw new Error(`request failed: ${r.status}`);
   return (await r.json()) as T;

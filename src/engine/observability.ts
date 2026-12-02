@@ -603,8 +603,10 @@ async function queryOldestPending(
   store: SurrealStore,
   extraWhere: string,
 ): Promise<{ oldestMs: number | null; oldestRaw: string | null }> {
+  // Age as the 7-day purge measures it: from requeued_at when an operator
+  // requeued the row, else created_at.
   const rows = await store.queryFirst<{ created_at: unknown }>(
-    `SELECT created_at FROM pending_work
+    `SELECT (requeued_at ?? created_at) AS created_at FROM pending_work
      WHERE status = "pending" AND (active = true OR active IS NONE)${extraWhere ? " AND " + extraWhere : ""}
      ORDER BY created_at ASC LIMIT 1`,
   );
@@ -615,6 +617,35 @@ async function queryOldestPending(
   // Use String() so the evidence field always carries the human-readable
   // form even when our parser couldn't extract epoch ms.
   return { oldestMs, oldestRaw: String(r.created_at) };
+}
+
+/**
+ * What to do about a pending_work backlog. With auto-drain running, the
+ * daemon's own extractors process the queue (one fresh process per item) and
+ * the model should not drain it itself. Without it, the model drains — but
+ * ONE item per subagent: a subagent that loops over several items reads all
+ * of their untrusted transcripts in one context, which is what the
+ * one-item-per-process isolation exists to prevent. Until 2026-12 this said
+ * "call fetch_pending_work in a loop … until empty", even with auto-drain on.
+ */
+export function pendingWorkDrainSuggestion(autoDrainHandles: boolean): string {
+  if (autoDrainHandles) {
+    return "Auto-drain processes this queue in the background (one extractor process per item); do not drain it yourself. " +
+      "If it does not shrink, check memory_health for autoDrain errors and parked items.";
+  }
+  return "Auto-drain is not running here (LAQRUMCODE_AUTO_DRAIN=0, or no claude binary was found). Process ONE item per subagent: " +
+    "spawn a laqrumcode:memory-extractor subagent (background, opus) that calls fetch_pending_work to get its item (again with segment 2 " +
+    "through N when the item says it is delivered in N segments), then commit_work_results " +
+    "once with its work_id, then stops; spawn a new one for the next item. Never have one subagent work through several items.";
+}
+
+/** Lazily (the daemon module imports this one): whether auto-drain handles
+ *  the queue in this process. False if it cannot be determined. */
+async function autoDrainHandlesQueueSafe(): Promise<boolean> {
+  try {
+    const { autoDrainHandlesQueue } = await import("../daemon/auto-drain.js");
+    return autoDrainHandlesQueue();
+  } catch { return false; }
 }
 
 async function detectPendingWorkBuildup(store: SurrealStore): Promise<AnomalyFlag | null> {
@@ -639,7 +670,7 @@ async function detectPendingWorkBuildup(store: SurrealStore): Promise<AnomalyFla
     severity: "warn",
     message: `pending_work queue has ${c.n} items, oldest is ${ageStr} old`,
     evidence: `count=${c.n}, oldest=${oldestRaw ?? "unknown"}`,
-    suggestion: "Spawn a memory-extractor subagent to drain the queue (background, opus model)",
+    suggestion: pendingWorkDrainSuggestion(await autoDrainHandlesQueueSafe()),
   };
 }
 
@@ -655,14 +686,14 @@ async function detectPendingWorkAging(store: SurrealStore): Promise<AnomalyFlag 
   // `math::min(datetime)` returns Infinity in SurrealDB 3.x.
   const countRows = await store.queryFirst<{ n: number }>(
     `SELECT count() AS n FROM pending_work
-     WHERE status = "pending" AND (active = true OR active IS NONE) AND created_at < time::now() - 5d GROUP ALL`,
+     WHERE status = "pending" AND (active = true OR active IS NONE) AND (requeued_at ?? created_at) < time::now() - 5d GROUP ALL`,
   );
   const c = (countRows as { n: number }[])[0];
   if (!c || c.n === 0) return null;
 
   const { oldestMs, oldestRaw } = await queryOldestPending(
     store,
-    "created_at < time::now() - 5d",
+    "(requeued_at ?? created_at) < time::now() - 5d",
   );
   const ageMs = oldestMs != null ? Date.now() - oldestMs : null;
   const ageStr = formatAge(ageMs, "days");
@@ -676,7 +707,7 @@ async function detectPendingWorkAging(store: SurrealStore): Promise<AnomalyFlag 
     severity: "warn",
     message: `${c.n} pending_work item${c.n === 1 ? "" : "s"} aging — oldest is ${ageStr}, will purge in ${daysToPurgeStr} if not processed`,
     evidence: `count=${c.n}, oldest=${oldestRaw ?? "unknown"}`,
-    suggestion: "Drain the queue NOW before the 7-day purge runs. Spawn a memory-extractor subagent (background, opus model) — call fetch_pending_work in a loop and commit_work_results until empty.",
+    suggestion: "Items are purged after 7 days. " + pendingWorkDrainSuggestion(await autoDrainHandlesQueueSafe()),
   };
 }
 

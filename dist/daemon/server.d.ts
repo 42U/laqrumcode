@@ -33,6 +33,15 @@ export interface HandlerContext {
      *  allowed) when the daemon runs without handshake auth (UDS-only / no
      *  token), since the Unix socket's 0600 perms already isolate OS users. */
     markAuthed(): void;
+    /** True when the calling socket may invoke non-meta methods: it completed
+     *  the handshake, or the daemon runs without handshake auth (UDS-only).
+     *  Lets a pre-auth-reachable handler (meta.health) withhold detail from a
+     *  caller that has not proven who it is. */
+    isAuthed(): boolean;
+    /** Stable identity object for the calling connection (the socket). Handlers
+     *  use it as a WeakMap key for per-connection state — e.g. the pending
+     *  meta.challenge nonces that the following meta.handshake must answer. */
+    readonly conn: object;
 }
 /** Handler signature — every IPC method registers one of these. The dispatcher
  *  calls it with the parsed `params` object (already validated as JSON-RPC
@@ -101,7 +110,7 @@ export interface DaemonServerOpts {
      *  laqrumcode daemon. Daemon main passes the current per-user token-file
      *  contents (readDaemonToken). Optional — null/undefined means "probe
      *  unauthenticated", which is sufficient to classify the occupant. */
-    probeToken?: string | null;
+    probeToken?: string | null | (() => string | null);
     /** E10: how long the EADDRINUSE occupant probe waits for a meta.health reply
      *  before giving up and classifying the occupant as foreign/unresponsive.
      *  Small by design — a live local laqrumcode daemon answers meta.health in
@@ -154,6 +163,11 @@ export declare class DaemonServer {
     private supersedeGraceTimer;
     private idleTimer;
     private idleSince;
+    /** Activity holds (holdActivity): while any is held, the daemon is not
+     *  idle even with zero clients — e.g. an auto-drain batch waiting on its
+     *  extractor, whose relay is connected only for part of the run. */
+    private activityHolds;
+    private nextHoldId;
     /** Periodic phantom-client reaper. Agent E flagged that pruneDeadClients
      *  previously ran ONLY from read paths (getStats, armIdleTimer, etc.) — so
      *  on an idle daemon with no reads firing, a phantom map entry can persist
@@ -213,6 +227,13 @@ export declare class DaemonServer {
      *  close() can clear them (unref'd so they never keep the loop alive). One per
      *  server that paused. */
     private acceptResumeTimers;
+    /** LAQ-SEC-012: how long a socket may stay connected WITHOUT completing the
+     *  handshake when handshake auth is required (TCP transport). Every real
+     *  client handshakes immediately after connect; a socket that never does is
+     *  either a liveness probe that forgot to close or a local user holding
+     *  connection slots (maxConnections) open to starve real sessions. Override
+     *  via LAQRUMCODE_DAEMON_AUTH_DEADLINE_MS (0 disables). */
+    private readonly authDeadlineMs;
     constructor(opts: DaemonServerOpts);
     /** M2(b): current in-flight non-meta RPC count for a socket (0 if none). */
     private inFlightForSocket;
@@ -288,6 +309,17 @@ export declare class DaemonServer {
     /** Start (or restart) the idle reaper. No-op if idleTimeoutMs is unset/0
      *  or a timer is already armed. */
     private armIdleTimer;
+    /**
+     * Keep the daemon from exiting for lack of clients while background work it
+     * owns is in progress. Cancels a pending idle reap and blocks the idle
+     * reaper and the graceful supersede exit (both "last client gone" paths)
+     * until every hold is released; the release re-runs those checks. The E8
+     * supersede deadline still applies — it is the upper bound for a daemon
+     * that is never idle. Returns an idempotent release function.
+     */
+    holdActivity(reason: string): () => void;
+    /** Reasons of the activity holds currently in place (for stats/tests). */
+    activeHolds(): string[];
     /** Cancel the idle timer (a client just connected, or daemon is shutting
      *  down). Safe to call repeatedly. */
     private disarmIdleTimer;

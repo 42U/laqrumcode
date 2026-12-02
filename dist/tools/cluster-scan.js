@@ -14,7 +14,7 @@
  * Wraps the existing vectorSearch primitive; does no new retrieval, just
  * re-shapes the output.
  */
-import { swallow, safeId } from "../engine/errors.js";
+import { swallow, safeId, RECORD_ID_RE } from "../engine/errors.js";
 import { clamp } from "../engine/math.js";
 import { stripStructuralTags } from "../engine/sanitize.js";
 async function fetchNeighborConcepts(state, resultIds) {
@@ -45,6 +45,9 @@ async function fetchNeighborConcepts(state, resultIds) {
     // list was empty. Concepts had no neighbors at all because the query
     // only looked outward via edges that don't originate from concepts.
     for (const rid of resultIds) {
+        // Interpolated below: only ever a plain `table:key` record id.
+        if (!RECORD_ID_RE.test(rid))
+            continue;
         try {
             const rows = await state.store.queryFirst(`SELECT array::distinct(array::flatten([
            ->mentions->concept,

@@ -21,6 +21,7 @@ import type { GlobalPluginState } from "../engine/state.js";
 import type { HookResponse } from "../http-api.js";
 import { swallow, isUniqueViolation } from "../engine/errors.js";
 import { log } from "../engine/log.js";
+import { redactForWrite } from "../engine/write-guard.js";
 
 /**
  * SurrealDB UNIQUE-index violation detection — see isUniqueViolation in
@@ -162,7 +163,7 @@ export async function handleSubagentStop(
            result_summary = $result`,
         {
           outcome,
-          result: resultText.slice(0, 500),
+          result: redactForWrite(resultText.slice(0, 500)),
         },
       );
       // UPDATE landed — now it's safe to drop the stash entry. A second
@@ -206,7 +207,7 @@ export async function handleSubagentStop(
                 parent_session_id: sessionId,
                 agent_type: agentType || "unknown",
                 outcome,
-                result_summary: resultText.slice(0, 500),
+                result_summary: redactForWrite(resultText.slice(0, 500)), // model output: same redaction as every other stored text
                 description: "orphan stop (no matching spawn)",
                 correlation_key: corrKey,
                 // W2-21 (2026-06-10): schema contract (schema.surql:779-787) —

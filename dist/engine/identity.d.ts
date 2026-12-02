@@ -6,7 +6,7 @@ import type { EmbeddingService } from "./embeddings.js";
  * Pre-0.4.0 installs had no identity_version field on their chunks,
  * so the absence-of-field query doubles as the upgrade detector.
  */
-export declare const IDENTITY_VERSION = "0.4.1";
+export declare const IDENTITY_VERSION = "0.4.2";
 export declare function seedIdentity(store: SurrealStore, embeddings: EmbeddingService): Promise<number>;
 /**
  * Version tag for user-identity chunks. The compound UNIQUE on identity_chunk

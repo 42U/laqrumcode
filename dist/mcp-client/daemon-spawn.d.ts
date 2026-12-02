@@ -11,6 +11,7 @@
  * Uses a file lock at `<cacheDir>/daemon.lock` to prevent concurrent spawns
  * when multiple Claude Code sessions race on first daemon start.
  */
+import { IpcErrorCode } from "../shared/ipc-types.js";
 export interface DaemonSpawnOpts {
     socketPath?: string;
     cacheDir?: string;
@@ -19,6 +20,10 @@ export interface DaemonSpawnOpts {
     /** Max time to wait for daemon to respond to meta.handshake. Cold first run
      *  takes 3-5 min for downloads; subsequent runs are <5s. */
     readyTimeoutMs?: number;
+    /** How long the TCP endpoint may keep failing daemon authentication before
+     *  ensureDaemon throws DaemonUntrustedError. Default UNTRUSTED_GRACE_MS;
+     *  tests shorten it. */
+    untrustedGraceMs?: number;
     log?: {
         info: (m: string) => void;
         warn: (m: string) => void;
@@ -96,8 +101,52 @@ export declare function resolveDaemonTokenPath(home?: string): string;
  *  (e.g. daemon not yet up, or — the breach case — a different OS user's file we
  *  have no permission to read). Trimmed; empty content is treated as null. */
 export declare function readDaemonToken(home?: string): string | null;
+/** Probe target — either a Unix socket path or a TCP loopback endpoint.
+ *  `spawned` is irrelevant here so we use a narrower shape than DaemonEndpoint. */
+type ProbeTarget = {
+    socketPath: string;
+    tcpHost?: undefined;
+    tcpPort?: undefined;
+} | {
+    socketPath: string;
+    tcpHost: string;
+    tcpPort: number;
+};
+/** Outcome of one readiness probe.
+ *   ok        — a daemon we may use answered (TCP: it proved it holds our token).
+ *   down      — nothing usable is listening (connect refused / no reply in time).
+ *   untrusted — something IS listening on our TCP port but could not prove it
+ *               is this user's daemon. `reason` carries the client's message. */
+export type DaemonProbe = {
+    state: "ok";
+} | {
+    state: "down";
+} | {
+    state: "untrusted";
+    reason: string;
+};
+/** LAQ-SEC-010: thrown by ensureDaemon when the TCP endpoint is persistently
+ *  held by a process that fails daemon authentication. Distinct from "daemon
+ *  failed to become ready" so the user sees WHY and what to do, immediately,
+ *  instead of a five-minute readiness timeout. */
+export declare class DaemonUntrustedError extends Error {
+    readonly code = IpcErrorCode.DAEMON_UNTRUSTED;
+    constructor(message: string);
+}
+/** Probe the daemon over the resolved transport.
+ *
+ *  UDS: a successful meta.health means the daemon is up — the socket's 0600
+ *  mode in our own home already says whose daemon it is.
+ *
+ *  TCP (LAQ-SEC-010): liveness is NOT enough. The port is derived from the OS
+ *  user, so any local process can be listening on it; a bare meta.health
+ *  "ok" used to get that process adopted as the daemon. The probe now runs
+ *  the same meta.challenge the handshake does and only reports "ok" when the
+ *  peer proves it holds this user's token. */
+export declare function probeDaemon(target: ProbeTarget, timeoutMs?: number): Promise<DaemonProbe>;
 /** Get a daemon endpoint — either the existing one if alive, or spawn a new
  *  one. Transport-aware: returns a TCP endpoint {tcpHost,tcpPort} on Windows
  *  or under LAQRUMCODE_DAEMON_TRANSPORT=tcp (matching the daemon's own bind
  *  decision), else a Unix-socket endpoint. */
 export declare function ensureDaemon(opts?: DaemonSpawnOpts): Promise<DaemonEndpoint>;
+export {};

@@ -41,7 +41,9 @@ import { readFileSync } from "node:fs";
 const schemaSrc = readFileSync(new URL("../src/engine/schema.surql", import.meta.url), "utf8");
 const surrealSrc = readFileSync(new URL("../src/engine/surreal.ts", import.meta.url), "utf8");
 
-const FULL_ENUM = ["pending", "processing", "committing", "completed", "failed"];
+// 6b (retry bound) added 'parked': an item set aside after MAX_WORK_ATTEMPTS
+// must survive a schema re-apply, not be normalized to 'failed'.
+const FULL_ENUM = ["pending", "processing", "committing", "completed", "failed", "parked"];
 
 // ── Locators over the schema text ────────────────────────────────────────────
 
@@ -113,7 +115,7 @@ describe("SCHEMA-UPGRADE-WEDGE (a): pending_work.status in-band normalize", () =
     ).not.toBeNull();
   });
 
-  it("normalizes against the FULL five-value enum — a legacy 'queued' row is rewritten, a valid 'committing' row is NOT", () => {
+  it("normalizes against the FULL six-value enum — a legacy 'queued' row is rewritten, a valid 'committing' row is NOT", () => {
     const enumSet = normalizeEnum(schemaSrc);
     // Must match the live ASSERT enum exactly, including the transient
     // 'committing' (a real in-flight status — normalizing it to 'failed' would
@@ -138,6 +140,7 @@ describe("SCHEMA-UPGRADE-WEDGE (a): pending_work.status in-band normalize", () =
     expect(wouldRewrite("committing"), "a valid in-flight 'committing' row must be PRESERVED").toBe(false);
     expect(wouldRewrite("pending"), "a valid 'pending' row must be PRESERVED").toBe(false);
     expect(wouldRewrite("completed"), "a valid 'completed' row must be PRESERVED").toBe(false);
+    expect(wouldRewrite("parked"), "a parked row must be PRESERVED (it is kept for the operator)").toBe(false);
   });
 
   it("rewrites to a TERMINAL benign bucket ('failed'), never deletes the row (C2: data-preserving)", () => {

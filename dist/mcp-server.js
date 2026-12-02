@@ -12,16 +12,21 @@
  */
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { DRAIN_SESSION_TOOL_NAMES, DRAIN_SCOPE_REFUSAL, isDrainSession, toolAllowedForSession } from "./shared/tool-defs.js";
+import { checkDrainToolAccess } from "./engine/drain-registry.js";
+import { runGuardedTool } from "./engine/write-guard.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, } from "@modelcontextprotocol/sdk/types.js";
 import { parsePluginConfig } from "./engine/config.js";
 import { bootstrap, resolvePluginDir, shutdownManagedSurreal } from "./engine/bootstrap.js";
 import { SurrealStore } from "./engine/surreal.js";
 import { EmbeddingService } from "./engine/embeddings.js";
 import { GlobalPluginState } from "./engine/state.js";
+import { ensureSessionProject } from "./engine/project-identity.js";
 import { startHttpApi, stopHttpApi, registerHookHandler } from "./http-api.js";
-import { handleSessionStart } from "./hook-handlers/session-start.js";
+import { handleSessionStart, makeSessionStartPartHandler } from "./hook-handlers/session-start.js";
+import { EXTRA_PARTS } from "./engine/hook-parts.js";
 import { handleSessionEnd } from "./hook-handlers/session-end.js";
-import { handleUserPromptSubmit } from "./hook-handlers/user-prompt-submit.js";
+import { handleUserPromptSubmit, makeUserPromptPartHandler } from "./hook-handlers/user-prompt-submit.js";
 import { handlePreToolUse } from "./hook-handlers/pre-tool-use.js";
 import { handlePostToolUse } from "./hook-handlers/post-tool-use.js";
 import { handleStop } from "./hook-handlers/stop.js";
@@ -126,10 +131,16 @@ const TOOLS = [
     },
     {
         name: "fetch_pending_work",
-        description: "Claim the next pending background work item for processing. Returns instructions and data for extraction, reflection, skill, or soul work. Call repeatedly until it returns empty.",
+        description: "Claim the next pending background work item for processing. Returns instructions and data for extraction, reflection, skill, or soul work. One item per subagent: fetch your item, commit it once, then stop. A large item is delivered in N segments: the result then says \"segment 1 of N\"; call this tool again with {\"segment\": 2} .. {\"segment\": N} to get the rest of that SAME item, and commit only after reading all N.",
         inputSchema: {
             type: "object",
-            properties: {},
+            properties: {
+                segment: {
+                    type: "integer",
+                    minimum: 1,
+                    description: "Only when a previous result said the item is delivered in N segments: the segment (2..N) of that same item to return. Omit it to fetch your item.",
+                },
+            },
         },
     },
     {
@@ -146,7 +157,7 @@ const TOOLS = [
     },
     {
         name: "create_knowledge_gems",
-        description: "Direct-write structured knowledge from an external source (PDF, article, doc) into the memory graph. Each gem becomes a concept; a source artifact is created and linked to every gem via 'derived_from'; cross-link edges between gems are created from the 'links' array. Use for foreground extraction tasks where there is no session transcript for the daemon to chew on.",
+        description: "Direct-write structured knowledge from an external source (PDF, article, doc) into the memory graph. Each gem becomes a concept; a source artifact is created and linked to every gem via 'derived_from'; cross-link edges between gems are created from the 'links' array. Use for foreground extraction tasks where there is no session transcript for the daemon to chew on. Limits (an over-limit call writes nothing): 50 gems per call, 500 per session, gem content 2000 chars, gem name 120 chars, 200 links, source 500 chars.",
         inputSchema: {
             type: "object",
             properties: {
@@ -249,7 +260,7 @@ const TOOLS = [
     },
     {
         name: "supersede",
-        description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory and creates supersedes edges to the concept(s) that matched the old belief, decaying their stability so they lose priority in recall. Use when you KNOW a prior belief is wrong.",
+        description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory and creates supersedes edges to the concept(s) that matched the old belief, decaying their stability so they lose priority in recall. Use when you KNOW a prior belief is wrong. Only items of the current project are superseded (unscoped legacy items only on an exact old_text match), at most 3 per call; old_text/new_text up to 2000 chars; 20 calls per session.",
         inputSchema: {
             type: "object",
             properties: {
@@ -279,7 +290,7 @@ const TOOLS = [
         inputSchema: {
             type: "object",
             properties: {
-                name: { type: "string", description: "Kebab-case skill name (matches the slash command, e.g. 'laqrumcode-release')" },
+                name: { type: "string", description: "Kebab-case skill name: lowercase letters, digits, hyphens; 2-64 chars (matches the slash command, e.g. 'my-release-checklist'). Names of skills shipped with laqrumcode are reserved." },
                 description: { type: "string", description: "One-line summary used for slash-command suggestion and embedding target. Be specific about when to invoke." },
                 body: { type: "string", description: "Full markdown body of the skill (procedural instructions, steps, examples). Min 20 chars." },
                 preconditions: { type: "string", description: "Optional structured preconditions text." },
@@ -291,7 +302,7 @@ const TOOLS = [
     },
     {
         name: "get_skill_body",
-        description: "Fetch the full body markdown of a skill by name. Called from a 5-line SKILL.md stub to load real instructions, or from any agent that needs procedural detail of a known skill. Returns frontmatter (name + description) followed by the body.",
+        description: "Fetch the full body markdown of a skill by name. Called from a 5-line SKILL.md stub to load real instructions, or from any agent that needs procedural detail of a known skill. Returns frontmatter (name + description) followed by the body. Skills shipped with laqrumcode are served from the plugin's own files.",
         inputSchema: {
             type: "object",
             properties: {
@@ -302,7 +313,7 @@ const TOOLS = [
     },
     {
         name: "update_skill",
-        description: "Revise an EXISTING skill in the laqrumcode DB (counterpart to create_skill, which rejects name collisions). Patches the provided fields on the skill matched by `name` and RE-EMBEDS so recall(scope=\"skills\") reflects the new content — a raw SurrealQL UPDATE would leave the old embedding stale. `name` identifies the skill and is not changed; provide at least one mutable field.",
+        description: "Revise an EXISTING skill in the laqrumcode DB (counterpart to create_skill, which rejects name collisions). Patches the provided fields on the skill matched by `name` and RE-EMBEDS so recall(scope=\"skills\") reflects the new content — a raw SurrealQL UPDATE would leave the old embedding stale. `name` identifies the skill and is not changed; provide at least one mutable field. Skills shipped with laqrumcode cannot be edited (create your own under another name).",
         inputSchema: {
             type: "object",
             properties: {
@@ -350,49 +361,64 @@ async function handleToolCall(name, args) {
         }
         return { content: [{ type: "text", text: msg }] };
     }
+    // Same fail-closed rule as the daemon: this single-process server never
+    // launches auto-drain extractors, so a drain-tagged session here is one it
+    // did not register and gets nothing.
+    const drainRefusal = checkDrainToolAccess(name, process.env.LAQRUMCODE_SESSION_ID, isDrainSession());
+    if (drainRefusal)
+        return { content: [{ type: "text", text: drainRefusal }] };
     const session = getSession();
+    // Lazy project resolution (engine/project-identity.ts): scope this call's
+    // writes when the session has a cwd but no project yet. Never throws.
+    if (!session.projectId)
+        await ensureSessionProject(globalState.store, session);
     // Outer try/catch wraps the entire dispatch so handler exceptions surface
     // as tool-result content (which the model can interpret + recover from)
     // instead of bubbling up as raw JSON-RPC errors that confuse the client.
     // Pre-existing bug: any thrown error from a tool handler would otherwise
     // be relayed as a transport-level failure with no usable diagnostic.
+    const gs = globalState;
     try {
-        switch (name) {
-            case "recall":
-                return await handleRecall(globalState, session, args);
-            case "core_memory":
-                return await handleCoreMemory(globalState, session, args);
-            case "introspect":
-                return await handleIntrospect(globalState, session, args);
-            case "fetch_pending_work":
-                return await handleFetchPendingWork(globalState, session, args);
-            case "commit_work_results":
-                return await handleCommitWorkResults(globalState, session, args);
-            case "create_knowledge_gems":
-                return await handleCreateKnowledgeGems(globalState, session, args);
-            case "memory_health":
-                return await handleMemoryHealth(globalState, session, args);
-            case "link_hierarchy":
-                return await handleLinkHierarchy(globalState, session, args);
-            case "supersede":
-                return await handleSupersede(globalState, session, args);
-            case "record_retrieval_feedback":
-                return await handleRecordRetrievalFeedback(globalState, session, args);
-            case "record_finding":
-                return await handleRecordFinding(globalState, session, args);
-            case "cluster_scan":
-                return await handleClusterScan(globalState, session, args);
-            case "what_is_missing":
-                return await handleWhatIsMissing(globalState, session, args);
-            case "create_skill":
-                return await handleCreateSkill(globalState, session, args);
-            case "get_skill_body":
-                return await handleGetSkillBody(globalState, session, args);
-            case "update_skill":
-                return await handleUpdateSkill(globalState, session, args);
-            default:
-                return { content: [{ type: "text", text: `Unknown tool: ${name}` }] };
-        }
+        // Write tools get their arguments redacted before the handler (and so
+        // before any embedding) sees them — engine/write-guard.ts.
+        return await runGuardedTool(name, args, async (a) => {
+            switch (name) {
+                case "recall":
+                    return await handleRecall(gs, session, a);
+                case "core_memory":
+                    return await handleCoreMemory(gs, session, a);
+                case "introspect":
+                    return await handleIntrospect(gs, session, a);
+                case "fetch_pending_work":
+                    return await handleFetchPendingWork(gs, session, a);
+                case "commit_work_results":
+                    return await handleCommitWorkResults(gs, session, a);
+                case "create_knowledge_gems":
+                    return await handleCreateKnowledgeGems(gs, session, a);
+                case "memory_health":
+                    return await handleMemoryHealth(gs, session, a);
+                case "link_hierarchy":
+                    return await handleLinkHierarchy(gs, session, a);
+                case "supersede":
+                    return await handleSupersede(gs, session, a);
+                case "record_retrieval_feedback":
+                    return await handleRecordRetrievalFeedback(gs, session, a);
+                case "record_finding":
+                    return await handleRecordFinding(gs, session, a);
+                case "cluster_scan":
+                    return await handleClusterScan(gs, session, a);
+                case "what_is_missing":
+                    return await handleWhatIsMissing(gs, session, a);
+                case "create_skill":
+                    return await handleCreateSkill(gs, session, a);
+                case "get_skill_body":
+                    return await handleGetSkillBody(gs, session, a);
+                case "update_skill":
+                    return await handleUpdateSkill(gs, session, a);
+                default:
+                    return { content: [{ type: "text", text: `Unknown tool: ${name}` }] };
+            }
+        });
     }
     catch (err) {
         log.error("toolCall failed", { name, err });
@@ -494,6 +520,11 @@ async function initialize() {
     registerHookHandler("session-start", handleSessionStart);
     registerHookHandler("session-end", handleSessionEnd);
     registerHookHandler("user-prompt-submit", handleUserPromptSubmit);
+    // Multi-part delivery (engine/hook-parts.ts) — same as the daemon.
+    for (let i = 1; i <= EXTRA_PARTS["user-prompt-submit"]; i++)
+        registerHookHandler(`user-prompt-submit-part-${i}`, makeUserPromptPartHandler(i));
+    for (let i = 1; i <= EXTRA_PARTS["session-start"]; i++)
+        registerHookHandler(`session-start-part-${i}`, makeSessionStartPartHandler(i));
     registerHookHandler("pre-tool-use", handlePreToolUse);
     registerHookHandler("post-tool-use", handlePostToolUse);
     registerHookHandler("stop", handleStop);
@@ -530,14 +561,20 @@ async function shutdown() {
 }
 // ── Main ──────────────────────────────────────────────────────────────────────
 async function main() {
-    const server = new Server({ name: "laqrumcode", version: "0.9.0" }, { capabilities: { tools: {} } });
+    const server = new Server({ name: "laqrumcode", version: "0.9.1" }, { capabilities: { tools: {} } });
     // Register tool list handler
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
-        tools: TOOLS,
+        // LAQ-SEC-015: a background extraction session is offered only the two
+        // tools its job needs (see shared/tool-defs.ts).
+        tools: isDrainSession() ? TOOLS.filter((t) => DRAIN_SESSION_TOOL_NAMES.has(t.name)) : TOOLS,
     }));
     // Register tool call handler
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const { name, arguments: args } = request.params;
+        if (!toolAllowedForSession(name)) {
+            log.warn(`refused out-of-scope tool call in a drain session: ${name}`);
+            return { content: [{ type: "text", text: DRAIN_SCOPE_REFUSAL }], isError: true };
+        }
         return handleToolCall(name, (args ?? {}));
     });
     // Register signal handlers BEFORE the long init so SIGTERM/SIGINT during

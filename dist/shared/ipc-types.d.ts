@@ -60,7 +60,12 @@ export declare const enum IpcErrorCode {
      *  (E2 per-socket auth gate). Client should reconnect + re-handshake then
      *  retry — connectAndHandshake re-handshakes, so this self-heals after a bare
      *  TCP reconnect that dropped the authed socket. */
-    UNAUTHORIZED = -32006
+    UNAUTHORIZED = -32006,
+    /** LAQ-SEC-010: the process answering on the daemon's TCP port did not
+     *  prove it holds this user's daemon token (wrong/missing proof, or it does
+     *  not implement meta.challenge). NOT retryable as a transient: the client
+     *  must not send it a token or any tool traffic. */
+    DAEMON_UNTRUSTED = -32007
 }
 /** Generic tool/hook payload — keys are the args the existing handlers accept.
  *  Kept loose to mirror the existing handler signatures; tightening this
@@ -72,7 +77,7 @@ export type IpcPayload = Record<string, unknown>;
  *    2. Implement the handler in `src/daemon/handlers.ts`
  *    3. Add a typed wrapper in `src/mcp-client/rpc-stub.ts`
  *  All three live in the same repo, so type errors flag missing wiring. */
-export declare const IPC_METHODS: readonly ["meta.handshake", "meta.health", "meta.shutdown", "meta.requestSupersede", "tool.recall", "tool.coreMemory", "tool.introspect", "tool.fetchPendingWork", "tool.commitWorkResults", "tool.createKnowledgeGems", "tool.memoryHealth", "tool.linkHierarchy", "tool.supersede", "tool.recordRetrievalFeedback", "tool.recordFinding", "tool.clusterScan", "tool.whatIsMissing", "tool.createSkill", "tool.getSkillBody", "tool.updateSkill", "hook.sessionStart", "hook.userPromptSubmit", "hook.preToolUse", "hook.postToolUse", "hook.stop", "hook.preCompact", "hook.postCompact", "hook.sessionEnd", "hook.taskCreated", "hook.subagentStop"];
+export declare const IPC_METHODS: readonly ["meta.handshake", "meta.challenge", "meta.health", "meta.shutdown", "meta.requestSupersede", "tool.recall", "tool.coreMemory", "tool.introspect", "tool.fetchPendingWork", "tool.commitWorkResults", "tool.createKnowledgeGems", "tool.memoryHealth", "tool.linkHierarchy", "tool.supersede", "tool.recordRetrievalFeedback", "tool.recordFinding", "tool.clusterScan", "tool.whatIsMissing", "tool.createSkill", "tool.getSkillBody", "tool.updateSkill", "hook.sessionStart", "hook.userPromptSubmit", "hook.preToolUse", "hook.postToolUse", "hook.stop", "hook.preCompact", "hook.postCompact", "hook.sessionEnd", "hook.taskCreated", "hook.subagentStop"];
 export type IpcMethod = typeof IPC_METHODS[number];
 /** Type-safety helper: narrows arbitrary strings to known method names at
  *  the dispatcher boundary. Returns null for unknown methods (daemon then
@@ -126,6 +131,10 @@ export interface MetaHealthResponse {
  *  daemon dispatches by method name to the right handler. */
 export interface ToolOrHookRequest extends IpcEnvelope {
     args: IpcPayload;
+    /** Set by a relay running with LAQRUMCODE_DRAIN_SESSION=1 (an auto-drain
+     *  extractor). The daemon refuses such a session unless it launched it
+     *  itself (engine/drain-registry.ts). Additive: older relays omit it. */
+    drainSession?: boolean;
 }
 /** JSON-RPC framing notes (informational — actual framing handled by transport):
  *
@@ -137,3 +146,14 @@ export interface ToolOrHookRequest extends IpcEnvelope {
  *  line). Simpler than length-prefixed; avoids needing a streaming parser.
  *  Each side flushes after \n.
  */
+/** LAQ-SEC-010: result of `meta.challenge` — the daemon's half of the mutual
+ *  authentication on the TCP transport. `authRequired:false` is what a
+ *  UDS-only daemon (no token) answers; a TCP client must treat that as
+ *  UNTRUSTED, since a genuine TCP-bound daemon always holds a token. */
+export interface MetaChallengeResponse {
+    authRequired: boolean;
+    /** Daemon-chosen nonce the client must fold into its handshake proof. */
+    serverNonce?: string;
+    /** hex HMAC-SHA256(token, daemon-proof label, clientNonce, serverNonce, port). */
+    proof?: string;
+}

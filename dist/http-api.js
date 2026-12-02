@@ -7,15 +7,66 @@
  * shared GlobalPluginState and returns hook response JSON.
  */
 import { createServer } from "node:http";
-import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { constants as fsConstants } from "node:fs";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { dirname, join, resolve as resolvePath } from "node:path";
-import { platform } from "node:os";
+import { platform, homedir } from "node:os";
 import { log } from "./engine/log.js";
 import { raceWithDeadline } from "./engine/surreal.js";
 import { startUiServer, stopUiServer } from "./ui-server.js";
-import { isLoopbackHost } from "./shared/net.js";
+import { isLoopbackHost, listenPrivateUnixSocket } from "./shared/net.js";
+import { NONCE_HEADER, PROOF_HEADER, PROOF_LABEL, isValidNonce, parseHmacAuth, proofHex, safeEqual, sha256Hex, } from "./shared/auth-proof.js";
+/** Request header carrying sha256(body) for an HMAC-authenticated hook POST,
+ *  so the caller can be authenticated BEFORE the body is buffered. */
+const CONTENT_SHA_HEADER = "x-laqrumcode-content-sha256";
+/**
+ * Authenticate a hook-API request (LAQ-SEC-013).
+ *
+ * Two schemes, same secret:
+ *  - `Authorization: Bearer <token>` — the Unix-socket transport, where the
+ *    0600 socket in the user's home already authenticates the server, so
+ *    presenting the token to it is safe.
+ *  - `Authorization: LaqHmac <nonce>.<proof>` — the TCP fallback transport
+ *    (Windows, or a failed Unix bind). The port there comes from a file that
+ *    can outlive a crashed daemon, and whoever binds that port next would
+ *    receive a Bearer token. The proxy instead proves possession:
+ *    proof = HMAC(token, label, nonce, scope, sha256(body)).
+ *
+ * `scope` is the route-specific string both sides fold in (the hook event
+ * name, or "health/detailed") so a proof for one route is useless on another.
+ */
+function authenticateRequest(req, scope) {
+    const none = { ok: false, nonce: null, claimedBodySha: null };
+    if (!authToken)
+        return none;
+    const header = req.headers.authorization;
+    const hmac = parseHmacAuth(header);
+    if (hmac) {
+        const rawSha = req.headers[CONTENT_SHA_HEADER];
+        const claimed = typeof rawSha === "string" && /^[0-9a-f]{64}$/.test(rawSha) ? rawSha : sha256Hex("");
+        const expected = proofHex(authToken, PROOF_LABEL.hookRequest, hmac.nonce, scope, claimed);
+        if (!safeEqual(hmac.proof, expected))
+            return none;
+        return { ok: true, nonce: hmac.nonce, claimedBodySha: claimed };
+    }
+    const bearer = header?.replace(/^Bearer\s+/i, "");
+    if (!safeEqual(bearer, authToken))
+        return none;
+    const rawNonce = req.headers[NONCE_HEADER];
+    return { ok: true, nonce: isValidNonce(rawNonce) ? rawNonce : null, claimedBodySha: null };
+}
+/** Write a JSON response, attaching a proof-of-possession header when the
+ *  caller supplied a nonce — so a TCP caller can tell this daemon's answer
+ *  from one fabricated by another process on the port. */
+function sendAuthedJson(res, status, body, auth, scope) {
+    const headers = { "Content-Type": "application/json" };
+    if (auth.nonce && authToken) {
+        headers[PROOF_HEADER] = proofHex(authToken, PROOF_LABEL.hookResponse, auth.nonce, scope, sha256Hex(body));
+    }
+    res.writeHead(status, headers);
+    res.end(body);
+}
 let server = null;
 let socketPath = null;
 let portFilePath = null;
@@ -108,7 +159,7 @@ const HOOK_HANDLER_DEADLINE_MS = (() => {
  *  Override via LAQRUMCODE_HOOK_MAX_CONNECTIONS. */
 const HOOK_MAX_CONNECTIONS = (() => {
     const n = Number(process.env.LAQRUMCODE_HOOK_MAX_CONNECTIONS);
-    return Number.isFinite(n) && n > 0 ? Math.round(n) : 256;
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 1024; // one prompt now opens up to 16 connections (multi-part hook delivery)
 })();
 /** H5(http): how long to pause accepting after an EMFILE/ENFILE accept error
  *  before re-listening, instead of crash-looping on the same starved state.
@@ -147,13 +198,8 @@ function relistenHookAfterPause(srv, fallbackPort) {
             }
             catch { /* ignore */ }
         }
-        srv.listen(socketPath, () => {
-            try {
-                chmodSync(socketPath, 0o600);
-            }
-            catch { /* ignore */ }
-            onListening();
-        });
+        // LAQ-SEC-014: owner-only from creation (no bind→chmod window).
+        listenPrivateUnixSocket(srv, socketPath, onListening);
     }
     else if (fallbackPort != null) {
         srv.listen(fallbackPort, "127.0.0.1", onListening);
@@ -460,32 +506,43 @@ async function handleRequest(state, req, res) {
     // memory, cached counts). Bearer-token gated so local-socket attackers
     // can't fingerprint the daemon for free. Same secret as /hook/*.
     if (req.method === "GET" && req.url === "/health/detailed") {
-        if (authToken) {
-            const bearer = req.headers.authorization?.replace(/^Bearer\s+/i, "");
-            if (!bearer || bearer.length !== authToken.length ||
-                !timingSafeEqual(Buffer.from(bearer), Buffer.from(authToken))) {
-                res.writeHead(401, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ error: "unauthorized" }));
-                return;
-            }
+        const auth = authenticateRequest(req, "health/detailed");
+        if (!auth.ok) {
+            res.writeHead(401, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "unauthorized" }));
+            return;
         }
         const { status, body } = buildHealthDetailedResponse(state);
-        res.writeHead(status, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(body));
+        sendAuthedJson(res, status, JSON.stringify(body), auth, "health/detailed");
+        return;
+    }
+    // LAQ-SEC-013: server-identity challenge for the TCP transport. The hook
+    // proxy calls this BEFORE it sends a hook payload (the user's prompt, tool
+    // inputs and outputs), so that data only ever goes to a peer that has
+    // proven it holds the token. Unauthenticated by design — it reveals only an
+    // HMAC over the caller's own nonce under a response-only label, which is
+    // useless as a request credential.
+    if (req.method === "GET" && req.url === "/auth/challenge") {
+        const rawNonce = req.headers[NONCE_HEADER];
+        if (!authToken || !isValidNonce(rawNonce)) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "nonce required" }));
+            return;
+        }
+        sendAuthedJson(res, 200, "{}", { ok: true, nonce: rawNonce, claimedBodySha: null }, "auth/challenge");
         return;
     }
     // Hook endpoints: POST /hook/<event-name>
     if (req.method === "POST" && req.url?.startsWith("/hook/")) {
-        if (authToken) {
-            const bearer = req.headers.authorization?.replace(/^Bearer\s+/i, "");
-            if (!bearer || bearer.length !== authToken.length ||
-                !timingSafeEqual(Buffer.from(bearer), Buffer.from(authToken))) {
-                res.writeHead(401, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ error: "unauthorized" }));
-                return;
-            }
-        }
         const event = req.url.slice("/hook/".length);
+        // Authenticate BEFORE buffering the body (an HMAC caller commits to the
+        // body digest in a header, so this needs no body bytes).
+        const auth = authenticateRequest(req, event);
+        if (!auth.ok) {
+            res.writeHead(401, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "unauthorized" }));
+            return;
+        }
         // Read body (capped at 8 MB to prevent OOM from malicious payloads)
         const chunks = [];
         let bodyLen = 0;
@@ -500,9 +557,21 @@ async function handleRequest(state, req, res) {
             }
             chunks.push(chunk);
         }
+        const rawBody = Buffer.concat(chunks);
+        // HMAC auth covered a body digest: the body actually received must match
+        // it, or the proof says nothing about this payload.
+        if (auth.claimedBodySha !== null && !safeEqual(sha256Hex(rawBody), auth.claimedBodySha)) {
+            res.writeHead(401, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "unauthorized: body digest mismatch" }));
+            return;
+        }
         let payload = {};
         try {
-            payload = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+            const parsed = JSON.parse(rawBody.toString("utf-8"));
+            // Handlers index into the payload; a JSON scalar/array/null is not one.
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+                payload = parsed;
+            }
         }
         catch {
             // Empty or invalid JSON — use empty payload
@@ -511,15 +580,13 @@ async function handleRequest(state, req, res) {
         const handler = handlers.get(event);
         if (!handler) {
             // No handler registered — pass through (allow)
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end("{}");
+            sendAuthedJson(res, 200, "{}", auth, event);
             return;
         }
         // H4: dispatch under a daemon-side deadline; always fail-open to {} on
         // timeout or throw so the request completes and the event loop is freed.
         const response = await dispatchHookWithDeadline(handler, state, payload, event);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(response));
+        sendAuthedJson(res, 200, JSON.stringify(response), auth, event);
         return;
     }
     // Unknown route
@@ -662,12 +729,78 @@ export function sweepStaleSockets(dir, ownPid) {
     if (skippedForeign > 0)
         log.info(`Skipped SIGTERM on ${skippedForeign} recycled PID(s) — cmdline did not match laqrumcode MCP`);
 }
+/** Atomically write the token file: tmpfile (PID-named, O_EXCL, 0600) + fsync
+ *  + rename, so a reader never sees a truncated token. Throws on failure. */
+function writeAuthTokenFile(path, token) {
+    const tmpPath = `${path}.${process.pid}.tmp`;
+    const fd = openSync(tmpPath, fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_WRONLY | fsConstants.O_EXCL, 0o600);
+    try {
+        try {
+            writeSync(fd, token);
+            fsyncSync(fd);
+        }
+        finally {
+            closeSync(fd);
+        }
+        renameSync(tmpPath, path);
+    }
+    catch (e) {
+        // Our own tmpfile: remove it so a later attempt is not blocked by O_EXCL.
+        try {
+            unlinkSync(tmpPath);
+        }
+        catch { /* already gone */ }
+        throw e;
+    }
+}
+/** Whether this process may overwrite a token file that holds a DIFFERENT
+ *  token (set by the daemon, which holds the per-user singleton lock). A
+ *  non-owner (the legacy in-process server) only recreates a missing file, so
+ *  two such servers can never fight over it. */
+let tokenFileOwner = false;
+/**
+ * Soak finding 6: the token file is written once at boot. If it disappears (a
+ * cache cleanup, a user deleting ~/.laqrumcode/cache) the hook proxy sends no
+ * bearer, every hook gets a 401, and memory injection silently stops. Called
+ * on every health refresh: recreate the file when it is missing, or — for the
+ * owner only — when it holds a different token. Returns what it did. Never
+ * throws.
+ */
+function healAuthTokenFile() {
+    if (!authToken || !authTokenPath)
+        return "inactive";
+    let current = null;
+    try {
+        current = readFileSync(authTokenPath, "utf8").trim();
+    }
+    catch {
+        current = null;
+    }
+    if (current === authToken)
+        return "ok";
+    if (current !== null && current !== "" && !tokenFileOwner)
+        return "foreign";
+    try {
+        mkdirSync(dirname(authTokenPath), { recursive: true, mode: 0o700 });
+        writeAuthTokenFile(authTokenPath, authToken);
+        log.warn(`[http-api] auth-token file was ${current === null ? "missing" : "stale"} — rewritten (hooks would otherwise get HTTP 401)`);
+        return "rewritten";
+    }
+    catch (e) {
+        log.warn(`[http-api] auth-token file self-heal failed: ${e.message}`);
+        return "failed";
+    }
+}
 /**
  * Start the internal HTTP API.
  * Listens on a Unix socket (preferred) or localhost:0 (fallback).
  */
-export async function startHttpApi(state, sock, projectDir) {
-    const cacheDir = join(process.env.HOME || process.env.USERPROFILE || "/tmp", ".laqrumcode", "cache");
+export async function startHttpApi(state, sock, projectDir, 
+/** `ownsTokenFile`: this process is the singleton daemon, so its token is
+ *  authoritative and a different token in the file is overwritten. */
+opts = {}) {
+    tokenFileOwner = opts.ownsTokenFile === true;
+    const cacheDir = join(process.env.HOME || process.env.USERPROFILE || homedir(), ".laqrumcode", "cache");
     try {
         authToken = randomBytes(24).toString("hex");
         authTokenPath = join(cacheDir, "auth-token");
@@ -729,16 +862,7 @@ export async function startHttpApi(state, sock, projectDir) {
         //      noisily with EEXIST when that happens is the safe default; the
         //      catch below logs and rethrows so the daemon refuses to start
         //      unauthenticated rather than reuse a stale tmpfile.
-        const tmpPath = `${authTokenPath}.${process.pid}.tmp`;
-        const fd = openSync(tmpPath, fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_WRONLY | fsConstants.O_EXCL, 0o600);
-        try {
-            writeSync(fd, authToken);
-            fsyncSync(fd);
-        }
-        finally {
-            closeSync(fd);
-        }
-        renameSync(tmpPath, authTokenPath);
+        writeAuthTokenFile(authTokenPath, authToken);
         log.info("[http-api] auth token written to", authTokenPath);
     }
     catch (err) {
@@ -774,6 +898,7 @@ export async function startHttpApi(state, sock, projectDir) {
         healthRefreshTimer = null;
     }
     healthRefreshTimer = setInterval(() => {
+        healAuthTokenFile();
         refreshHealthCache(state).catch(e => {
             log.warn(`[http-api] health cache refresh failed: ${e.message}`);
         });
@@ -804,7 +929,8 @@ export async function startHttpApi(state, sock, projectDir) {
                 // applyHookConnectionPolicy becomes the sole steady-state error path.
                 const onBindError = (err) => reject(err);
                 server.once("error", onBindError);
-                server.listen(sock, () => {
+                // LAQ-SEC-014: owner-only from creation (no bind→chmod window).
+                listenPrivateUnixSocket(server, sock, () => {
                     server.removeListener("error", onBindError);
                     log.info(`HTTP API listening on Unix socket: ${sock}`);
                     resolve();
@@ -910,6 +1036,8 @@ export const __testing = {
     // ceiling AND that an emitted EMFILE/ENFILE 'error' does NOT crash (a handler
     // is attached) and schedules a resume — without standing up the real listener.
     applyHookConnectionPolicy,
+    // Soak finding 6: the token-file self-heal run on each health refresh.
+    healAuthTokenFile,
     HOOK_MAX_CONNECTIONS,
     HOOK_ACCEPT_PAUSE_MS,
     acceptResumeTimers,

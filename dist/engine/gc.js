@@ -65,6 +65,9 @@ export const GC_CONTENT_TABLES = [
     "artifact",
     "turn_archive",
     "pending_work",
+    // Soul v2 forensics: retained (pinned rows + the newest 300) through this
+    // keystone only (maintenance.ts pruneSoulHistory).
+    "soul_history",
 ];
 /**
  * Every RELATION table declared in src/engine/schema.surql (lines 240–636,

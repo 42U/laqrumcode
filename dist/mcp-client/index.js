@@ -27,9 +27,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema, } from "@modelcontextprotocol/sdk/types.js";
 import { IpcClient } from "./ipc-client.js";
 import { ensureDaemon, resolveTransport } from "./daemon-spawn.js";
-import { MCP_TOOLS, MCP_TO_IPC_METHOD } from "../shared/tool-defs.js";
+import { MCP_TO_IPC_METHOD, toolsForSession, toolAllowedForSession, isDrainSession, DRAIN_SCOPE_REFUSAL } from "../shared/tool-defs.js";
 import { log } from "../engine/log.js";
-const CLIENT_VERSION = "0.9.0";
+const CLIENT_VERSION = "0.9.1";
 let ipc = null;
 /** In-flight connect promise — concurrent callers share it so we never
  *  fire two daemon-spawn attempts in parallel (the lock-contention bug
@@ -273,6 +273,12 @@ const TOOL_TIMEOUT_MS = {
     commit_work_results: 300_000,
     supersede: 120_000,
 };
+/** The IPC params for one tool call. A drain relay says so: the daemon then
+ *  holds the session to the one work item it launched it for, and refuses it
+ *  outright if it did not launch it. */
+function toolEnvelope(args) {
+    return isDrainSession() ? { sessionId: SESSION_ID, args, drainSession: true } : { sessionId: SESSION_ID, args };
+}
 async function handleToolCall(toolName, args) {
     const ipcMethod = MCP_TO_IPC_METHOD[toolName];
     if (!ipcMethod) {
@@ -280,7 +286,7 @@ async function handleToolCall(toolName, args) {
     }
     try {
         const client = await getOrConnectIpc();
-        const result = await client.call(ipcMethod, { sessionId: SESSION_ID, args }, TOOL_TIMEOUT_MS[toolName]);
+        const result = await client.call(ipcMethod, toolEnvelope(args), TOOL_TIMEOUT_MS[toolName]);
         return result;
     }
     catch (e) {
@@ -303,7 +309,7 @@ async function handleToolCall(toolName, args) {
             ipc = null;
             try {
                 const client = await getOrConnectIpc();
-                const result = await client.call(ipcMethod, { sessionId: SESSION_ID, args }, TOOL_TIMEOUT_MS[toolName]);
+                const result = await client.call(ipcMethod, toolEnvelope(args), TOOL_TIMEOUT_MS[toolName]);
                 return result;
             }
             catch (retryErr) {
@@ -331,10 +337,16 @@ async function shutdown() {
 async function main() {
     const server = new Server({ name: "laqrumcode", version: CLIENT_VERSION }, { capabilities: { tools: {} } });
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
-        tools: MCP_TOOLS,
+        // LAQ-SEC-015: a background extraction session is offered only the two
+        // tools its job needs (see shared/tool-defs.ts).
+        tools: toolsForSession(),
     }));
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const { name, arguments: args } = request.params;
+        if (!toolAllowedForSession(name)) {
+            log.warn(`refused out-of-scope tool call in a drain session: ${name}`);
+            return { content: [{ type: "text", text: DRAIN_SCOPE_REFUSAL }], isError: true };
+        }
         return handleToolCall(name, (args ?? {}));
     });
     // Same shutdown contract as mcp-server: SIGTERM/SIGINT trigger graceful close.

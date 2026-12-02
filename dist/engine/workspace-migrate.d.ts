@@ -52,3 +52,10 @@ export declare function isSkillStub(content: string): boolean;
 /** Write the canonical 5-line DB-resident stub for a skill, idempotently.
  *  Matches the committed format so slash discovery and get_skill_body agree. */
 export declare function writeSkillStub(skillMdPath: string, name: string, description: string): Promise<void>;
+/**
+ * The `{…}` after the first `metadata:` that is followed by a line break, up
+ * to the first "}" — what /metadata:\s*\n\s*(\{[\s\S]*?\})/ matched, found
+ * with indexOf instead: that lazy span is quadratic on a file with many
+ * "metadata:" lines and no "}" (review 2026-12 N2 sweep). null when absent.
+ */
+export declare function frontmatterMetadataJson(fm: string): string | null;

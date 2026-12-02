@@ -22,14 +22,35 @@
  * Fire-and-forget — the caller should not await this. Errors go to
  * swallow.warn so they're visible without blocking startup.
  */
+import { sweepOldHandoffFiles } from "./handoff-file.js";
 import { checkACANReadiness } from "./acan.js";
 import { gcSweepOrphanedEdges, gcHardDelete, sweepGcBackups } from "./gc.js";
 import { swallow, RECORD_ID_RE } from "./errors.js";
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { log } from "./log.js";
+import { loadSeedSkills, normSkillName, seedContentHash } from "./seed-skills.js";
+import { parseDatetimeMs } from "./observability.js";
+import { redactStoredSecretsV1 } from "./redact-stored.js";
+import { SOUL_HISTORY_RETAIN } from "./soul-v2.js";
+/** Process start counts as the first run (boot maintenance runs these jobs
+ *  once), so the tick first repeats a daily job 24 h after boot. */
+const dailyJobLastRun = new Map();
+const DAILY_JOB_INTERVAL_MS = 24 * 3_600_000;
+const maintenanceProcessStart = Date.now();
+/** @internal Exported for tests. */
+export function dailyJobDue(name, now = Date.now()) {
+    const last = dailyJobLastRun.get(name) ?? maintenanceProcessStart;
+    if (now - last < DAILY_JOB_INTERVAL_MS)
+        return false;
+    dailyJobLastRun.set(name, now);
+    return true;
+}
+/** The in-place rewrite of already-stored rows is opt-in; see the call site. */
+export function storedRedactionEnabled() {
+    return process.env.LAQRUMCODE_REDACT_STORED === "1";
+}
 /**
  * One-time forward-migration of ACAN weights.
  *
@@ -191,6 +212,7 @@ export function runBootstrapMaintenance(state) {
         // routed through the gcHardDelete keystone (both ARE content tables).
         runJob(state, "purgeOldMonologue", () => purgeOldMonologue(state)),
         runJob(state, "purgeOldTurnArchive", () => purgeOldTurnArchive(state)),
+        runJob(state, "pruneSoulHistory", () => pruneSoulHistory(state)),
     ]).then(async () => {
         // Group 2: moderate cost — after cheap queries complete. The surreal.ts GC
         // methods self-record + swallow (already observable); the maintenance.ts
@@ -219,6 +241,14 @@ export function runBootstrapMaintenance(state) {
         // embeddings availability, so arming unconditionally is safe even if
         // the store dropped between boot and this timer.
         const backfillInterval = setInterval(() => {
+            // Retry of the one-time stored-secret rewrite if the boot run did not
+            // finish (store dropped, a row failed). After it completes this is one
+            // indexed SELECT on its marker.
+            if (storedRedactionEnabled())
+                void runJob(state, "redactStoredSecrets", async () => {
+                    const st = (state.maintenanceStore && state.maintenanceStore.isAvailable()) ? state.maintenanceStore : state.store;
+                    return (await redactStoredSecretsV1(st)).redacted;
+                });
             void runJob(state, "runEmbeddingBackfills", () => runEmbeddingBackfills(state));
             // K17-maint: re-arm the embedding_cache prune on the same 6h cadence. Boot
             // Group 1 runs it once; without this re-arm a long-lived daemon (the
@@ -232,6 +262,7 @@ export function runBootstrapMaintenance(state) {
             // where these would otherwise grow without bound between boots.
             void runJob(state, "purgeOldMonologue", () => purgeOldMonologue(state));
             void runJob(state, "purgeOldTurnArchive", () => purgeOldTurnArchive(state));
+            void runJob(state, "pruneSoulHistory", () => pruneSoulHistory(state));
             // G2: re-arm the orphaned-edge sweep on the same 6h cadence so a
             // long-lived daemon keeps the graph clean between restarts. Normally a
             // cheap no-op (see sweepOrphanedEdges' note); self-guarded on store.
@@ -239,10 +270,64 @@ export function runBootstrapMaintenance(state) {
             // H2: re-arm the gc-backups snapshot prune on the same 6h cadence — a
             // daemon up for weeks is exactly where these snapshots would pile up.
             void runJob(state, "sweepGcBackups", () => sweepGcBackups(state));
+            // Long-soak (2026-12): the count-bounded retention jobs below used to run
+            // ONCE per daemon process, at boot. A daemon only exits when it has no
+            // clients, so one session left open meant no retention for weeks and
+            // pending_work, retrieval_outcome, turn scores, maintenance_runs and
+            // compaction checkpoints grew without bound. Each only trims beyond a
+            // fixed row count, so running them every tick is safe.
+            //
+            // The archive / GC jobs are different: they act on up to N rows EVERY
+            // time they run while the table is above its floor (shouldRunMaintenance
+            // is a size check, not a last-run check), so on the tick they would
+            // archive ~4x faster than the once-per-boot cadence they were tuned
+            // for. They are held to once per 24 h per process.
+            //
+            // runMemoryMaintenance is deliberately NOT here: it multiplies every
+            // memory's importance by 0.95 on each call with no gate at all — on the
+            // tick a correction at importance 9 reaches the floor within three
+            // days. It stays a once-per-boot job.
+            void (async () => {
+                const st = (state.maintenanceStore && state.maintenanceStore.isAvailable()) ? state.maintenanceStore : state.store;
+                if (!st.isAvailable())
+                    return;
+                const step = async (name, fn) => {
+                    try {
+                        await fn();
+                    }
+                    catch (e) {
+                        swallow.warn(`maintenance:tick:${name}`, e);
+                    }
+                };
+                await step("purgeStalePendingWork", () => st.purgeStalePendingWork());
+                await step("purgeOldRetrievalOutcomes", () => st.purgeOldRetrievalOutcomes());
+                await step("purgeOldTurnScores", () => st.purgeOldTurnScores());
+                await step("purgeOldMaintenanceRuns", () => st.purgeOldMaintenanceRuns());
+                await step("purgeOldCompactionCheckpoints", () => st.purgeOldCompactionCheckpoints());
+                if (dailyJobDue("archiveAndGc")) {
+                    await step("archiveOldTurns", () => st.archiveOldTurns());
+                    await step("garbageCollectMemories", () => st.garbageCollectMemories());
+                    await step("garbageCollectConcepts", () => st.garbageCollectConcepts());
+                }
+                await step("sweepHandoffFiles", async () => { sweepOldHandoffFiles(state.config.paths.cacheDir); });
+            })();
         }, 6 * 3_600_000);
         backfillInterval.unref?.();
         if (!store.isAvailable())
             return;
+        // One-time rewrite of rows stored before write-path redaction existed
+        // (redact-stored.ts). Marker-gated, so after the first full run this is
+        // one indexed SELECT. Placed BEFORE the backfills so the rows it leaves
+        // un-embedded are re-embedded, from the redacted text, in the same pass.
+        // OPT-IN (LAQRUMCODE_REDACT_STORED=1). This job rewrites stored text in
+        // place and, by design, keeps no copy of what it replaced — a pattern
+        // false positive would silently and irreversibly alter the owner's
+        // memories. It therefore never runs on its own: the owner previews what
+        // would change with `node scripts/preview-stored-redaction.mjs` (read-only) and
+        // then enables it. New writes are redacted regardless.
+        if (storedRedactionEnabled()) {
+            await runJob(state, "redactStoredSecrets", async () => (await redactStoredSecretsV1(store)).redacted);
+        }
         // 0.7.118: backfills BEFORE consolidate. consolidateMemories is an
         // unbounded CPU pass (observed 9+ min on the CPU tier) and the cheap
         // backfill sweep used to sit behind it — unembedded rows stayed invisible
@@ -291,6 +376,17 @@ const ADAPTIVE_MAX = 2_000;
  *  ADAPTIVE_MAX * MAX_BACKFILL_PASSES rows so a giant backlog can't monopolize
  *  the cycle, while still draining far faster than one ADAPTIVE_MAX batch/6h. */
 const MAX_BACKFILL_PASSES = 20;
+/**
+ * SurrealQL predicate: `field` holds text that is not empty after trimming.
+ * embed() rejects blank input (a zero-norm vector), so a whitespace-only row
+ * selected by a plain `!= ""` was retried on every tick forever and kept the
+ * backlog count above zero (review 2026-12, finding 9). The cast and `??`
+ * keep NONE / NULL / non-string values from erroring the whole SELECT
+ * (string::trim rejects a non-string argument). @internal exported for tests.
+ */
+export function nonBlank(field) {
+    return `string::trim(<string> (${field} ?? "")) != ""`;
+}
 /** Count rows still needing an embedding for a table, using the SAME predicate
  *  the table's backfill SELECT uses (embedding IS NONE OR len 0), so the batch
  *  size tracks the real backlog. Returns 0 on any error (caller falls back to
@@ -352,6 +448,10 @@ export async function runEmbeddingBackfills(state) {
         await backfillTurnArchiveEmbeddings(state);
         await backfillTurnEmbeddings(state);
         await backfillMemoryEmbeddings(state);
+        // Skills too (it used to run only once, at boot): a skill left
+        // un-embedded mid-process — by redactStoredSecrets_v1, or a swallowed
+        // embed failure — would otherwise wait for the next daemon restart.
+        await backfillSkillEmbeddings(state);
     }
     catch (e) {
         swallow.warn("maintenance:backfill-indexed", e);
@@ -399,14 +499,14 @@ async function backfillTurnEmbeddings(state) {
         return;
     // M1: extraWhere mirrors the SELECT's active-row filter so countUnembedded
     // tracks the true backlog; runBackfillBatched sizes each pass adaptively.
-    const extraWhere = ` AND pruned_at IS NONE AND text IS NOT NONE AND text != ""`;
+    const extraWhere = ` AND pruned_at IS NONE AND text IS NOT NONE AND ${nonBlank("text")}`;
     await runBackfillBatched(state, "turn", extraWhere, async (batchSize) => {
         try {
             const rows = await state.store.queryFirst(`SELECT id, text FROM turn
           WHERE (embedding IS NONE OR array::len(embedding) = 0)
             AND pruned_at IS NONE
             AND text IS NOT NONE
-            AND text != ""
+            AND ${nonBlank("text")}
           LIMIT ${batchSize}`);
             if (!rows.length)
                 return 0;
@@ -450,14 +550,14 @@ async function backfillMemoryEmbeddings(state) {
     if (!state.embeddings.isAvailable())
         return;
     // M1: this filter mirrors the SELECT's active-row predicate (see runBackfillBatched).
-    const activeFilter = ` AND (status IS NONE OR status != "archived") AND text IS NOT NONE AND text != ""`;
+    const activeFilter = ` AND (status IS NONE OR status != "archived") AND text IS NOT NONE AND ${nonBlank("text")}`;
     await runBackfillBatched(state, "memory", activeFilter, async (batchSize) => {
         try {
             const rows = await state.store.queryFirst(`SELECT id, text, embedding_target FROM memory
           WHERE (embedding IS NONE OR array::len(embedding) = 0)
             AND (status IS NONE OR status != "archived")
             AND text IS NOT NONE
-            AND text != ""
+            AND ${nonBlank("text")}
           LIMIT ${batchSize}`);
             if (!rows.length)
                 return 0;
@@ -466,7 +566,8 @@ async function backfillMemoryEmbeddings(state) {
             for (const row of rows) {
                 if (!row?.id || !row?.text)
                     continue;
-                let target = row.embedding_target ?? row.text;
+                // A blank embedding_target falls back to the text (embed rejects blank).
+                let target = row.embedding_target && row.embedding_target.trim() ? row.embedding_target : row.text;
                 if (target.length > 6000)
                     target = target.slice(0, 6000);
                 try {
@@ -526,77 +627,229 @@ async function backfillSessionTurnCounts(state) {
         swallow.warn("maintenance:backfillTurnCount", e);
     }
 }
-/** Seed the `skill` table from the repo-committed JSON snapshot at
- *  `.claude-plugin/skills-seed.json`. This is how fresh laqrumcode installs
- *  get the curated skills since the SKILL.md files on disk are 5-line
- *  stubs (v0.7.84 moved the skill bodies into the DB as the founder's
- *  no-md-proliferation directive).
- *
- *  Idempotent: per-row dedup by name. Existing skill rows (from prior
- *  migrations or prior boots) are never overwritten. Newly-inserted rows
- *  are tagged `source: "seed"` so the embedding backfill picks them up on
- *  the same boot. */
-// Exported for test/wave2-fixes.test.ts — the W2-22 regression (null →
-// option<string> coercion) made every seed CREATE fail silently; the live
-// test pins that a fresh install now seeds the full curated set.
+/**
+ * Sub-millisecond part of a datetime as nanoseconds within its millisecond
+ * (0–999999). SurrealDB datetimes carry nanoseconds and print them with
+ * trailing zeros trimmed (".83302954Z"), so neither parseDatetimeMs (ms only)
+ * nor a plain string compare orders two rows created in the same millisecond.
+ */
+function subMsNanos(v) {
+    const m = /\.(\d+)/.exec(String(v ?? ""));
+    if (!m)
+        return 0;
+    return Number((m[1] + "000000000").slice(3, 9));
+}
+/**
+ * Deterministic oldest-first order for skill rows: created_at to the
+ * nanosecond, then the raw datetime string, then the record id string —
+ * never anything random. Two rows created in the same millisecond used to
+ * tie on milliseconds and fall back to their (random) record ids, so fork
+ * names swapped between runs (review 2026-12, finding 7). @internal exported
+ * for tests.
+ */
+export function compareSkillAge(a, b) {
+    const ma = parseDatetimeMs(a.created_at) ?? Number.MAX_SAFE_INTEGER;
+    const mb = parseDatetimeMs(b.created_at) ?? Number.MAX_SAFE_INTEGER;
+    if (ma !== mb)
+        return ma - mb;
+    const na = subMsNanos(a.created_at);
+    const nb = subMsNanos(b.created_at);
+    if (na !== nb)
+        return na - nb;
+    const sa = String(a.created_at ?? "");
+    const sb = String(b.created_at ?? "");
+    if (sa !== sb)
+        return sa < sb ? -1 : 1;
+    const ia = String(a.id);
+    const ib = String(b.id);
+    return ia < ib ? -1 : ia > ib ? 1 : 0;
+}
 export async function seedSkillsFromJson(state) {
     if (!state.store.isAvailable())
-        return;
-    try {
-        // Resolve repo root from the running module location. The compiled file
-        // lives at dist/engine/maintenance.js inside the plugin dir, so two
-        // levels up is the plugin root.
-        const here = fileURLToPath(import.meta.url);
-        const pluginDir = resolve(here, "..", "..", "..");
-        const seedPath = join(pluginDir, ".claude-plugin", "skills-seed.json");
-        if (!existsSync(seedPath))
-            return;
-        const raw = JSON.parse(readFileSync(seedPath, "utf8"));
-        if (!Array.isArray(raw?.skills))
-            return;
-        let inserted = 0;
-        let skipped = 0;
-        for (const s of raw.skills) {
-            if (!s?.name || !s?.description || !s?.body)
-                continue;
-            try {
-                const existing = await state.store.queryFirst(`SELECT id FROM skill WHERE name = $name LIMIT 1`, { name: s.name });
-                if (existing.length > 0) {
-                    skipped++;
+        return 0;
+    const store = state.store;
+    const seeds = loadSeedSkills();
+    if (!seeds.ok) {
+        // Nothing to reconcile against. Retiring or forking on a missing file
+        // would act on a guess, so do nothing (get_skill_body fails closed).
+        log.warn(`[maintenance] skill seed reconcile skipped: ${seeds.error ?? "seed file unavailable"}`);
+        return 0;
+    }
+    const report = { created: [], upgraded: [], restamped: [], forks: [], archived: [], retired: [], errors: 0 };
+    // Every row's name (to pick free fork names) and the active candidates.
+    const all = await store.queryFirst(`SELECT id, name, source, active FROM skill`);
+    const takenNames = new Set(all.map((r) => String(r.name ?? "")));
+    const candidates = new Map();
+    for (const r of all) {
+        if (r.active === false)
+            continue;
+        const key = normSkillName(r.name);
+        if (!seeds.byNorm.has(key))
+            continue;
+        (candidates.get(key) ?? candidates.set(key, []).get(key)).push(String(r.id));
+    }
+    const freeForkName = (base) => {
+        let name = `${base}-local`;
+        for (let n = 2; takenNames.has(name); n++)
+            name = `${base}-local-${n}`;
+        takenNames.add(name);
+        return name;
+    };
+    for (const [key, seed] of seeds.byNorm) {
+        try {
+            const rows = [];
+            for (const id of candidates.get(key) ?? []) {
+                if (!RECORD_ID_RE.test(id))
                     continue;
+                const r = await store.queryFirst(`SELECT id, name, description, body, steps, preconditions, postconditions, source, seed_sha256, created_at FROM ${id}`);
+                if (r[0])
+                    rows.push(r[0]);
+            }
+            // Oldest first, so fork names ("-local", "-local-2", …) and the
+            // surviving seed row are deterministic across runs and installs.
+            rows.sort(compareSkillAge);
+            const seedRows = [];
+            for (const row of rows) {
+                const id = String(row.id);
+                const hash = seedContentHash(row);
+                const unmodifiedSeedCopy = row.source === "seed" && !!row.seed_sha256 && hash === row.seed_sha256;
+                try {
+                    if (unmodifiedSeedCopy) {
+                        seedRows.push(row);
+                    }
+                    else if (hash === seed.sha256) {
+                        await store.queryExec(`UPDATE ${id} SET source = 'seed', seed_sha256 = $sha, name = $name, restamped_at = time::now()`, { sha: seed.sha256, name: seed.name });
+                        report.restamped.push({ seed: seed.name, id, previous_source: row.source ?? null });
+                        seedRows.push({ ...row, source: "seed", seed_sha256: seed.sha256, name: seed.name });
+                    }
+                    else {
+                        // Different content under a shipped name: keep ALL of it, active
+                        // and editable, under a new name. Only the name and provenance
+                        // fields change.
+                        const forkName = freeForkName(seed.name);
+                        // A fork of a (legacy, unstamped or edited) seed row stops being a
+                        // seed row; otherwise a later run would see a source='seed' row
+                        // whose name is not shipped and "retire" it.
+                        const sourceSet = row.source === "seed" ? ", source = 'seed-fork'" : "";
+                        await store.queryExec(`UPDATE ${id} SET name = $fork, forked_from_seed = $seed, forked_at = time::now(), active = true${sourceSet}`, { fork: forkName, seed: seed.name });
+                        report.forks.push({
+                            seed: seed.name, id, fork_name: forkName, previous_name: String(row.name),
+                            previous_source: row.source ?? null, body_len: String(row.body ?? "").length,
+                        });
+                        log.warn(`[maintenance] skill seed reconcile: "${row.name}" (${id}, source=${row.source ?? "none"}) differs from the shipped ` +
+                            `"${seed.name}"; kept it intact as "${forkName}" and restored the shipped skill`);
+                    }
                 }
+                catch (e) {
+                    report.errors++;
+                    swallow.warn(`maintenance:seedReconcile:${seed.name}:${id}`, e);
+                }
+            }
+            // Oldest seed row is the keeper; the rest are archived, not deleted.
+            seedRows.sort(compareSkillAge);
+            const keeper = seedRows[0];
+            for (const dup of seedRows.slice(1)) {
+                try {
+                    await store.queryExec(`UPDATE ${String(dup.id)} SET active = false, archived_at = time::now(), archive_reason = 'seed_duplicate', superseded_by = type::record($keep)`, { keep: String(keeper.id) });
+                    report.archived.push({ seed: seed.name, id: String(dup.id), kept: String(keeper.id) });
+                }
+                catch (e) {
+                    report.errors++;
+                    swallow.warn(`maintenance:seedReconcile:archive:${seed.name}`, e);
+                }
+            }
+            if (!keeper) {
                 // W2-22 (2026-06-10): preconditions/postconditions are option<string>
-                // — binding JS null fails coercion ("found NULL"). All 15 curated
-                // seed skills lack both fields, so EVERY seed CREATE failed (swallowed
-                // per-row below): fresh installs seeded 0 of 15 skills. Build the
-                // CONTENT object conditionally and omit absent keys.
+                // — binding JS null fails coercion ("found NULL"). Omit absent keys.
                 const data = {
-                    name: s.name,
-                    description: s.description,
-                    body: s.body,
-                    steps: s.steps ?? [],
+                    name: seed.name,
+                    description: seed.description,
+                    body: seed.body,
+                    body_len: seed.body.length,
+                    steps: seed.steps,
                     source: "seed",
+                    seed_sha256: seed.sha256,
                     active: true,
                     confidence: 1.0,
                 };
-                if (s.preconditions != null)
-                    data.preconditions = s.preconditions;
-                if (s.postconditions != null)
-                    data.postconditions = s.postconditions;
-                await state.store.queryExec(`CREATE skill CONTENT $data`, { data });
-                inserted++;
+                if (seed.preconditions != null)
+                    data.preconditions = seed.preconditions;
+                if (seed.postconditions != null)
+                    data.postconditions = seed.postconditions;
+                await store.queryExec(`CREATE skill CONTENT $data`, { data });
+                report.created.push(seed.name);
             }
-            catch (e) {
-                swallow.warn(`maintenance:seedSkill:${s.name}`, e);
+            else if (keeper.seed_sha256 !== seed.sha256 || keeper.name !== seed.name) {
+                // An unmodified copy of an older shipped body (or a name variant):
+                // bring it to the shipped version. embedding = NONE so the skill
+                // backfill re-embeds from the new body.
+                const sets = [
+                    "name = $name", "description = $description", "body = $body", "body_len = $body_len",
+                    "steps = $steps", "seed_sha256 = $sha", "embedding = NONE", "updated_at = time::now()",
+                    seed.preconditions != null ? "preconditions = $pre" : "preconditions = NONE",
+                    seed.postconditions != null ? "postconditions = $post" : "postconditions = NONE",
+                ];
+                await store.queryExec(`UPDATE ${String(keeper.id)} SET ${sets.join(", ")}`, {
+                    name: seed.name, description: seed.description, body: seed.body, body_len: seed.body.length,
+                    steps: seed.steps, sha: seed.sha256, pre: seed.preconditions ?? undefined, post: seed.postconditions ?? undefined,
+                });
+                report.upgraded.push(seed.name);
             }
         }
-        if (inserted > 0) {
-            log.info(`[maintenance] skill seed: ${inserted} inserted, ${skipped} already present (${raw.skills.length} total in seed)`);
+        catch (e) {
+            report.errors++;
+            swallow.warn(`maintenance:seedReconcile:${seed.name}`, e);
         }
     }
-    catch (e) {
-        swallow.warn("maintenance:seedSkillsFromJson", e);
+    // Names that left the shipped file become ordinary skills.
+    for (const r of all) {
+        if (r.source !== "seed" || seeds.byNorm.has(normSkillName(r.name)))
+            continue;
+        const id = String(r.id);
+        if (!RECORD_ID_RE.test(id))
+            continue;
+        try {
+            await store.queryExec(`UPDATE ${id} SET source = 'seed-retired', retired_at = time::now() WHERE source = 'seed'`);
+            report.retired.push({ id, name: String(r.name ?? "") });
+        }
+        catch (e) {
+            report.errors++;
+            swallow.warn(`maintenance:seedReconcile:retire:${id}`, e);
+        }
     }
+    const changed = report.created.length + report.upgraded.length + report.restamped.length +
+        report.forks.length + report.archived.length + report.retired.length;
+    if (changed > 0 || report.errors > 0) {
+        log.info(`[maintenance] skill seed reconcile: ${report.created.length} created, ${report.upgraded.length} upgraded, ` +
+            `${report.restamped.length} restamped, ${report.forks.length} forked, ${report.archived.length} duplicate(s) archived, ` +
+            `${report.retired.length} retired, ${report.errors} error(s) (${seeds.byNorm.size} shipped)`);
+        try {
+            const data = {
+                job: "seedSkillsReconcile",
+                status: report.errors > 0 ? "error" : "ok",
+                rows_affected: changed,
+                created: report.created,
+                upgraded: report.upgraded,
+                restamped: report.restamped,
+                forks: report.forks,
+                archived: report.archived,
+                retired: report.retired,
+            };
+            if (report.errors > 0)
+                data.error = `${report.errors} skill row(s) failed to reconcile with the shipped seed; see the daemon log`;
+            await store.queryExec(`CREATE maintenance_runs CONTENT $data`, { data });
+        }
+        catch (e) {
+            swallow("maintenance:seedReconcile:record", e);
+        }
+    }
+    lastSeedReconcileReport = report;
+    return changed;
+}
+let lastSeedReconcileReport;
+/** Tests only: the report of the most recent reconcile in this process. */
+export function __lastSeedReconcileReport() {
+    return lastSeedReconcileReport;
 }
 /** Embed any skill rows that exist without a vector. Created 2026-05-15
  *  when SKILL.md files were migrated into the DB by scripts/migrate-skills-to-db.mjs;
@@ -737,7 +990,7 @@ async function backfillConceptEmbeddings(state) {
         return;
     // M1: this filter mirrors the SELECT's content/name presence predicate so the
     // adaptive count tracks only rows the backfill can actually heal.
-    const activeFilter = ` AND ((content IS NOT NONE AND content != "") OR (name IS NOT NONE AND name != ""))`;
+    const activeFilter = ` AND ((content IS NOT NONE AND ${nonBlank("content")}) OR (name IS NOT NONE AND ${nonBlank("name")}))`;
     await runBackfillBatched(state, "concept", activeFilter, async (batchSize) => {
         try {
             const rows = await state.store.queryFirst(
@@ -757,8 +1010,8 @@ async function backfillConceptEmbeddings(state) {
             `SELECT id, content, name, embedding_target FROM concept
         WHERE (embedding IS NONE OR array::len(embedding) = 0)
           AND (
-            (content IS NOT NONE AND content != "")
-            OR (name IS NOT NONE AND name != "")
+            (content IS NOT NONE AND ${nonBlank("content")})
+            OR (name IS NOT NONE AND ${nonBlank("name")})
           )
         LIMIT ${batchSize}`);
             if (!rows.length)
@@ -775,8 +1028,8 @@ async function backfillConceptEmbeddings(state) {
                 //   2. content — the hot-path column (the common case; embedding_target is
                 //      only persisted when it diverges from content).
                 //   3. name — legacy pre-rename fallback.
-                const contentOrName = row.content && row.content !== "" ? row.content : (row.name ?? "");
-                let target = row.embedding_target && row.embedding_target !== "" ? row.embedding_target : contentOrName;
+                const contentOrName = row.content && row.content.trim() !== "" ? row.content : (row.name ?? "");
+                let target = row.embedding_target && row.embedding_target.trim() !== "" ? row.embedding_target : contentOrName;
                 if (!target)
                     continue;
                 // Content is typically short, but guard with the same 6000-char
@@ -819,12 +1072,13 @@ async function backfillReflectionEmbeddings(state) {
     if (!state.embeddings.isAvailable())
         return;
     // M1: extraWhere mirrors the SELECT's active filter (see runBackfillBatched).
-    const extraWhere = ` AND (active = true OR active IS NONE)`;
+    const extraWhere = ` AND (active = true OR active IS NONE) AND ${nonBlank("text")}`;
     await runBackfillBatched(state, "reflection", extraWhere, async (batchSize) => {
         try {
             const rows = await state.store.queryFirst(`SELECT id, text FROM reflection
         WHERE (embedding IS NONE OR array::len(embedding) = 0)
           AND (active = true OR active IS NONE)
+          AND ${nonBlank("text")}
         LIMIT ${batchSize}`);
             if (!rows.length)
                 return 0;
@@ -865,11 +1119,12 @@ async function backfillMonologueEmbeddings(state) {
         return;
     if (!state.embeddings.isAvailable())
         return;
-    // M1: monologue SELECT has only the embedding-gap predicate → empty extraWhere.
-    await runBackfillBatched(state, "monologue", "", async (batchSize) => {
+    // M1: extraWhere mirrors the SELECT's non-blank content filter.
+    await runBackfillBatched(state, "monologue", ` AND ${nonBlank("content")}`, async (batchSize) => {
         try {
             const rows = await state.store.queryFirst(`SELECT id, content FROM monologue
-        WHERE embedding IS NONE OR array::len(embedding) = 0
+        WHERE (embedding IS NONE OR array::len(embedding) = 0)
+          AND ${nonBlank("content")}
         LIMIT ${batchSize}`);
             if (!rows.length)
                 return 0;
@@ -920,13 +1175,14 @@ async function backfillTurnArchiveEmbeddings(state) {
         return;
     // M1: the old hand-tuned LIMIT 200 (for the one-time 1126-row heal) is now
     // subsumed by the adaptive sizer — a large backlog gets up to ADAPTIVE_MAX/pass.
-    // extraWhere mirrors the SELECT's `text != NONE` filter.
-    const extraWhere = ` AND text != NONE`;
+    // extraWhere mirrors the SELECT's non-blank text filter.
+    const extraWhere = ` AND text != NONE AND ${nonBlank("text")}`;
     await runBackfillBatched(state, "turn_archive", extraWhere, async (batchSize) => {
         try {
             const rows = await state.store.queryFirst(`SELECT id, text FROM turn_archive
         WHERE (embedding IS NONE OR array::len(embedding) = 0)
           AND text != NONE
+          AND ${nonBlank("text")}
         LIMIT ${batchSize}`);
             if (!rows.length)
                 return 0;
@@ -1137,4 +1393,28 @@ async function purgeOldMonologue(state) {
  */
 async function purgeOldTurnArchive(state) {
     return purgeOldContentTable(state, "turn_archive", "timestamp", 100_000, "turn_archive retention (E7)");
+}
+/**
+ * soul_history retention (soul v2, R6). Pinned rows — the legacy snapshot the
+ * migration took, the generated soul, the migration's consolidation — are
+ * kept forever; of the rest only the newest SOUL_HISTORY_RETAIN (300) are
+ * kept. Rows are at most ~10K chars, so the table is bounded at a few MB.
+ * soul_history is a content table, so the trim goes through the gcHardDelete
+ * keystone (snapshot first, then delete, then verify).
+ */
+export async function pruneSoulHistory(state) {
+    if (!state.store.isAvailable())
+        return 0;
+    const countRows = await state.store.queryFirst(`SELECT count() AS n FROM soul_history WHERE pinned != true GROUP ALL`);
+    const over = (countRows[0]?.n ?? 0) - SOUL_HISTORY_RETAIN;
+    if (over <= 0)
+        return 0;
+    const rows = await state.store.queryFirst(`SELECT id, created_at FROM soul_history WHERE pinned != true ORDER BY created_at ASC LIMIT ${Math.min(over, 1_000)}`);
+    const ids = rows.map((r) => String(r.id)).filter((id) => RECORD_ID_RE.test(id) && id.startsWith("soul_history:"));
+    if (ids.length === 0)
+        return 0;
+    const res = await gcHardDelete(state, "soul_history", ids, { reason: "soul_history retention (pinned + newest 300)" });
+    if (res.deleted > 0)
+        log.info(`[maintenance] soul_history retention: removed ${res.deleted} old unpinned row(s) via keystone`);
+    return res.deleted;
 }

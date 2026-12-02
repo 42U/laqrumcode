@@ -27,7 +27,8 @@
 ### System
 | Table | Purpose |
 |-------|---------|
-| `soul` | Graduated identity (singleton) |
+| `soul` | Graduated identity (singleton): v2 `body` + recent `entries`, rendered in `<self_knowledge>` |
+| `soul_history` | Every soul update, rejection and body version (forensics; pinned + newest 300) |
 | `maturity_stage` | Graduation progress |
 | `graduation_event` | Soul graduation timestamps |
 | `retrieval_outcome` | Query→memory quality signals |

@@ -3,6 +3,14 @@
  * Ported from laqrumbrain with SurrealStore injection.
  */
 import type { GlobalPluginState, SessionState } from "../state.js";
+export declare function countExtractionResolvedMemories(store: {
+    queryFirst: (sql: string, b?: Record<string, unknown>) => Promise<unknown[]>;
+}): Promise<{
+    total: number;
+    resolvedByNone: number;
+    resolvedByNotRecord: number;
+    hidden: number;
+}>;
 export declare function createIntrospectToolDef(state: GlobalPluginState, session: SessionState): {
     name: string;
     label: string;
@@ -81,7 +89,16 @@ export declare function createIntrospectToolDef(state: GlobalPluginState, sessio
             type: "text";
             text: string;
         }[];
-        details: import("../recovery.js").ProjectIdRecoveryResult;
+        details: {
+            gemConcepts: {
+                found: number;
+                fixed: number;
+            };
+            memories: {
+                found: number;
+                fixed: number;
+            };
+        };
     } | {
         content: {
             type: "text";

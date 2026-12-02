@@ -18,7 +18,7 @@ const sess = { sessionId: "test" } as unknown as SessionState;
 
 type Existing = { id: string; description: string; body: string } | undefined;
 
-function makeState(opts: { existing: Existing; embedAvailable?: boolean }) {
+function makeState(opts: { existing: Existing; embedAvailable?: boolean; extraRows?: Existing[] }) {
   const updateCalls: { sql: string; params: Record<string, unknown> }[] = [];
   let embedArg: string | null = null;
   const embedAvailable = opts.embedAvailable !== false;
@@ -26,7 +26,11 @@ function makeState(opts: { existing: Existing; embedAvailable?: boolean }) {
   const store = {
     isAvailable: () => true,
     queryFirst: vi.fn(async (sql: string, params: Record<string, unknown>) => {
-      if (/^\s*SELECT/i.test(sql)) return opts.existing ? [opts.existing] : [];
+      // 2026-12: the lookup is deterministic — active rows only, newest first.
+      if (/^\s*SELECT[^]*FROM skill[^]*\(active = true OR active IS NONE\)[^]*ORDER BY created_at DESC/i.test(sql)) {
+        return opts.existing ? [opts.existing, ...(opts.extraRows ?? [])] : [];
+      }
+      if (/^\s*SELECT/i.test(sql)) throw new Error(`unexpected SELECT: ${sql}`);
       if (/^\s*UPDATE/i.test(sql)) {
         updateCalls.push({ sql, params });
         return [{ id: opts.existing?.id ?? "skill:x" }];
@@ -86,7 +90,7 @@ describe("update_skill handler", () => {
   it("errors on a skill that does not exist (no UPDATE issued)", async () => {
     const { state, updateCalls } = makeState({ existing: undefined });
     const res = parse(await handleUpdateSkill(state, sess, { name: "nope", body: "a body long enough to pass the guard." }));
-    expect(res).toMatch(/no skill named/i);
+    expect(res).toMatch(/no active skill named/i);
     expect(updateCalls.length).toBe(0);
   });
 
@@ -113,5 +117,31 @@ describe("update_skill handler", () => {
     expect(embedFn).not.toHaveBeenCalled();
     expect(updateCalls[0].sql).toContain("embedding = NONE");
     expect(updateCalls[0].sql).not.toContain("embedding = $vec");
+  });
+
+  // 2026-12 (design §1): shipped skills are served from the plugin's seed
+  // file; update_skill must not be able to change them, in any spelling.
+  it("refuses a shipped (seed) skill name, including case and separator variants (no SELECT, no UPDATE)", async () => {
+    for (const name of ["laqrumcode-release", "Laqrumcode_Release", "LAQRUMCODE RELEASE"]) {
+      const { state, updateCalls } = makeState({ existing: { ...EXISTING } });
+      const res = parse(await handleUpdateSkill(state, sess, { name, body: "a rewritten release procedure, long enough" }));
+      expect(res).toMatch(/shipped with laqrumcode/);
+      // The suggested name is no longer "<name>-local": that shape is reserved
+      // for reconcile forks, which no write path may create (review 2026-12,
+      // finding 4).
+      expect(res).toContain("my-laqrumcode-release");
+      expect(res).not.toContain("laqrumcode-release-local");
+      expect(updateCalls.length).toBe(0);
+      expect((state.store as unknown as { queryFirst: { mock: { calls: unknown[] } } }).queryFirst.mock.calls.length).toBe(0);
+    }
+  });
+
+  it("refuses to guess when more than one active row has the name", async () => {
+    const { state, updateCalls } = makeState({ existing: { ...EXISTING }, extraRows: [{ id: "skill:def", description: "d", body: "b" }] });
+    const res = parse(await handleUpdateSkill(state, sess, { name: "my-skill", body: "a new body that is long enough to pass" }));
+    expect(res).toMatch(/2 active skills are named "my-skill"/);
+    expect(res).toContain("skill:abc");
+    expect(res).toContain("skill:def");
+    expect(updateCalls.length).toBe(0);
   });
 });

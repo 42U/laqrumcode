@@ -282,7 +282,7 @@ describe("statsAction (live DB)", () => {
     const today = new Date(now).toISOString().slice(0, 10);
     const cacheDir = mkdtempSync(join(tmpdir(), "kc-stats-budget-"));
     const dataDir = mkdtempSync(join(tmpdir(), "kc-stats-budget-data-"));
-    // 9 spawns today; default budget is 50 → 18%, below the 80% alert floor.
+    // 9 spawns today; default budget is 200 → 4.5%, below the 80% alert floor.
     // Force the alert by setting a small budget via env.
     const lines: string[] = [];
     for (let i = 0; i < 9; i++) lines.push(JSON.stringify({ date: today, ts: now - i * 1000, pid: 1000 + i }));

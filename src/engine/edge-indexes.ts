@@ -69,19 +69,26 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   });
 }
 
-/** True when `${table}_inout_unique` exists on the server — used as a
- *  fallback verification when DEFINE errors or times out. INFO FOR INDEX
- *  returns a `{ building: {...} }` object for an existing index and throws
- *  for an unknown one. */
-async function indexExists(store: SurrealStore, table: string): Promise<boolean> {
+/** Verification budget — separate from the DEFINE budget and longer, because
+ *  the verification is what decides whether a table gets flagged and skipped
+ *  on every later boot. 2026-09-24: `related_to` sat flagged for a DEFINE that
+ *  had timed out on a busy boot while the index ALREADY EXISTED on the server
+ *  (INFO FOR TABLE showed it), so every boot warned about a dirty table that
+ *  was clean, and the runbook pointed at a dedup that had nothing to dedup. */
+const EDGE_INDEX_VERIFY_TIMEOUT_MS = 30_000;
+
+/** True when `${table}_inout_unique` exists on the server. Reads INFO FOR
+ *  TABLE (cheap, never throws for an unknown index — the index map simply
+ *  lacks the key) rather than INFO FOR INDEX, which throws for unknown
+ *  indexes and made "missing" and "call failed" indistinguishable. */
+export async function indexExists(store: SurrealStore, table: string): Promise<boolean> {
   const info = await withTimeout(
-    store.queryMulti<Record<string, unknown>>(
-      `INFO FOR INDEX ${table}_inout_unique ON ${table}`,
-    ),
-    EDGE_INDEX_OP_TIMEOUT_MS,
-    `INFO FOR INDEX ${table}`,
+    store.queryMulti<{ indexes?: Record<string, unknown> }>(`INFO FOR TABLE ${table}`),
+    EDGE_INDEX_VERIFY_TIMEOUT_MS,
+    `INFO FOR TABLE ${table}`,
   );
-  return info != null && typeof info === "object";
+  const indexes = info && typeof info === "object" ? info.indexes : undefined;
+  return !!indexes && typeof indexes === "object" && `${table}_inout_unique` in indexes;
 }
 
 export async function ensureEdgeIndexes(
@@ -109,6 +116,18 @@ export async function ensureEdgeIndexes(
   const skipped: string[] = [];
   for (const table of GUARDED_EDGE_TABLES) {
     if (pending[table]) {
+      // Self-heal a stale flag: if the index exists after all (the DEFINE
+      // timed out on a busy boot but had already landed, or an operator armed
+      // it by hand), clear the flag and count the table as armed instead of
+      // warning about it forever. Only a verified-missing index stays flagged.
+      let exists = false;
+      try { exists = await indexExists(store, table); } catch { exists = false; }
+      if (exists) {
+        delete pending[table];
+        defined.push(table);
+        log.warn(`[edge-indexes] ${table}: flagged pending but the UNIQUE index exists — flag cleared`);
+        continue;
+      }
       skipped.push(table);
       continue;
     }
@@ -147,6 +166,9 @@ export async function ensureEdgeIndexes(
   }
 
   if (skipped.length > 0) {
+    // Rewrite the flag file from `pending` so self-healed entries are dropped
+    // and only still-blocked tables remain.
+    for (const t of Object.keys(pending)) if (!skipped.includes(t)) delete pending[t];
     try { writeFileSync(flagPath, JSON.stringify(pending, null, 2)); } catch { /* best-effort */ }
     log.warn(
       `[edge-indexes] ${skipped.length} edge table(s) blocked from UNIQUE (in,out): ` +

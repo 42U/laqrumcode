@@ -136,4 +136,14 @@ export declare function makeCooldownState(): CooldownState;
  *      a finite getTime().
  */
 export declare function parseDatetimeMs(v: unknown): number | null;
+/**
+ * What to do about a pending_work backlog. With auto-drain running, the
+ * daemon's own extractors process the queue (one fresh process per item) and
+ * the model should not drain it itself. Without it, the model drains — but
+ * ONE item per subagent: a subagent that loops over several items reads all
+ * of their untrusted transcripts in one context, which is what the
+ * one-item-per-process isolation exists to prevent. Until 2026-12 this said
+ * "call fetch_pending_work in a loop … until empty", even with auto-drain on.
+ */
+export declare function pendingWorkDrainSuggestion(autoDrainHandles: boolean): string;
 export declare function formatAnomalyBlock(flags: AnomalyFlag[]): string;

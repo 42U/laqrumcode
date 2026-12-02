@@ -17,12 +17,13 @@
  *   LAQRUMCODE_BACKUP_DIR — default ./laqrumcode-semantic-YYYYMMDD-HHMM/
  */
 
-import { Surreal } from "/home/zero/voidorigin/laqrumcode/node_modules/surrealdb/dist/surrealdb.mjs";
+import { createWriteStream } from "node:fs";
+import { Surreal } from "surrealdb";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
-const URL = process.env.SURREAL_URL || "ws://127.0.0.1:8000/rpc";
-import { resolveScriptCred } from "./surreal-cred.mjs";
+const URL = resolveScriptUrl(); // explicit SURREAL_URL, or the default only when its listener is ours/root's
+import { resolveScriptCred, resolveScriptUrl } from "./surreal-cred.mjs";
 const { user: USER, pass: PASS } = resolveScriptCred();
 const NS = process.env.SURREAL_NS || "laqrum";
 const DB = process.env.SURREAL_DB || "memory";
@@ -79,17 +80,34 @@ function rowToJsonLine(row) {
   return JSON.stringify(norm);
 }
 
+/** Rows per fetch — see backup-jsonl.mjs: one whole-table SELECT of a large
+ *  embedded table can drop the websocket and silently lose every later table. */
+const BATCH = Number(process.env.LAQRUMCODE_BACKUP_BATCH) > 0 ? Math.floor(Number(process.env.LAQRUMCODE_BACKUP_BATCH)) : 500;
+
 async function dumpTable(db, table) {
+  let stream = null;
   try {
-    const rows = await db.query(`SELECT * FROM ${table}`);
-    const rs = Array.isArray(rows[0]) ? rows[0] : [];
-    if (rs.length === 0) return { table, count: 0, file: null };
-    const lines = rs.map(rowToJsonLine).join("\n") + "\n";
+    const idRes = await db.query(`SELECT VALUE id FROM ${table}`);
+    const ids = Array.isArray(idRes[0]) ? idRes[0] : [];
+    if (ids.length === 0) return { table, count: 0, expected: 0, file: null };
     const file = join(OUTDIR, `${table}.jsonl`);
-    await writeFile(file, lines, { encoding: "utf8", mode: 0o600 }); // LAQ-SEC-003: graph dump — owner-only
-    return { table, count: rs.length, file };
+    stream = createWriteStream(file, { encoding: "utf8", mode: 0o600 }); // LAQ-SEC-003: graph dump — owner-only
+    const done = new Promise((res, rej) => { stream.on("error", rej); stream.on("finish", res); });
+    let count = 0;
+    for (let i = 0; i < ids.length; i += BATCH) {
+      const res = await db.query(`SELECT * FROM array::flatten([$ids])`, { ids: ids.slice(i, i + BATCH) });
+      for (const r of (Array.isArray(res[0]) ? res[0] : [])) {
+        if (!r) continue;
+        if (!stream.write(rowToJsonLine(r) + "\n")) await new Promise((r2) => stream.once("drain", r2));
+        count++;
+      }
+    }
+    stream.end();
+    await done;
+    return { table, count, expected: ids.length, file };
   } catch (e) {
-    return { table, count: 0, file: null, error: String(e?.message ?? e) };
+    try { stream?.destroy(); } catch { /* best-effort */ }
+    return { table, count: 0, expected: null, file: null, error: String(e?.message ?? e) };
   }
 }
 
@@ -146,7 +164,7 @@ Embeddings are BGE-M3 1024-dimensional. If the target uses a different model:
 ## Notes
 
 - Record ids are preserved in \`table:thingid\` form. The target's loader can keep these or rewrite them; edges reference these ids directly.
-- The \`soul\` row carries the graduated identity. Importing it bootstraps the receiving agent with the source's persona; remove \`soul.jsonl\` before import for a fresh-identity start.
+- The \`soul\` row carries the graduated identity: since soul v2 its \`body\` (one consolidated self-knowledge document, at most 10,000 chars) and recent \`entries\`; the frozen legacy arrays ride along unchanged. Importing it bootstraps the receiving agent with the source's persona; remove \`soul.jsonl\` before import for a fresh-identity start. \`soul_history\` (forensics, including the pre-v2 snapshot) is deliberately not part of the semantic core — use the full jsonl backup for it.
 - \`core_memory\` is intentionally excluded — those are session-pinned directives that should be re-established on the receiving install.
 `;
 
@@ -158,8 +176,9 @@ async function main() {
   await mkdir(OUTDIR, { recursive: true, mode: 0o700 }); // LAQ-SEC-003: full-graph backup dir — owner-only
 
   const db = new Surreal();
-  await db.connect(URL);
-  await db.signin({ username: USER, password: PASS });
+  // Credentials go to connect() so a websocket reconnect re-authenticates
+  // (a bare signin left the session anonymous after a reconnect).
+  await db.connect(URL, { authentication: { username: USER, password: PASS } });
   await db.use({ namespace: NS, database: DB });
 
   const results = { nodes: [], edges: [] };
@@ -207,6 +226,17 @@ async function main() {
   console.log(`\nWrote ${metadata.totals.total_rows} knowledge rows to ${OUTDIR}`);
   console.log(`Project ids referenced (need mapping on target): ${projectRefs.length}`);
   await db.close();
+  // A backup that is missing tables must never look like a success.
+  const all = [...results.nodes, ...results.edges];
+  const realFailures = all.filter((r) => r.error && !/does not exist|not found|not defined/i.test(r.error));
+  const short = all.filter((r) => !r.error && r.expected != null && r.count < r.expected - Math.max(5, Math.ceil(r.expected * 0.001)));
+  if (realFailures.length > 0 || short.length > 0) {
+    console.error(`\nBACKUP INCOMPLETE — do not rely on it:`);
+    for (const r of realFailures) console.error(`  ${r.table}: ${r.error}`);
+    for (const r of short) console.error(`  ${r.table}: exported ${r.count} of ${r.expected} rows`);
+    process.exit(2);
+  }
+  console.log("Backup complete: every table exported without error.");
 }
 
 main().catch(e => { console.error("backup-semantic failed:", e); process.exit(1); });

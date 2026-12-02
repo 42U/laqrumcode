@@ -47,6 +47,7 @@ import {
   PORT_OFFSET_RANGE,
 } from "../src/mcp-client/daemon-spawn.js";
 import { IpcClient } from "../src/mcp-client/ipc-client.js";
+import { DaemonAuth } from "../src/daemon/mutual-auth.js";
 import { DEFAULT_DAEMON_TCP_PORT, PROTOCOL_VERSION } from "../src/shared/ipc-types.js";
 
 const SILENT_LOG = { info: () => {}, warn: () => {}, error: () => {} };
@@ -162,12 +163,18 @@ describe("S6: handshake token file is per-user and 0600", () => {
 
 // ── Layer 2: handshake-token enforcement over the REAL wire ───────────────
 
-/** Fake daemon that replicates daemon/index.ts's EXACT inline token check in
- *  meta.handshake: if it was started with a token, a client's params.handshake
- *  must match or the handshake errors (HANDLER_ERROR family). meta.health is
- *  always answered (liveness must never require the token). */
-function startTokenDaemon(opts: { token: string | null }): Promise<{ server: Server; port: number }> {
-  const server = createServer((sock) => {
+/** Fake daemon running the PRODUCTION auth logic (DaemonAuth) that
+ *  daemon/index.ts wires into meta.challenge / meta.handshake. Started with a
+ *  token it behaves like a TCP-bound daemon; with null, like a UDS-only one.
+ *  It records every request so tests can assert what a client actually SENT
+ *  (LAQ-SEC-010: the raw token must never cross a TCP connection). */
+function startTokenDaemon(opts: { token: string | null; socketPath?: string }): Promise<{ server: Server; port: number; seen: Array<{ method?: string; params?: any }> }> {
+  const seen: Array<{ method?: string; params?: any }> = [];
+  const auth = new DaemonAuth(opts.token, () => {
+    const a = server.address();
+    return a && typeof a === "object" ? a.port : null;
+  });
+  const server: Server = createServer((sock) => {
     let buf = "";
     sock.on("data", (c) => {
       buf += c.toString("utf8");
@@ -176,22 +183,21 @@ function startTokenDaemon(opts: { token: string | null }): Promise<{ server: Ser
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        let msg: { id?: number; method?: string; params?: { handshake?: string } };
+        let msg: { id?: number; method?: string; params?: any };
         try { msg = JSON.parse(line); } catch { continue; }
         if (typeof msg.id !== "number") continue;
+        seen.push({ method: msg.method, params: msg.params });
         const reply = (result: unknown) =>
           sock.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n");
         const fail = (message: string) =>
           sock.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32003, message } }) + "\n");
 
         if (msg.method === "meta.health") {
-          reply({ ok: true, stats: { activeClients: 1 } });
+          reply({ ok: true });
+        } else if (msg.method === "meta.challenge") {
+          try { reply(auth.challenge(msg.params, sock)); } catch (e) { fail((e as Error).message); }
         } else if (msg.method === "meta.handshake") {
-          if (opts.token !== null) {
-            const presented = typeof msg.params?.handshake === "string" ? msg.params.handshake : "";
-            const ok = presented.length === opts.token.length && presented === opts.token;
-            if (!ok) { fail("handshake token mismatch — this daemon belongs to a different OS user"); continue; }
-          }
+          if (!auth.verifyHandshake(msg.params, sock)) { fail("handshake token mismatch — this daemon belongs to a different OS user"); continue; }
           reply({
             daemonVersion: "0.0.0-fake",
             protocolVersion: PROTOCOL_VERSION,
@@ -208,62 +214,88 @@ function startTokenDaemon(opts: { token: string | null }): Promise<{ server: Ser
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
+    const onUp = () => {
       server.removeListener("error", reject);
       const addr = server.address();
-      resolve({ server, port: addr && typeof addr === "object" ? addr.port : 0 });
-    });
+      resolve({ server, port: addr && typeof addr === "object" ? addr.port : 0, seen });
+    };
+    if (opts.socketPath) server.listen(opts.socketPath, onUp);
+    else server.listen(0, "127.0.0.1", onUp);
   });
 }
 
-describe("S6: a TCP daemon rejects a missing/wrong per-user token and accepts the right one", () => {
-  let fake: { server: Server; port: number } | null = null;
+describe("S6 + LAQ-SEC-010: a TCP daemon and its client authenticate EACH OTHER", () => {
+  let fake: { server: Server; port: number; seen: Array<{ method?: string; params?: any }> } | null = null;
+  let client: IpcClient | null = null;
+  let dir: string | null = null;
+  const prevHome = process.env.HOME;
   afterEach(async () => {
+    try { client?.close(); } catch {}
+    client = null;
     if (fake) { await new Promise<void>((r) => fake!.server.close(() => r())); fake = null; }
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (dir) { try { rmSync(dir, { recursive: true, force: true }); } catch {} dir = null; }
   });
 
   const SECRET = "deadbeef".repeat(8); // 64 hex chars, like randomBytes(32).toString("hex")
+  const tcpClient = (port: number) =>
+    new IpcClient({ socketPath: null, tcpHost: "127.0.0.1", tcpPort: port, log: SILENT_LOG, defaultTimeoutMs: 3_000 });
 
-  it("rejects a client that presents NO token (the cross-user adoption case)", async () => {
+  it("a client with NO token file refuses the daemon and sends it nothing (the cross-user case)", async () => {
     fake = await startTokenDaemon({ token: SECRET });
-    const client = new IpcClient({ socketPath: null, tcpHost: "127.0.0.1", tcpPort: fake.port, log: SILENT_LOG, defaultTimeoutMs: 3_000 });
+    // A different OS user cannot read the daemon owner's 0600 token file —
+    // modelled as an empty home.
+    dir = mkdtempSync(join(tmpdir(), "kc-s6-empty-home-"));
+    process.env.HOME = dir;
+    client = tcpClient(fake.port);
     await client.connect();
-    // No token passed and no token file in this user's home → handshake() sends
-    // nothing → daemon rejects. (A different OS user can't read the 0600 file,
-    // so this is exactly their experience after a port collision.)
-    await expect(client.handshake({ pid: 1, version: "test", sessionId: "s" }, undefined)).rejects.toThrow(/token mismatch/);
-    client.close();
+    await expect(client.handshake({ pid: 1, version: "test", sessionId: "s" })).rejects.toThrow(/no daemon token file/);
+    expect(fake.seen).toEqual([]); // not even a challenge — there is nothing to verify against
   });
 
-  it("rejects a client that presents the WRONG token", async () => {
+  it("a client holding a DIFFERENT token detects the mismatch itself and never handshakes", async () => {
     fake = await startTokenDaemon({ token: SECRET });
-    const client = new IpcClient({ socketPath: null, tcpHost: "127.0.0.1", tcpPort: fake.port, log: SILENT_LOG, defaultTimeoutMs: 3_000 });
+    client = tcpClient(fake.port);
     await client.connect();
     await expect(
       client.handshake({ pid: 1, version: "test", sessionId: "s" }, "f".repeat(64)),
-    ).rejects.toThrow(/token mismatch/);
-    client.close();
+    ).rejects.toThrow(/failed laqrumcode daemon authentication/);
+    expect(fake.seen.map((r) => r.method)).toEqual(["meta.challenge"]);
+    expect(JSON.stringify(fake.seen)).not.toContain("f".repeat(64));
   });
 
-  it("ACCEPTS a client that presents the correct token", async () => {
+  it("ACCEPTS a client holding the correct token — which proves it instead of sending it", async () => {
     fake = await startTokenDaemon({ token: SECRET });
-    const client = new IpcClient({ socketPath: null, tcpHost: "127.0.0.1", tcpPort: fake.port, log: SILENT_LOG, defaultTimeoutMs: 3_000 });
+    client = tcpClient(fake.port);
     await client.connect();
     const resp = await client.handshake({ pid: 1, version: "test", sessionId: "s" }, SECRET);
-    client.close();
     expect(resp.protocolVersion).toBe(PROTOCOL_VERSION);
     expect(resp.daemonVersion).toBe("0.0.0-fake");
+    const hs = fake.seen.find((r) => r.method === "meta.handshake");
+    expect(hs?.params?.handshake).toBeUndefined();
+    expect(hs?.params?.handshakeProof).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(fake.seen)).not.toContain(SECRET);
   });
 
-  it("a UDS-style daemon with NO token accepts a tokenless handshake (back-compat unchanged)", async () => {
-    // token:null models the Unix-socket daemon (already 0600-isolated). The
-    // existing tokenless handshake path must keep working untouched.
-    fake = await startTokenDaemon({ token: null });
-    const client = new IpcClient({ socketPath: null, tcpHost: "127.0.0.1", tcpPort: fake.port, log: SILENT_LOG, defaultTimeoutMs: 3_000 });
+  it("the daemon still rejects a raw WRONG token and accepts a raw RIGHT one (clients <= 0.9.0)", () => {
+    const auth = new DaemonAuth(SECRET, () => 1234);
+    expect(auth.verifyHandshake({ handshake: "f".repeat(64) }, {})).toBe(false);
+    expect(auth.verifyHandshake({}, {})).toBe(false);
+    expect(auth.verifyHandshake({ handshake: SECRET }, {})).toBe(true);
+  });
+
+  it("a UDS daemon with NO token accepts a tokenless handshake (back-compat unchanged)", async () => {
+    if (process.platform === "win32") return;
+    // The Unix-socket daemon is already 0600-isolated: no token, no challenge.
+    dir = mkdtempSync(join(tmpdir(), "kc-s6-uds-"));
+    process.env.HOME = dir; // no token file readable → nothing attached
+    const socketPath = join(dir, "d.sock");
+    fake = await startTokenDaemon({ token: null, socketPath });
+    client = new IpcClient({ socketPath, log: SILENT_LOG, defaultTimeoutMs: 3_000 });
     await client.connect();
     const resp = await client.handshake({ pid: 1, version: "test", sessionId: "s" });
-    client.close();
     expect(resp.protocolVersion).toBe(PROTOCOL_VERSION);
+    expect(fake.seen.map((r) => r.method)).toEqual(["meta.handshake"]);
   });
 });
 
