@@ -2,7 +2,7 @@
 /**
  * Cross-platform laqrumcode hook proxy.
  *
- * Replacement for hook-proxy.sh that works on Windows without Git Bash.
+ * Replaces the former bash proxy (hook-proxy.sh, removed in 0.9.1); works on Windows without Git Bash.
  * Forwards Claude Code hook events to the MCP server's internal HTTP API
  * via Unix socket on POSIX, or TCP on Windows (the MCP exposes both).
  *
@@ -11,7 +11,7 @@
  *   fails open (returns "{}") if the MCP server is unreachable, so Claude
  *   Code's pipeline never gets blocked by a broken laqrumcode install.
  *
- * Discovery (mirrors hook-proxy.sh):
+ * Discovery:
  *   1. Per-PID Unix sockets at $HOME/.laqrumcode-<pid>.sock — newest-first by
  *      mtime, skip stale (PID dead). POSIX-only.
  *   2. Legacy shared Unix socket at $HOME/.laqrumcode.sock. POSIX-only.
@@ -303,6 +303,32 @@ async function postJsonTcp({ port, eventName, bodyBuf, token }) {
  *  Fire-and-forget — this hook call returns a warning; the NEXT hook call
  *  will find the daemon alive. Checks the daemon PID file to avoid racing
  *  with the MCP client's ensureDaemon() or another hook-proxy invocation. */
+// LAQ-SEC-018: the daemon outlives this session and serves every project, so
+// it must not keep this session's tokens, session id or NODE_OPTIONS preload.
+// Standalone copy of src/shared/spawn-env.ts (this script must run without
+// dist/); test/fix-laq-sec-2026-12.test.ts asserts the two agree.
+const SESSION_SCOPED_RE = /^(?:CLAUDE_CODE_.*|CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_PROJECT_DIR|VSCODE_.*|LAQRUMCODE_SESSION_ID|LAQRUMCODE_DRAIN_SESSION|LAQRUMCODE_ALLOW_LEGACY_TCP_DAEMON|NODE_OPTIONS|NODE_TLS_REJECT_UNAUTHORIZED|BASH_ENV)$/i;
+const CREDENTIAL_SHAPED_RE =
+  /(?:(?:^|_)(?:TOKEN|SECRET|SECRETS|PASSWORD|PASSWD|PASS|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|CREDENTIALS|AUTH|ASKPASS|COOKIE|SESSION_KEY)(?:_|$)|(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|APIKEY|CREDENTIALS?)$|(?:^|_)(?:KEY|PAT|DSN|SK|JWT)$|_PWD$|WEBHOOK|^(?:DATABASE|DB|REDIS|MONGO(?:DB)?|POSTGRES(?:QL)?|MYSQL|AMQP|RABBITMQ)_(?:URL|URI)$|^KUBECONFIG$)/i;
+const ALWAYS_KEPT_RE = /^(?:LAQRUMCODE_.*|SURREAL_.*|NPM_TOKEN|NODE_AUTH_TOKEN|YARN_NPM_AUTH_TOKEN|npm_config_.*)$/i;
+
+function isDaemonEnvDenied(name) {
+  if (SESSION_SCOPED_RE.test(name)) return true;
+  if (ALWAYS_KEPT_RE.test(name)) return false;
+  return CREDENTIAL_SHAPED_RE.test(name);
+}
+
+function daemonSpawnEnv(base) {
+  const env = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined || isDaemonEnvDenied(k)) continue;
+    env[k] = v;
+  }
+  const nodeOptions = base.LAQRUMCODE_DAEMON_NODE_OPTIONS;
+  if (typeof nodeOptions === "string" && nodeOptions.trim() !== "") env.NODE_OPTIONS = nodeOptions;
+  return env;
+}
+
 function trySpawnDaemon() {
   if (IS_PART) return; // the primary command of this event handles recovery
   // 0700: the cache dir holds the hook-API token, logs and lock files. Mode
@@ -366,7 +392,7 @@ function trySpawnDaemon() {
     const child = spawn(process.execPath, [daemonScript], {
       detached: true,
       stdio: ["ignore", logFd, logFd],
-      env: process.env,
+      env: daemonSpawnEnv(process.env),
       // Never the current project's directory: the daemon outlives this
       // session and serves every other one (see daemon-spawn.ts).
       cwd: HOME,

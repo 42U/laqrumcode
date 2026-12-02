@@ -18,11 +18,20 @@ import { log } from "./log.js";
 const DEBUG = process.env.LAQRUMCODE_DEBUG === "1";
 /**
  * Canonical SurrealDB record-id validator. Matches `table:id` where the table
- * is a JS-style identifier and the id is `[a-zA-Z0-9_-]+`. Re-exported from
+ * is a JS-style identifier and the id is `[a-zA-Z0-9_]+`. Re-exported from
  * here so every caller that needs to reject malformed ids before a query
  * shares one source of truth.
+ *
+ * LAQ-SEC-019: NO hyphen. Validated ids are interpolated BARE into SurrealQL,
+ * and SurrealQL reads `--` as a line comment: `pending_work:x--y` made
+ * `SELECT id FROM pending_work:x--y WHERE status = "processing"` run as
+ * `SELECT id FROM pending_work:x` — the guard clause gone (reproduced on
+ * SurrealDB 3.1.4). A single hyphen is no better: `t:a-b` parses as a
+ * subtraction and errors. An id that really contains a hyphen is only valid
+ * in the escaped form (t:⟨a-b⟩ / t:`a-b`), which this pattern has never
+ * accepted, so nothing that worked before is refused now.
  */
-export const RECORD_ID_RE = /^[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z0-9_\-]+$/;
+export const RECORD_ID_RE = /^[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z0-9_]+$/;
 /**
  * Internal: extract a printable message from any thrown value. Used by the
  * three swallow variants so the "Error vs unknown vs null" coercion lives in

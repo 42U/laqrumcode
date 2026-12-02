@@ -1590,8 +1590,9 @@ describe("2026-12 Opus review round: contained fixes", () => {
 
   it("daemon and drain do not run in (or load settings from) a project directory", async () => {
     const spawnSrc = readFileSync(join(REPO, "src", "mcp-client", "daemon-spawn.ts"), "utf8");
-    expect(spawnSrc).toMatch(/env: process\.env,[\s\S]{0,500}cwd: DEFAULT_HOME,/);
-    expect(readFileSync(join(REPO, "hooks", "scripts", "hook-proxy.cjs"), "utf8")).toMatch(/env: process\.env,[\s\S]{0,300}cwd: HOME,/);
+    // LAQ-SEC-018 (2026-12): the env is now the filtered daemonSpawnEnv(), not process.env.
+    expect(spawnSrc).toMatch(/env: daemonSpawnEnv\(process\.env\),[\s\S]{0,500}cwd: DEFAULT_HOME,/);
+    expect(readFileSync(join(REPO, "hooks", "scripts", "hook-proxy.cjs"), "utf8")).toMatch(/env: daemonSpawnEnv\(process\.env\),[\s\S]{0,300}cwd: HOME,/);
     const { __testing } = await import("../src/daemon/auto-drain.js");
     const cache = tmp("dw-");
     const wd: string = __testing.drainWorkDir(cache);

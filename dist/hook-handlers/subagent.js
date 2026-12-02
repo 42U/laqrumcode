@@ -16,7 +16,7 @@
  *   - fallback: exact-match SELECT by correlation_key (NEVER guess by recency —
  *     a SubagentStop that re-fires would close the wrong subagent's row)
  */
-import { swallow, isUniqueViolation } from "../engine/errors.js";
+import { swallow, isUniqueViolation, RECORD_ID_RE } from "../engine/errors.js";
 import { log } from "../engine/log.js";
 import { redactForWrite } from "../engine/write-guard.js";
 /**
@@ -134,7 +134,7 @@ export async function handleSubagentStop(state, payload) {
             // below, which now also gets debug-demoted for the agent_id-only case.
         }
         if (subagentId) {
-            if (!/^[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z0-9_\-]+$/.test(subagentId))
+            if (!RECORD_ID_RE.test(subagentId))
                 return {};
             await store.queryExec(`UPDATE ${subagentId} SET
            ended_at = time::now(),

@@ -46,7 +46,17 @@ export declare function hasMigratableFiles(workspaceDir: string): Promise<boolea
  * Only touches files that belong to OpenClaw. User project files
  * (README.md, package.json, src/, docs/, etc.) are never touched.
  */
-export declare function migrateWorkspace(workspaceDir: string, store: SurrealStore, embeddings: EmbeddingService): Promise<MigrationResult>;
+/**
+ * What a migration of `workspaceDir` WOULD ingest and move — reads file names
+ * only, writes nothing (LAQ-SEC-017: the model-reachable half of the tool).
+ */
+export declare function previewWorkspaceMigration(workspaceDir: string, store: SurrealStore): Promise<{
+    alreadyMigrated: boolean;
+    files: string[];
+}>;
+export declare function migrateWorkspace(workspaceDir: string, store: SurrealStore, embeddings: EmbeddingService, opts?: {
+    projectId?: string;
+}): Promise<MigrationResult>;
 /** True if a SKILL.md is already a DB-resident stub (body points at get_skill_body). */
 export declare function isSkillStub(content: string): boolean;
 /** Write the canonical 5-line DB-resident stub for a skill, idempotently.

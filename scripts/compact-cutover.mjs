@@ -25,17 +25,18 @@
  *             migration window). Guarantees no data loss vs the old store.
  *
  * Env: SURREAL_USER/PASS (root/root), LAQRUMCODE_COMPACT_STAGE_DIR
- *      (/mnt/money/voidorigin/laqrumcode-compact), image surrealdb/surrealdb:v3.1.4.
+ *      (default ~/.laqrumcode/compact), image surrealdb/surrealdb:v3.1.4,
+ *      LAQRUMCODE_COMPACT_STORE_UID (uid the database image runs as, default 65532).
  * NEVER deletes the old store. Production swap is done by the human-run bash
  * around this tool, not by this tool.
  */
-import { execSync } from "node:child_process";
-import { mkdirSync, existsSync, statSync, createReadStream } from "node:fs";
+import { existsSync, statSync, createReadStream } from "node:fs";
+import { DEFAULT_STAGE, privateDir, resetStoreDir, startScratch, storeSize, removeContainer, stopContainer } from "./compact-common.mjs";
 import { join } from "node:path";
 
 import { resolveScriptCred } from "./surreal-cred.mjs";
 const { user: USER, pass: PASS } = resolveScriptCred();
-const STAGE = process.env.LAQRUMCODE_COMPACT_STAGE_DIR || "/mnt/money/voidorigin/laqrumcode-compact";
+const STAGE = process.env.LAQRUMCODE_COMPACT_STAGE_DIR || DEFAULT_STAGE;
 const IMAGE = "surrealdb/surrealdb:v3.1.4";
 const SCRATCH = "laqrumcode-cutover-build";
 const PORT = Number(process.env.LAQRUMCODE_COMPACT_PORT) || 8940;
@@ -49,7 +50,6 @@ const NAMESPACES = [
   { ns: "kong", db: "memory", file: join(STAGE, "legacy-kong--memory.surql") },
 ];
 
-function sh(cmd) { return execSync(cmd, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); }
 
 async function sql(base, q, ns, db) {
   const res = await fetch(`${base}/sql`, {
@@ -157,11 +157,17 @@ async function build() {
     if (!existsSync(n.file)) throw new Error(`missing export for ${n.ns}/${n.db}: ${n.file} — export it first`);
     console.log(`  export present: ${n.ns}/${n.db} = ${(statSync(n.file).size / 1e9).toFixed(2)}GB`);
   }
-  mkdirSync(FRESH_DIR, { recursive: true });
-  // Fresh must mean fresh (compact-store G1): wipe + open perms via docker (image is nonroot).
-  try { sh(`sudo docker rm -f ${SCRATCH}`); } catch { /* not running */ }
-  sh(`sudo docker run --rm -v ${FRESH_DIR}:/wipe alpine sh -c "rm -rf /wipe/* /wipe/.[!.]* 2>/dev/null; chmod 777 /wipe; true"`);
-  sh(`sudo docker run -d --name ${SCRATCH} -p 127.0.0.1:${PORT}:8000 -v ${FRESH_DIR}:/mydata ${IMAGE} start surrealkv:/mydata/${STORE_SUBDIR} --user ${USER} --pass ${PASS}`);
+  privateDir(STAGE);
+  // Fresh must mean fresh (compact-store G1): wipe via docker (image is
+  // nonroot). LAQ-SEC-021: this directory BECOMES the live store, so it is
+  // chowned to the image's uid and closed (0700) rather than chmod 777, and
+  // the credential goes in on stdin, not argv.
+  try { removeContainer(SCRATCH); } catch { /* not running */ }
+  resetStoreDir(FRESH_DIR);
+  startScratch({
+    name: SCRATCH, port: PORT, dataDir: FRESH_DIR, image: IMAGE,
+    storePath: `surrealkv:/mydata/${STORE_SUBDIR}`, user: USER, pass: PASS, stageDir: STAGE,
+  });
   const scratch = `http://127.0.0.1:${PORT}`;
   const scratchWs = `ws://127.0.0.1:${PORT}/rpc`;
   if (!await waitHealthy(scratch)) throw new Error("scratch did not become healthy");
@@ -196,9 +202,9 @@ async function build() {
 
   // Stop the scratch container so surrealkv flushes & closes the store before we move it.
   console.log("  stopping scratch container (flush store)…");
-  sh(`sudo docker stop ${SCRATCH}`);
-  sh(`sudo docker rm ${SCRATCH}`);
-  const sz = sh(`sudo du -sh ${FRESH_DIR}/${STORE_SUBDIR} 2>/dev/null | cut -f1 || true`);
+  stopContainer(SCRATCH);
+  removeContainer(SCRATCH, { force: false });
+  const sz = storeSize(FRESH_DIR);
   console.log(`\n  FRESH STORE: ${FRESH_DIR}/${STORE_SUBDIR}  (size ${sz})`);
   console.log(`  VERDICT: ${allOk ? "VERIFIED — all namespaces complete & index-sane" : "NOT CLEAN — do NOT cut over"}`);
   process.exit(allOk ? 0 : 1);

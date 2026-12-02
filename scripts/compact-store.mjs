@@ -28,10 +28,11 @@
  * Env: SURREAL_URL/USER/PASS/NS/DB (defaults = production),
  *      LAQRUMCODE_COMPACT_NEW_VERSION (default v3.1.4),
  *      LAQRUMCODE_COMPACT_PORT (default 8940),
- *      LAQRUMCODE_COMPACT_STAGE_DIR (default /mnt/money/voidorigin/laqrumcode-compact)
+ *      LAQRUMCODE_COMPACT_STAGE_DIR (default ~/.laqrumcode/compact; created 0700),
+ *      LAQRUMCODE_COMPACT_STORE_UID (uid the database image runs as, default 65532)
  */
-import { execSync } from "node:child_process";
-import { mkdirSync, statSync, createWriteStream } from "node:fs";
+import { statSync, createWriteStream, chmodSync } from "node:fs";
+import { DEFAULT_STAGE, privateDir, freeBytes as stageFreeBytes, resetStoreDir, startScratch, storeSize, removeContainer } from "./compact-common.mjs";
 import { join } from "node:path";
 
 const HTTP_BASE = (process.env.SURREAL_URL || "ws://127.0.0.1:8000/rpc")
@@ -42,11 +43,10 @@ const NS = process.env.SURREAL_NS || "laqrum";
 const DB = process.env.SURREAL_DB || "memory";
 const NEW_VERSION = process.env.LAQRUMCODE_COMPACT_NEW_VERSION || "v3.1.4";
 const PORT = Number(process.env.LAQRUMCODE_COMPACT_PORT) || 8940;
-const STAGE = process.env.LAQRUMCODE_COMPACT_STAGE_DIR || "/mnt/money/voidorigin/laqrumcode-compact";
+const STAGE = process.env.LAQRUMCODE_COMPACT_STAGE_DIR || DEFAULT_STAGE;
 const CLEANUP = process.argv.includes("--cleanup");
 const SCRATCH = "laqrumcode-compact-test";
 
-function sh(cmd) { return execSync(cmd, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); }
 
 async function sql(base, q) {
   const res = await fetch(`${base}/sql`, {
@@ -180,7 +180,7 @@ async function namespaceSweep(httpBase) {
     const out = join(STAGE, `legacy-${e.ns}--${e.db}.surql`);
     const res = await fetch(`${httpBase}/export`, { headers: { Authorization: auth, Accept: "application/octet-stream", "surreal-ns": e.ns, "surreal-db": e.db } });
     if (!res.ok || !res.body) { console.log(`      ${e.ns}/${e.db} (${e.rows} rows): EXPORT FAILED ${res.status}`); continue; }
-    await pipeline(Readable.fromWeb(res.body), createWriteStream(out));
+    await pipeline(Readable.fromWeb(res.body), createWriteStream(out, { mode: 0o600 }));
     console.log(`      ${e.ns}/${e.db}: ${e.rows} rows → ${out}`);
   }
 }
@@ -189,9 +189,9 @@ async function main() {
   console.log(`compact-store — source ${HTTP_BASE} ns=${NS} db=${DB} → fresh surrealdb ${NEW_VERSION} on :${PORT}`);
 
   // ── Disk discipline: receipts BEFORE any bulk write ──
-  mkdirSync(STAGE, { recursive: true });
-  const dfLine = sh(`df -B1 --output=avail ${STAGE} | tail -1`);
-  const freeBytes = Number(dfLine);
+  // LAQ-SEC-021: the stage dir holds a full copy of the graph — owner-only.
+  privateDir(STAGE);
+  const freeBytes = stageFreeBytes(STAGE);
   console.log(`  stage dir: ${STAGE} — free ${(freeBytes / 1e9).toFixed(1)}GB`);
   // Logical export is bounded by live data (~sub-GB measured); require 10GB
   // headroom anyway so a surprise can never fill the volume.
@@ -217,7 +217,8 @@ async function main() {
     },
   });
   if (!res.ok || !res.body) throw new Error(`/export failed: ${res.status}`);
-  const file = createWriteStream(exportPath);
+  const file = createWriteStream(exportPath, { mode: 0o600 });
+  file.on("open", () => { try { chmodSync(exportPath, 0o600); } catch { /* best-effort: a pre-existing file keeps its old mode otherwise */ } });
   const { Readable } = await import("node:stream");
   const { pipeline } = await import("node:stream/promises");
   await pipeline(Readable.fromWeb(res.body), file);
@@ -227,15 +228,20 @@ async function main() {
 
   // ── 3. Fresh scratch store on the new version ──
   console.log(`  [3/6] starting scratch ${NEW_VERSION} (container ${SCRATCH}, fresh store)…`);
-  try { sh(`sudo docker rm -f ${SCRATCH}`); } catch { /* not running */ }
+  try { removeContainer(SCRATCH); } catch { /* not running */ }
   const dataDir = join(STAGE, "fresh-store");
   // QA G1: "fresh" must mean fresh — a leftover store from a prior run would
-  // make the import collide/double. Reset + open permissions via docker
-  // (NOPASSWD is docker-only; the v3.1.4 image runs NON-root, and a
-  // root-owned bind dir dies with "IO error: Permission denied" — live-hit
-  // on the first run, 2026-06-12).
-  sh(`sudo docker run --rm -v ${dataDir}:/wipe alpine sh -c "rm -rf /wipe/* /wipe/.[!.]* 2>/dev/null; chmod 777 /wipe; true"`);
-  sh(`sudo docker run -d --name ${SCRATCH} -p 127.0.0.1:${PORT}:8000 -v ${dataDir}:/mydata surrealdb/surrealdb:${NEW_VERSION} start surrealkv:/mydata/laqrumdb --user ${USER} --pass ${PASS}`);
+  // make the import collide/double. Reset via docker (NOPASSWD is
+  // docker-only; the v3.1.4 image runs NON-root, and a root-owned bind dir
+  // dies with "IO error: Permission denied" — live-hit on the first run,
+  // 2026-06-12). LAQ-SEC-021: the dir is CHOWNED to the image's uid and
+  // closed (0700) — it was chmod 777, which let every local user read and
+  // replace the store — and the credential goes in on stdin, not argv.
+  resetStoreDir(dataDir);
+  startScratch({
+    name: SCRATCH, port: PORT, dataDir, image: `surrealdb/surrealdb:${NEW_VERSION}`,
+    storePath: "surrealkv:/mydata/laqrumdb", user: USER, pass: PASS, stageDir: STAGE,
+  });
   const target = `http://127.0.0.1:${PORT}`;
   // Readiness poll (QA G2: fixed sleep was flaky) — up to 30s.
   let ready = false;
@@ -295,14 +301,14 @@ async function main() {
   const noidxRows = noidx?.[0]?.result?.length ?? 0;
   console.log(`    index-sanity: ASC-via-index=${ascRows} NOINDEX=${noidxRows} ${ascRows === noidxRows ? "OK" : "INDEX LYING"}`);
   // surreal images ship no `du` — measure the bind dir from the host side.
-  const freshSize = sh(`sudo docker run --rm -v ${dataDir}:/s:ro alpine du -sh /s 2>/dev/null | cut -f1 || true`) || "(unavailable)";
+  const freshSize = storeSize(dataDir);
   console.log(`    fresh store size: ${freshSize}`);
 
   const verdict = mismatches === 0 && ascRows === noidxRows;
   console.log(`\n  VERDICT: ${verdict ? "VERIFIED — fresh store is complete and index-sane" : `NOT CLEAN — ${mismatches} count mismatch(es)${ascRows !== noidxRows ? " + index differential" : ""}`}`);
 
   if (CLEANUP) {
-    sh(`sudo docker rm -f ${SCRATCH}`);
+    removeContainer(SCRATCH);
     console.log("  scratch container removed (--cleanup).");
   } else if (verdict) {
     console.log(`

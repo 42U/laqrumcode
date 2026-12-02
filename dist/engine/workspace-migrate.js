@@ -93,7 +93,21 @@ export async function hasMigratableFiles(workspaceDir) {
  * Only touches files that belong to OpenClaw. User project files
  * (README.md, package.json, src/, docs/, etc.) are never touched.
  */
-export async function migrateWorkspace(workspaceDir, store, embeddings) {
+/**
+ * What a migration of `workspaceDir` WOULD ingest and move — reads file names
+ * only, writes nothing (LAQ-SEC-017: the model-reachable half of the tool).
+ */
+export async function previewWorkspaceMigration(workspaceDir, store) {
+    let alreadyMigrated = false;
+    try {
+        const marker = await store.queryFirst(`SELECT id FROM artifact WHERE path = 'workspace-migration' AND type = 'migration-marker' LIMIT 1`);
+        alreadyMigrated = marker.length > 0;
+    }
+    catch { /* table may not exist yet */ }
+    const files = await collectOpenClawFiles(workspaceDir);
+    return { alreadyMigrated, files: files.map((f) => f.relPath) };
+}
+export async function migrateWorkspace(workspaceDir, store, embeddings, opts = {}) {
     const result = {
         ingested: 0,
         skills: 0,
@@ -183,7 +197,7 @@ export async function migrateWorkspace(workspaceDir, store, embeddings) {
             result.details.push(`Ingested: ${file.relPath} (${fileType})`);
             // Also create memory records for content-rich files
             if (shouldCreateMemories(fileType)) {
-                const memCount = await ingestAsMemories(file.content, fileType, store, embeddings);
+                const memCount = await ingestAsMemories(file.content, fileType, store, embeddings, opts.projectId);
                 result.memories += memCount;
             }
         }
@@ -615,7 +629,7 @@ function shouldCreateMemories(fileType) {
 /**
  * Extract meaningful chunks from a .md file and store as memory records.
  */
-async function ingestAsMemories(content, fileType, store, embeddings) {
+async function ingestAsMemories(content, fileType, store, embeddings, projectId) {
     const chunks = content
         .split(/\n#{1,3}\s+|\n\n/)
         .map(c => c.trim())
@@ -639,6 +653,9 @@ async function ingestAsMemories(content, fileType, store, embeddings) {
                 text: chunk,
                 importance: 50,
                 category,
+                // LAQ-SEC-017: a project's files become that project's memories,
+                // not unscoped rows the soft project filter lets into every project.
+                ...(projectId ? { projectId } : {}),
             });
             created++;
         }

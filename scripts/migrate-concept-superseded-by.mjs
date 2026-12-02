@@ -32,7 +32,7 @@
  * ------------
  *   1. SELECT all concept rows where superseded_by != NONE.
  *   2. Classify each value:
- *        - migratable: matches /^memory:[a-zA-Z0-9_\-]+$/ AND the referenced
+ *        - migratable: matches /^memory:[a-zA-Z0-9_]+$/ AND the referenced
  *          memory row still exists.
  *        - non-migratable: opaque string that won't parse as a record id,
  *          or references a memory row that has been deleted. These are
@@ -70,7 +70,9 @@ import { parsePluginConfig } from "../dist/engine/config.js";
 const APPLY = process.argv.includes("--apply");
 const VERBOSE = process.argv.includes("--verbose");
 
-const RECORD_ID_RE = /^([a-zA-Z_][a-zA-Z0-9_]*):([a-zA-Z0-9_\-]+)$/;
+// No hyphen: these ids are interpolated bare, and SurrealQL reads `--` as a
+// line comment (LAQ-SEC-019).
+const RECORD_ID_RE = /^([a-zA-Z_][a-zA-Z0-9_]*):([a-zA-Z0-9_]+)$/;
 
 async function qFirst(db, sql, bindings) {
   const r = await db.query(sql, bindings);

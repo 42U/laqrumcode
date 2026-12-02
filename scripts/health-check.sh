@@ -24,7 +24,7 @@ fi
 
 # MCP Server socket. The MCP writes per-PID sockets to $HOME/.laqrumcode-<pid>.sock
 # to avoid races between multiple concurrent MCP processes (introduced for
-# multi-MCP support). hook-proxy.sh enumerates these by mtime + alive-PID; we
+# multi-MCP support). hook-proxy.cjs enumerates these by mtime + alive-PID; we
 # do a simpler "any responsive socket counts" probe here.
 SOCK_FOUND=0
 for sock in "$HOME"/.laqrumcode-*.sock; do

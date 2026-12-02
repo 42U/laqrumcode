@@ -1802,7 +1802,7 @@ export class SurrealStore {
         // RecordId whose KEY is an all-digit STRING stringifies WITH angle brackets
         // — `concept:⟨000…⟩` — because a bare-digit key would round-trip as a NUMBER.
         // That bracketed form fails this codebase's RECORD_ID_RE (⟨/⟩ are outside
-        // [a-zA-Z0-9_-]), so the existing-row re-upsert path's assertRecordId(String(
+        // [a-zA-Z0-9_]), so the existing-row re-upsert path's assertRecordId(String(
         // id)) threw and edge-wiring dropped the row. (A digit-FIRST but mixed-alnum
         // key like `0ab…` is NOT bracketed, so only an entirely-digit hash tail is
         // pathological — ~1-in-10^31, but reachable across ~1M installs.) The "c"

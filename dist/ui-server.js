@@ -98,8 +98,8 @@ const SECURITY_HEADERS = {
 // /proc/*/cmdline on multi-user hosts while xdg-open and the URL-handler
 // chain run), the launcher's terminal output, and browser omnibox/visit
 // history. The URL now carries only a single-use, 60-second nonce minted via
-// `POST /ui/mint` (Bearer master token — the launcher holds the 0600 token
-// file). A leaked nonce is dead after first use or expiry; the master token
+// `POST /ui/mint` (HMAC proof of the master token — the launcher holds the
+// 0600 token file; the token itself is never sent). A leaked nonce is dead after first use or expiry; the master token
 // never appears in a URL.
 const NONCE_TTL_MS = 60_000;
 const MAX_OUTSTANDING_NONCES = 32; // launcher mints one per open — tiny bound
@@ -192,16 +192,19 @@ class UiSessions {
         return ok;
     }
 }
-/** Who is calling: the master token (launcher, curl, tests), a browser
- *  session, or nobody. Credentials are accepted ONLY as an explicit
- *  Authorization header — never from a cookie. */
-function identify(req, masterToken, sessions) {
+/** Who is calling: a browser session, or nobody. Credentials are accepted
+ *  ONLY as an explicit Authorization header — never from a cookie.
+ *
+ *  LAQ-SEC-020: the master hook-API token is NOT a credential here. This is a
+ *  TCP port any local process can bind first when the daemon is down, so a
+ *  client that presented the master token as a Bearer would be handing the
+ *  secret that authorises every hook and IPC call to whoever holds the port.
+ *  The token is only ever proven (HMAC, at /ui/mint), never sent. */
+function identify(req, sessions) {
     const header = req.headers.authorization;
     if (!header || !/^Bearer\s+/i.test(header))
         return null;
     const presented = header.replace(/^Bearer\s+/i, "");
-    if (constantTimeEq(presented, masterToken))
-        return "master";
     return sessions.has(presented) ? "session" : null;
 }
 function sendJson(res, status, body) {
@@ -566,7 +569,8 @@ export function uiRequestHandler(state, authToken) {
             }
             const hmac = parseHmacAuth(req.headers.authorization);
             const hmacOk = !!hmac && safeEqual(hmac.proof, proofHex(authToken, PROOF_LABEL.uiMintRequest, hmac.nonce));
-            if (!hmacOk && identify(req, authToken, sessions) !== "master") {
+            // LAQ-SEC-020: proof of possession only — a Bearer master token is refused.
+            if (!hmacOk) {
                 sendJson(res, 401, { error: "unauthorized" });
                 return;
             }
@@ -576,8 +580,7 @@ export function uiRequestHandler(state, authToken) {
                 return;
             }
             const body = { nonce, ttl_ms: NONCE_TTL_MS };
-            if (hmacOk)
-                body.proof = proofHex(authToken, PROOF_LABEL.uiMintResponse, hmac.nonce, nonce);
+            body.proof = proofHex(authToken, PROOF_LABEL.uiMintResponse, hmac.nonce, nonce);
             sendJson(res, 200, body);
             return;
         }
@@ -586,9 +589,9 @@ export function uiRequestHandler(state, authToken) {
             plain(res, 405, "read-only");
             return;
         }
-        // Data: master token or a live browser session, as an Authorization header.
+        // Data: a live browser session, as an Authorization header.
         if (url.pathname.startsWith("/api/")) {
-            if (identify(req, authToken, sessions) === null) {
+            if (identify(req, sessions) === null) {
                 sendJson(res, 401, { error: "unauthorized" });
                 return;
             }
@@ -617,6 +620,50 @@ export function uiRequestHandler(state, authToken) {
  * Start the loopback UI server. No-ops (logs once) when the frontend bundle is
  * absent, when LAQRUMCODE_UI=0, or when the port is already bound by a sibling.
  */
+/** LAQ-SEC-020: bounds for the UI listener. It is a loopback TCP port any
+ *  local user (and any page in a local browser) can connect to, in the same
+ *  process — and the same fd table and heap — as the hook API and the daemon
+ *  IPC. Those two listeners were capped; this one was not, so holding sockets
+ *  open here could starve all three. A handful of browser tabs is the whole
+ *  legitimate load. Override the ceiling with LAQRUMCODE_UI_MAX_CONNECTIONS. */
+export const UI_MAX_CONNECTIONS = (() => {
+    const n = Number(process.env.LAQRUMCODE_UI_MAX_CONNECTIONS);
+    return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n), 1024) : 64;
+})();
+const UI_HEADERS_TIMEOUT_MS = 10_000; // a connection that never sends a request line
+const UI_REQUEST_TIMEOUT_MS = 30_000; // whole request (GETs and one tiny POST)
+const UI_KEEPALIVE_TIMEOUT_MS = 5_000; // idle keep-alive sockets
+const UI_MAX_HEADER_BYTES = 16 * 1024;
+const UI_MAX_BODY_BYTES = 4 * 1024; // no route reads a body; drain and cap what is sent anyway
+/** Apply the listener bounds. @internal Exported for tests. */
+export function applyUiConnectionPolicy(srv) {
+    srv.maxConnections = UI_MAX_CONNECTIONS;
+    srv.headersTimeout = UI_HEADERS_TIMEOUT_MS;
+    srv.requestTimeout = UI_REQUEST_TIMEOUT_MS;
+    srv.keepAliveTimeout = UI_KEEPALIVE_TIMEOUT_MS;
+    srv.maxRequestsPerSocket = 1000;
+    // How often node sweeps for sockets past the deadlines above (default 30 s —
+    // a silent socket would hold one of the 64 slots that much longer).
+    srv.connectionsCheckingInterval = 5_000;
+    // No route consumes a request body. Discard whatever a client sends, and
+    // drop a client that sends more than a token amount, so an unauthenticated
+    // peer cannot make the daemon buffer it.
+    srv.on("request", (req) => {
+        let seen = 0;
+        req.on("data", (c) => {
+            seen += c.length;
+            if (seen > UI_MAX_BODY_BYTES)
+                req.destroy();
+        });
+    });
+    // Persistent handler: an accept-time EMFILE/ENFILE (or any later listener
+    // error) must never surface as an unhandled 'error' on the shared daemon.
+    srv.on("error", (err) => {
+        if (!srv.listening)
+            return; // bind-time errors are reported by startUiServer
+        log.warn(`[ui-server] listener error: ${err.code ?? ""} ${err.message}`);
+    });
+}
 export async function startUiServer(state, authToken) {
     if (process.env.LAQRUMCODE_UI === "0")
         return;
@@ -627,9 +674,11 @@ export async function startUiServer(state, authToken) {
         return;
     }
     const port = uiPort();
-    const srv = createServer(uiRequestHandler(state, authToken));
+    // connectionsCheckingInterval must be a constructor option (older node arms the sweep timer there).
+    const srv = createServer({ maxHeaderSize: UI_MAX_HEADER_BYTES, connectionsCheckingInterval: 5_000 }, uiRequestHandler(state, authToken));
+    applyUiConnectionPolicy(srv);
     await new Promise((resolve) => {
-        srv.once("error", (err) => {
+        const onBindError = (err) => {
             if (err.code === "EADDRINUSE") {
                 log.info(`[ui-server] port ${port} already bound (sibling owns the UI) — skipping`);
             }
@@ -637,8 +686,10 @@ export async function startUiServer(state, authToken) {
                 log.warn(`[ui-server] failed to bind ${port}: ${err.message}`);
             }
             resolve(); // never fatal to daemon startup
-        });
+        };
+        srv.once("error", onBindError);
         srv.listen(port, "127.0.0.1", () => {
+            srv.removeListener("error", onBindError); // later errors belong to the persistent handler
             uiServer = srv;
             log.info(`[ui-server] read-only web UI on http://127.0.0.1:${port}/ui`);
             resolve();

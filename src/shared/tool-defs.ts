@@ -362,7 +362,7 @@ export const READ_TOOL_QUERY_FIELDS: Readonly<Record<string, readonly string[]>>
 
 export const READ_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
   "recall",
-  "introspect", // its actions take enums / table names / record ids; none is stored
+  "introspect", // its actions take enums / table names / record ids; none is stored. Its one file-moving action (migrate) only previews unless the user approved it out of band (LAQ-SEC-017)
   "fetch_pending_work",
   "memory_health",
   "cluster_scan",

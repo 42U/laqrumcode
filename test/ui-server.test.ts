@@ -16,6 +16,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer as httpCreateServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { formatHmacAuth, newNonce, proofHex, PROOF_LABEL } from "../src/shared/auth-proof.js";
 import { SurrealStore } from "../src/engine/surreal.js";
 import {
   dashboard, listMemories, listConcepts, graphNeighborhood, nodeDetail,
@@ -207,8 +208,18 @@ describe("ui-server read endpoints (live, laqrum_test)", () => {
     const srv = httpCreateServer(uiRequestHandler(state, TOKEN));
     await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
     const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
-    const auth = { authorization: `Bearer ${TOKEN}` };
+    // LAQ-SEC-020: the master token is not a credential on this port — prove
+    // possession at /ui/mint, trade the nonce for a browser session.
+    const cn = newNonce();
+    const minted = await (await fetch(`${base}/ui/mint`, { method: "POST", headers: { authorization: formatHmacAuth(cn, proofHex(TOKEN, PROOF_LABEL.uiMintRequest, cn)) } })).json() as { nonce: string };
+    const redirect = await fetch(`${base}/ui/auth?nonce=${minted.nonce}`, { redirect: "manual" });
+    const session = /#s=([0-9a-f]{64})$/.exec(String(redirect.headers.get("location")))?.[1] ?? "";
+    const auth = { authorization: `Bearer ${session}` };
     try {
+      expect(session).toMatch(/^[0-9a-f]{64}$/);
+      // The master token itself, sent as a Bearer, opens nothing.
+      expect((await fetch(`${base}/api/ui/directives`, { headers: { authorization: `Bearer ${TOKEN}` } })).status).toBe(401);
+      expect((await fetch(`${base}/ui/mint`, { method: "POST", headers: { authorization: `Bearer ${TOKEN}` } })).status).toBe(401);
       // No credential → the whole /api surface is closed.
       expect((await fetch(`${base}/api/ui/directives`)).status).toBe(401);
       // The static app shell is public since LAQ-SEC-011 (cookie-less sessions:

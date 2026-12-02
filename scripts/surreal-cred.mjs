@@ -18,9 +18,26 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
+/** Same rule as isLoopbackSurrealUrl in src/engine/bootstrap.ts. */
+export function isLocalDbUrl(url) {
+  let host;
+  try { host = new URL(url).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase(); } catch { return false; }
+  return host === "localhost" || host === "::1" || host === "::" || host === "0.0.0.0" ||
+    /^127(?:\.\d{1,3}){3}$/.test(host) || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
 export function resolveScriptCred() {
   const envUser = process.env.SURREAL_USER;
   const envPass = process.env.SURREAL_PASS;
+  // LAQ-SEC-018: a database on another host only ever gets a credential the
+  // operator named in full — never this machine's own credential file, never
+  // the root/root default (which is also what a half-set pair falls back to).
+  const target = process.env.SURREAL_URL;
+  if (target && !isLocalDbUrl(target) && !(envUser && envPass && envPass !== "root")) {
+    console.error(`Refusing to sign in to ${target}: it is not on this machine and no full credential was given for it.`);
+    console.error("No credential was sent. Set both SURREAL_USER and SURREAL_PASS for that database.");
+    process.exit(2);
+  }
   if (envUser || envPass) {
     return { user: envUser || "root", pass: envPass || "root", source: "env" };
   }

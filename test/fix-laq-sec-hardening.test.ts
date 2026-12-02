@@ -4,7 +4,7 @@
  * 001 — the UI launch flow exposed the MASTER hook-API token via the opener's
  * argv (/proc-visible on multi-user hosts), terminal output, and browser
  * history, because /ui/auth accepted the master token as a GET query param.
- * Now: the launcher POSTs /ui/mint (Bearer master) for a SINGLE-USE 60s
+ * Now: the launcher POSTs /ui/mint (HMAC proof of the master token since LAQ-SEC-020) for a SINGLE-USE 60s
  * nonce; /ui/auth accepts ONLY nonces.
  *
  * 006 — DNS-rebinding defense-in-depth: both loopback HTTP surfaces reject
@@ -14,6 +14,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isLoopbackHost } from "../src/shared/net.js";
 import { uiRequestHandler, _resetAuthNonces } from "../src/ui-server.js";
+import { formatHmacAuth, newNonce, proofHex, PROOF_LABEL } from "../src/shared/auth-proof.js";
 
 // ── isLoopbackHost (LAQ-SEC-006 policy) ─────────────────────────────────────
 
@@ -71,7 +72,7 @@ describe("uiRequestHandler — LAQ-SEC-001 mint-nonce flow", () => {
     expect(cap.status).toBe(401);
   });
 
-  it("mint requires Bearer auth", () => {
+  it("mint requires a credential", () => {
     const cap = drive(handler, { url: "/ui/mint", method: "POST" });
     expect(cap.status).toBe(401);
   });
@@ -82,7 +83,10 @@ describe("uiRequestHandler — LAQ-SEC-001 mint-nonce flow", () => {
   });
 
   it("mint → auth sets the cookie exactly once (single-use nonce)", () => {
-    const mint = drive(handler, { url: "/ui/mint", method: "POST", headers: { authorization: `Bearer ${TOKEN}` } });
+    // LAQ-SEC-020 (2026-12): mint takes an HMAC proof; a Bearer master token is refused.
+    expect(drive(handler, { url: "/ui/mint", method: "POST", headers: { authorization: `Bearer ${TOKEN}` } }).status).toBe(401);
+    const cn = newNonce();
+    const mint = drive(handler, { url: "/ui/mint", method: "POST", headers: { authorization: formatHmacAuth(cn, proofHex(TOKEN, PROOF_LABEL.uiMintRequest, cn)) } });
     expect(mint.status).toBe(200);
     const { nonce } = JSON.parse(mint.body);
     expect(nonce).toMatch(/^[0-9a-f]{48}$/);
@@ -104,8 +108,11 @@ describe("uiRequestHandler — LAQ-SEC-001 mint-nonce flow", () => {
   it("nonces expire after the TTL", () => {
     vi.useFakeTimers();
     try {
-      const mint = drive(handler, { url: "/ui/mint", method: "POST", headers: { authorization: `Bearer ${TOKEN}` } });
+      const cn = newNonce();
+      const mint = drive(handler, { url: "/ui/mint", method: "POST", headers: { authorization: formatHmacAuth(cn, proofHex(TOKEN, PROOF_LABEL.uiMintRequest, cn)) } });
+      expect(mint.status).toBe(200);
       const { nonce, ttl_ms } = JSON.parse(mint.body);
+      expect(ttl_ms).toBeGreaterThan(0);
       vi.advanceTimersByTime(ttl_ms + 1000);
       const cap = drive(handler, { url: `/ui/auth?nonce=${nonce}` });
       expect(cap.status).toBe(401);

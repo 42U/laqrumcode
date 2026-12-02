@@ -12,6 +12,7 @@
  * when multiple Claude Code sessions race on first daemon start.
  */
 import { spawn } from "node:child_process";
+import { daemonSpawnEnv } from "../shared/spawn-env.js";
 import { existsSync, openSync, closeSync, writeSync, readFileSync, unlinkSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join, dirname } from "node:path";
@@ -496,7 +497,9 @@ export async function ensureDaemon(opts = {}) {
         const child = spawn(process.execPath, [scriptPath], {
             detached: true,
             stdio: ["ignore", logFd, logFd],
-            env: process.env,
+            // LAQ-SEC-018: not this session's whole environment — its tokens, its
+            // session id and any NODE_OPTIONS preload stay out of the daemon.
+            env: daemonSpawnEnv(process.env),
             // The daemon serves every session on the host for hours or days. It must
             // not live in (and resolve relative paths against, and launch its drain
             // subprocess in) the project directory of whichever session happened to

@@ -50,6 +50,7 @@ import { registerDrainSession, bindDrainSession, unregisterDrainSession, getDrai
 import { redactSecrets } from "../engine/redact.js";
 import { DRAIN_MAX_DAILY_DEFAULT, MAX_WORK_ATTEMPTS } from "../engine/work-queue.js";
 import { stripStructuralTags } from "../engine/sanitize.js";
+import { DRAIN_LAQRUMCODE_ENV_DENY, DRAIN_NODE_ENV_ALLOW } from "../shared/spawn-env.js";
 let schedulerStarted = false;
 /** The options the daemon armed the scheduler with. Event-driven triggers
  *  (SessionEnd) use these when present, so a triggered batch gets the same
@@ -215,7 +216,12 @@ function buildDrainEnv() {
         // flags for every node process the drain starts).
         if (k === "LAQRUMCODE_ALLOW_LEGACY_TCP_DAEMON" || k === "NODE_OPTIONS")
             continue;
-        if (k.startsWith("LAQRUMCODE_") || k.startsWith("NODE_") || ALLOWED_CLAUDE.has(k)) {
+        // LAQ-SEC-018: NODE_* is an allow-list (the rest of that namespace decides
+        // what code a node process loads and which TLS peers it trusts), and the
+        // LAQRUMCODE_* switches that relax a control or name a program stay behind.
+        if (DRAIN_LAQRUMCODE_ENV_DENY.has(k))
+            continue;
+        if (k.startsWith("LAQRUMCODE_") || DRAIN_NODE_ENV_ALLOW.has(k) || ALLOWED_CLAUDE.has(k)) {
             env[k] = v;
         }
     }

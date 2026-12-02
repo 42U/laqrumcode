@@ -19,7 +19,7 @@
 
 import type { GlobalPluginState } from "../engine/state.js";
 import type { HookResponse } from "../http-api.js";
-import { swallow, isUniqueViolation } from "../engine/errors.js";
+import { swallow, isUniqueViolation, RECORD_ID_RE } from "../engine/errors.js";
 import { log } from "../engine/log.js";
 import { redactForWrite } from "../engine/write-guard.js";
 
@@ -154,7 +154,7 @@ export async function handleSubagentStop(
     }
 
     if (subagentId) {
-      if (!/^[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z0-9_\-]+$/.test(subagentId)) return {};
+      if (!RECORD_ID_RE.test(subagentId)) return {};
       await store.queryExec(
         `UPDATE ${subagentId} SET
            ended_at = time::now(),

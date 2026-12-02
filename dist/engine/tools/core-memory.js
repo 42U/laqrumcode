@@ -190,7 +190,7 @@ export function createCoreMemoryToolDef(state, session) {
             //  - tier is 0 or 1; priority is clamped to the documented 0–100.
             //  - the `soul` category belongs to the soul pipeline alone.
             //  - an empty session_id would create a tier-1 row matching EVERY session.
-            if (params.id !== undefined && !/^core_memory:[A-Za-z0-9_-]+$/.test(params.id)) {
+            if (params.id !== undefined && !/^core_memory:[A-Za-z0-9_]+$/.test(params.id)) {
                 return { content: [{ type: "text", text: `Error: '${String(params.id).slice(0, 80)}' is not a core_memory id (expected core_memory:<id>).` }], details: { error: true, reason: "bad_id" } };
             }
             if (params.tier !== undefined && params.tier !== 0 && params.tier !== 1) {

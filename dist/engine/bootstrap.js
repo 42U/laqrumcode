@@ -876,6 +876,56 @@ export function buildExternalCredChain(args) {
     chain.push(args.configured);
     return chain;
 }
+/** Is this SurrealDB URL on the local machine? Unparseable → false (treated
+ *  as remote: the conservative answer for a credential decision). Local means
+ *  a loopback ADDRESS — 127.0.0.0/8, ::1, the IPv4-mapped form of the former,
+ *  the unspecified address (0.0.0.0 / ::), which a client can only reach on
+ *  this host — or the name `localhost`. Not `*.localhost`: without
+ *  systemd-resolved / nss-myhostname such a name goes to DNS and the search
+ *  list, so it is trusted by nothing here. */
+export function isLoopbackSurrealUrl(url) {
+    let host;
+    try {
+        host = new URL(url).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+    }
+    catch {
+        return false;
+    }
+    if (host === "localhost")
+        return true;
+    if (host === "::1" || host === "::" || host === "0.0.0.0")
+        return true;
+    if (/^127(?:\.\d{1,3}){3}$/.test(host))
+        return true;
+    // IPv4-mapped IPv6; URL normalises [::ffff:127.0.0.1] to ::ffff:7f00:1
+    if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host) || /^::ffff:127(?:\.\d{1,3}){3}$/.test(host))
+        return true;
+    return false;
+}
+/**
+ * LAQ-SEC-018: the one rule for a database that is not on this machine —
+ * it gets a credential only when the operator named one explicitly
+ * (SURREAL_USER / SURREAL_PASS, or the plugin config). Never the built-in
+ * root/root default, and never the per-user credential file either: that file
+ * is the secret of the LOCAL database, and SURREAL_URL comes from the
+ * environment of whichever session started the daemon.
+ *
+ * Called by bootstrap's SURREAL_URL path AND by both entry points immediately
+ * before they construct the store, so LAQRUMCODE_SKIP_BOOTSTRAP=1 and a failed
+ * bootstrap cannot route around it. Throws with an actionable message.
+ */
+export function assertSurrealTargetCredential(url, credsExplicit, pass) {
+    if (isLoopbackSurrealUrl(url))
+        return;
+    // "Explicit" is true when only one half was set (config.ts), in which case
+    // the other half is still the built-in default; and root/root named on
+    // purpose is no better. The default password never leaves this machine.
+    if (credsExplicit && pass !== "root")
+        return;
+    throw new Error(`The database URL (${url}) is not on this machine and no credential was given for it. ` +
+        `Set both SURREAL_USER and SURREAL_PASS for that database (not the default password). The built-in ` +
+        `root/root default and this machine's own database credential are only ever sent to a local database.`);
+}
 /** Tables that are unique to laqrumcode's schema — used as a fingerprint to
  *  distinguish "this is our DB" from "this is a SurrealDB someone else
  *  happens to be running on the same port" (e.g., a trading bot's DB).
@@ -1521,6 +1571,11 @@ export function pickPort() {
  */
 export async function bootstrap(input) {
     const start = Date.now();
+    // LAQ-SEC-018: a configuration we will refuse is refused first — before any
+    // install, download or connection (see assertSurrealTargetCredential).
+    if (input.surrealUrlOverride) {
+        assertSurrealTargetCredential(input.surrealUrlOverride, input.surrealCredsExplicit === true, input.surrealPass);
+    }
     const manifest = loadManifest(input.pluginDir);
     const npmInstall = await ensureNpmDeps(input.pluginDir);
     const nodeLlamaCpp = await ensureNodeLlamaCpp(input.cacheDir, manifest, input.pluginDir);
@@ -1542,8 +1597,20 @@ export async function bootstrap(input) {
         // legitimately empty DB, so no fingerprint requirement here). If nothing
         // authenticates, fall back to the configured creds — exactly the pre-
         // Phase-3 failure mode, surfaced later by the store's connect error.
-        let overrideCred = { user: input.surrealUser, pass: input.surrealPass };
-        for (const cred of externalCredChain) {
+        // LAQ-SEC-018: a host that is not this machine is only ever sent
+        // credentials the operator named explicitly (asserted at the top of
+        // bootstrap(); re-asserted here so this block is safe on its own).
+        assertSurrealTargetCredential(input.surrealUrlOverride, input.surrealCredsExplicit === true, input.surrealPass);
+        const overrideIsLocal = isLoopbackSurrealUrl(input.surrealUrlOverride);
+        const overrideChain = overrideIsLocal
+            ? externalCredChain
+            : [{ user: input.surrealUser, pass: input.surrealPass }];
+        if (!overrideIsLocal && /^(?:ws|http):/i.test(input.surrealUrlOverride)) {
+            log.warn(`[bootstrap] SURREAL_URL ${input.surrealUrlOverride} is a remote host over an unencrypted connection — ` +
+                `the database credential and every stored turn cross the network in clear text. Use wss://.`);
+        }
+        let overrideCred = overrideChain[0] ?? { user: input.surrealUser, pass: input.surrealPass };
+        for (const cred of overrideChain) {
             if (await canAuthSurreal(input.surrealUrlOverride, cred.user, cred.pass)) {
                 overrideCred = cred;
                 break;

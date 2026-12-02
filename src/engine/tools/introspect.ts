@@ -8,7 +8,27 @@ import { join, resolve } from "node:path";
 import { Type } from "@sinclair/typebox";
 import type { GlobalPluginState, SessionState } from "../state.js";
 import { assertRecordId } from "../surreal.js";
-import { migrateWorkspace } from "../workspace-migrate.js";
+import { migrateWorkspace, previewWorkspaceMigration } from "../workspace-migrate.js";
+import { consumeMigrateApproval, MIGRATE_APPROVAL_TTL_MS } from "../migrate-approval.js";
+import { fileURLToPath } from "node:url";
+
+/** Absolute path of the operator approval script (dist/engine/tools → repo root).
+ *  Printed in full: CLAUDE_PLUGIN_ROOT is not set in a user's own terminal.
+ *  Resolved lazily and guarded: in a CJS/SEA bundle import.meta.url is empty. */
+function approveScriptPath(): string {
+  try {
+    return resolve(fileURLToPath(import.meta.url), "..", "..", "..", "..", "scripts", "approve-workspace-migrate.mjs");
+  } catch {
+    return join(process.env.CLAUDE_PLUGIN_ROOT || ".", "scripts", "approve-workspace-migrate.mjs");
+  }
+}
+
+/** Quote one argument for a POSIX shell. The directory name is not ours: a
+ *  folder called `x$(cmd)` or one containing a quote must not run anything
+ *  when the user pastes the printed line. @internal exported for tests. */
+export function shQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
 import { checkGraduation, formatGraduationReport, hasSoul } from "../soul.js";
 import { readSoulState, renderedSoulContent, soulConsolidationStalled, SOUL_CAP, SOUL_RESNAPSHOT_HINT } from "../soul-v2.js";
 import { computeTrends } from "../observability.js";
@@ -175,7 +195,7 @@ const introspectSchema = Type.Object({
     Type.Literal("migrate"),
     Type.Literal("trends"),
     Type.Literal("stats"),
-  ], { description: "Action: status (health overview), count (row counts), verify (confirm record), query (predefined reports), migrate (default: ingest workspace .md files; filter=backfill_derived_from for pre-0.7.23 orphan provenance, filter=backfill_project_id for pre-0.7.26 unscoped concepts/memories — ask user first, filter=backfill_session_project for the additive session→project backfill of memories and gem concepts), trends (daily rolling means + anomaly flags from orchestrator_metrics_daily), stats (usage/cost report: 7d/30d sessions+turns+tokens+extractions, auto-drain extractor launches (one item each) vs daily budget, graph counts, DB size on disk)." }),
+  ], { description: "Action: status (health overview), count (row counts), verify (confirm record), query (predefined reports), migrate (default: PREVIEW which workspace .md files a migration would ingest and move — the migration itself runs only after the user approves the directory with scripts/approve-workspace-migrate.mjs; filter=backfill_derived_from for pre-0.7.23 orphan provenance, filter=backfill_project_id for pre-0.7.26 unscoped concepts/memories — ask user first, filter=backfill_session_project for the additive session→project backfill of memories and gem concepts), trends (daily rolling means + anomaly flags from orchestrator_metrics_daily), stats (usage/cost report: 7d/30d sessions+turns+tokens+extractions, auto-drain extractor launches (one item each) vs daily budget, graph counts, DB size on disk)." }),
   table: Type.Optional(Type.String({ description: "Table name for count/query actions." })),
   filter: Type.Optional(Type.String({ description: "For count: active, inactive, recent_24h, with_embedding, unresolved. For query: template name. For migrate: backfill_derived_from (pre-0.7.23 orphan edges), backfill_project_id (pre-0.7.26 missing project scope on concepts/memories) or backfill_session_project (memories and gem concepts take their writing session's project; additive only)." })),
   record_id: Type.Optional(Type.String({ description: "Record ID for verify action (e.g. memory:abc123)." })),
@@ -202,7 +222,7 @@ export function createIntrospectToolDef(state: GlobalPluginState, session: Sessi
           case "count": return await countAction(store, params.table, params.filter);
           case "verify": return await verifyAction(store, params.record_id);
           case "query": return await queryAction(store, params.table, params.filter);
-          case "migrate": return await migrateAction(state, params.filter, session.cwd);
+          case "migrate": return await migrateAction(state, params.filter, session.cwd, session.projectId || undefined);
           case "trends": return await trendsAction(state);
           case "stats": return await statsAction(state);
         }
@@ -571,7 +591,7 @@ async function verifyAction(store: any, recordId?: string) {
   };
 }
 
-async function migrateAction(state: GlobalPluginState, filter?: string, sessionCwd?: string) {
+async function migrateAction(state: GlobalPluginState, filter?: string, sessionCwd?: string, projectId?: string) {
   if (filter === "backfill_derived_from") {
     return await backfillDerivedFromAction(state);
   }
@@ -594,7 +614,34 @@ async function migrateAction(state: GlobalPluginState, filter?: string, sessionC
     };
   }
 
-  const result = await migrateWorkspace(workspaceDir, store, embeddings);
+  // LAQ-SEC-017: this call is reachable from the model. It previews; it only
+  // ingests and moves files when the user has approved THIS directory from
+  // their own shell in the last few minutes (engine/migrate-approval.ts).
+  const approval = consumeMigrateApproval(state.config.paths.cacheDir, workspaceDir);
+  if (!approval.approved) {
+    const preview = await previewWorkspaceMigration(workspaceDir, store);
+    const out: string[] = [];
+    out.push("WORKSPACE MIGRATION — PREVIEW (nothing was read into memory, nothing was moved)");
+    out.push("═══════════════════════════════════");
+    out.push(`Directory: ${workspaceDir}`);
+    if (preview.alreadyMigrated) {
+      out.push("A workspace migration has already been recorded in this database; a run would be skipped.");
+    } else if (preview.files.length === 0) {
+      out.push("No OpenClaw workspace files found to migrate.");
+    } else {
+      out.push(`${preview.files.length} file(s) would be ingested into memory and then MOVED to .laqrumbrain-archive/:`);
+      for (const f of preview.files.slice(0, 100)) out.push(`  ${f}`);
+      if (preview.files.length > 100) out.push(`  … and ${preview.files.length - 100} more`);
+    }
+    out.push("");
+    out.push("Migration moves files and is not run from a tool call alone. If the user wants it, THEY run this in their own terminal:");
+    out.push(`  node ${shQuote(approveScriptPath())} ${shQuote(workspaceDir)} --cache-dir ${shQuote(state.config.paths.cacheDir)}`);
+    out.push(`and then ask for the migration again within ${Math.round(MIGRATE_APPROVAL_TTL_MS / 60_000)} minutes. Do not run that command on the user's behalf unless they explicitly ask you to.`);
+    if (approval.reason !== "none") out.push(`(An approval file was present but not usable: ${approval.reason}.)`);
+    return { content: [{ type: "text" as const, text: out.join("\n") }], details: { preview: true, ...preview } };
+  }
+
+  const result = await migrateWorkspace(workspaceDir, store, embeddings, { projectId });
 
   const lines: string[] = [];
   lines.push("WORKSPACE MIGRATION REPORT");

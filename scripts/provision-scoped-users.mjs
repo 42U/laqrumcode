@@ -42,10 +42,14 @@ const URL = resolveScriptUrl(); // explicit SURREAL_URL, or the default only whe
 const ADMIN_USER = process.env.SURREAL_ADMIN_USER || "root";
 const ADMIN_PASS = process.env.SURREAL_ADMIN_PASS || "root";
 
+// The password is interpolated inside quotes; the USER is interpolated bare,
+// and SurrealQL reads `--` as a line comment (LAQ-SEC-019) — a user name with
+// a hyphen could drop the PASSWORD/ROLES clause, so it gets no hyphen.
 const SAFE = /^[A-Za-z0-9_-]+$/;
+const SAFE_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 function loadCred(path) {
   const c = JSON.parse(readFileSync(path, "utf8"));
-  if (!SAFE.test(c.user) || !SAFE.test(c.pass)) throw new Error(`unsafe characters in cred at ${path}`);
+  if (typeof c.user !== "string" || typeof c.pass !== "string" || !SAFE_IDENT.test(c.user) || !SAFE.test(c.pass)) throw new Error(`unsafe characters in cred at ${path}`);
   return c;
 }
 

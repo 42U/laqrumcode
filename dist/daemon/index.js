@@ -35,7 +35,7 @@ import { PROTOCOL_VERSION, DEFAULT_DAEMON_SOCKET_PATH, DAEMON_PID_FILE, } from "
 import { DaemonServer, TcpPortInUseError } from "./server.js";
 import { log, trimInheritedLogIfOversized, LOG_ROTATE_CAP_BYTES } from "../engine/log.js";
 import { parsePluginConfig } from "../engine/config.js";
-import { bootstrap, resolvePluginDir, shutdownManagedSurreal } from "../engine/bootstrap.js";
+import { bootstrap, resolvePluginDir, shutdownManagedSurreal, assertSurrealTargetCredential } from "../engine/bootstrap.js";
 import { SurrealStore } from "../engine/surreal.js";
 import { EmbeddingService } from "../engine/embeddings.js";
 import { GlobalPluginState } from "../engine/state.js";
@@ -259,6 +259,16 @@ async function initializeStack(getActiveClientCount) {
     }
     else {
         log.info("[bootstrap] skipped (LAQRUMCODE_SKIP_BOOTSTRAP=1)");
+    }
+    // LAQ-SEC-018: also enforced here, so skipping bootstrap cannot send the
+    // default credential to a database on another host.
+    try {
+        assertSurrealTargetCredential(config.surreal.url, config.surreal.credsExplicit === true, config.surreal.pass);
+    }
+    catch (err) {
+        log.error("[daemon] refusing to connect — daemon entering degraded mode:", err);
+        setBootstrapPhase("failed", err instanceof Error ? err : new Error(String(err)));
+        return;
     }
     const store = new SurrealStore(config.surreal);
     // 0.8.7: when the connection-level self-heal proves futile (2026-08-02

@@ -19,7 +19,7 @@
  * per-session mcp-client relay no-ops when the long-lived daemon already owns
  * the port.
  */
-import { type IncomingMessage, type ServerResponse } from "node:http";
+import { type Server as HttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { GlobalPluginState } from "./engine/state.js";
 /** U1: base of the read-only UI port window. MUST stay >= the daemon IPC window
  *  ceiling (daemon-spawn.ts PORT_OFFSET_BASE + PORT_OFFSET_RANGE = 28765+4000 =
@@ -73,5 +73,14 @@ export declare function uiRequestHandler(state: GlobalPluginState, authToken: st
  * Start the loopback UI server. No-ops (logs once) when the frontend bundle is
  * absent, when LAQRUMCODE_UI=0, or when the port is already bound by a sibling.
  */
+/** LAQ-SEC-020: bounds for the UI listener. It is a loopback TCP port any
+ *  local user (and any page in a local browser) can connect to, in the same
+ *  process — and the same fd table and heap — as the hook API and the daemon
+ *  IPC. Those two listeners were capped; this one was not, so holding sockets
+ *  open here could starve all three. A handful of browser tabs is the whole
+ *  legitimate load. Override the ceiling with LAQRUMCODE_UI_MAX_CONNECTIONS. */
+export declare const UI_MAX_CONNECTIONS: number;
+/** Apply the listener bounds. @internal Exported for tests. */
+export declare function applyUiConnectionPolicy(srv: HttpServer): void;
 export declare function startUiServer(state: GlobalPluginState, authToken: string): Promise<void>;
 export declare function stopUiServer(): Promise<void>;

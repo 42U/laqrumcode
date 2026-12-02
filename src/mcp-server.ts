@@ -22,7 +22,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 
 import { parsePluginConfig } from "./engine/config.js";
-import { bootstrap, resolvePluginDir, shutdownManagedSurreal } from "./engine/bootstrap.js";
+import { bootstrap, resolvePluginDir, shutdownManagedSurreal, assertSurrealTargetCredential } from "./engine/bootstrap.js";
 import { SurrealStore } from "./engine/surreal.js";
 import { EmbeddingService } from "./engine/embeddings.js";
 import { GlobalPluginState } from "./engine/state.js";
@@ -519,6 +519,11 @@ async function initialize(): Promise<void> {
     log.info("[bootstrap] skipped (LAQRUMCODE_SKIP_BOOTSTRAP=1)");
   }
 
+  // LAQ-SEC-018: enforced here as well — a failed or skipped bootstrap falls
+  // through to this point, and must not send the default credential to a
+  // database on another host. Throws (startup fails with the reason).
+  assertSurrealTargetCredential(config.surreal.url, config.surreal.credsExplicit === true, config.surreal.pass);
+
   // Create services
   const store = new SurrealStore(config.surreal);
   const embeddings = new EmbeddingService(config.embedding);
@@ -563,7 +568,7 @@ async function initialize(): Promise<void> {
 
   // Start internal HTTP API for hook communication.
   // Per-PID socket path so multiple concurrent MCPs don't race on a shared
-  // file. hook-proxy.sh enumerates .laqrumcode-*.sock in $HOME and picks the
+  // file. hook-proxy.cjs enumerates .laqrumcode-*.sock in $HOME and picks the
   // newest one whose owning PID is still alive. Killing one MCP no longer
   // takes down others' hook routing.
   const homeDir = process.env.HOME || process.env.USERPROFILE || "/tmp";

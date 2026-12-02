@@ -199,6 +199,27 @@ export declare function buildExternalCredChain(args: {
     configured: ManagedSurrealCred;
     fileCred: ManagedSurrealCred | null;
 }): ManagedSurrealCred[];
+/** Is this SurrealDB URL on the local machine? Unparseable → false (treated
+ *  as remote: the conservative answer for a credential decision). Local means
+ *  a loopback ADDRESS — 127.0.0.0/8, ::1, the IPv4-mapped form of the former,
+ *  the unspecified address (0.0.0.0 / ::), which a client can only reach on
+ *  this host — or the name `localhost`. Not `*.localhost`: without
+ *  systemd-resolved / nss-myhostname such a name goes to DNS and the search
+ *  list, so it is trusted by nothing here. */
+export declare function isLoopbackSurrealUrl(url: string): boolean;
+/**
+ * LAQ-SEC-018: the one rule for a database that is not on this machine —
+ * it gets a credential only when the operator named one explicitly
+ * (SURREAL_USER / SURREAL_PASS, or the plugin config). Never the built-in
+ * root/root default, and never the per-user credential file either: that file
+ * is the secret of the LOCAL database, and SURREAL_URL comes from the
+ * environment of whichever session started the daemon.
+ *
+ * Called by bootstrap's SURREAL_URL path AND by both entry points immediately
+ * before they construct the store, so LAQRUMCODE_SKIP_BOOTSTRAP=1 and a failed
+ * bootstrap cannot route around it. Throws with an actionable message.
+ */
+export declare function assertSurrealTargetCredential(url: string, credsExplicit: boolean, pass?: string): void;
 /**
  * Find the OS-user (UID) that owns the process LISTENING on a loopback TCP
  * `port`, using only the Linux `/proc` filesystem.

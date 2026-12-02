@@ -165,7 +165,7 @@ export async function recoverProjectIdRows(store) {
                     const match = findBestProjectMatch(row.embedding, centroids);
                     if (match) {
                         const rid = String(row.id);
-                        if (!/^[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z0-9_\-]+$/.test(rid))
+                        if (!RECORD_ID_RE.test(rid))
                             continue;
                         try {
                             await store.queryExec(`UPDATE ${rid} SET project_id = $pid, scope = NONE`, { pid: match.projectId });
@@ -189,7 +189,7 @@ export async function recoverProjectIdRows(store) {
             const rows = await store.queryFirst(`SELECT id FROM type::table($t) WHERE project_id IS NONE AND (scope IS NONE OR scope != 'global')`, { t: table });
             for (const row of rows) {
                 const rid = String(row.id);
-                if (!/^[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z0-9_\-]+$/.test(rid))
+                if (!RECORD_ID_RE.test(rid))
                     continue;
                 try {
                     await store.queryExec(`UPDATE ${rid} SET scope = 'global'`);

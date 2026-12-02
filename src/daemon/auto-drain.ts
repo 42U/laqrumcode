@@ -54,6 +54,7 @@ import {
 import { redactSecrets } from "../engine/redact.js";
 import { DRAIN_MAX_DAILY_DEFAULT, MAX_WORK_ATTEMPTS } from "../engine/work-queue.js";
 import { stripStructuralTags } from "../engine/sanitize.js";
+import { DRAIN_LAQRUMCODE_ENV_DENY, DRAIN_NODE_ENV_ALLOW } from "../shared/spawn-env.js";
 // Heuristic in-process drain retired 2026-05-15 (v0.7.74 audit): the `handoff_note`
 // and `reflection` work_types it consumed were removed in commit cab768f when the
 // coalesced_extraction pipeline replaced them. The orphan-bug spike (17 orphan
@@ -293,7 +294,11 @@ function buildDrainEnv(): Record<string, string | undefined> {
     // turns daemon authentication off, and NODE_OPTIONS (arbitrary preload /
     // flags for every node process the drain starts).
     if (k === "LAQRUMCODE_ALLOW_LEGACY_TCP_DAEMON" || k === "NODE_OPTIONS") continue;
-    if (k.startsWith("LAQRUMCODE_") || k.startsWith("NODE_") || ALLOWED_CLAUDE.has(k)) {
+    // LAQ-SEC-018: NODE_* is an allow-list (the rest of that namespace decides
+    // what code a node process loads and which TLS peers it trusts), and the
+    // LAQRUMCODE_* switches that relax a control or name a program stay behind.
+    if (DRAIN_LAQRUMCODE_ENV_DENY.has(k)) continue;
+    if (k.startsWith("LAQRUMCODE_") || DRAIN_NODE_ENV_ALLOW.has(k) || ALLOWED_CLAUDE.has(k)) {
       env[k] = v;
     }
   }

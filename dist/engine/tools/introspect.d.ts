@@ -3,6 +3,10 @@
  * Ported from laqrumbrain with SurrealStore injection.
  */
 import type { GlobalPluginState, SessionState } from "../state.js";
+/** Quote one argument for a POSIX shell. The directory name is not ours: a
+ *  folder called `x$(cmd)` or one containing a quote must not run anything
+ *  when the user pastes the printed line. @internal exported for tests. */
+export declare function shQuote(arg: string): string;
 export declare function countExtractionResolvedMemories(store: {
     queryFirst: (sql: string, b?: Record<string, unknown>) => Promise<unknown[]>;
 }): Promise<{
@@ -98,6 +102,16 @@ export declare function createIntrospectToolDef(state: GlobalPluginState, sessio
                 found: number;
                 fixed: number;
             };
+        };
+    } | {
+        content: {
+            type: "text";
+            text: string;
+        }[];
+        details: {
+            alreadyMigrated: boolean;
+            files: string[];
+            preview: boolean;
         };
     } | {
         content: {
