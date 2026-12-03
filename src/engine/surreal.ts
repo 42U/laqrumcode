@@ -623,14 +623,19 @@ export class SurrealStore {
    *  connection since: withRetry marks it not initialized, and only this
    *  method marks it initialized.
    *
-   *  Closed while it runs, it ends with the step it is at (see close()) and
-   *  is rejected with what ended that step. A step that failed by itself
-   *  gives its own error: the deadline of a connect or of the schema, which
-   *  a closed client never answers, or the rejection the schema was answered
-   *  with. Otherwise the next statement is not sent and the reason is
-   *  STORE_CLOSED_NOT_SENT: closed during the ns/db step, in the pause
-   *  between two schema attempts, or during a connect that completes all the
-   *  same. A schema that is answered all the same leaves the store
+   *  Closed while it runs, it ends with the step it is at (see close()). What
+   *  it is rejected with depends on that step. A step that failed by itself
+   *  gives its own error: the connect's (with the real client its passed
+   *  deadline: a closed client's connect did not complete in any run), the
+   *  schema statement's passed deadline (a closed client did not answer it
+   *  in any run), or the rejection the schema was answered with. A
+   *  unique-index rejection of the schema is what it is rejected with also
+   *  when the close comes later, while the diagnostic row for that rejection
+   *  is being written: the write ends at its own limit, and its failure is
+   *  not what is reported. Otherwise the next statement is not sent and the
+   *  reason is STORE_CLOSED_NOT_SENT: closed during the ns/db step, in the
+   *  pause between two schema attempts, or during a connect that completes
+   *  all the same. A schema that is answered all the same leaves the store
    *  initialized, and closed. */
   async initialize(): Promise<boolean> {
     // Only connect once — subsequent calls are no-ops.
@@ -650,8 +655,10 @@ export class SurrealStore {
       // As in a reconnect: close() can come while the connect above is under
       // way. It has closed this client, and a connect that completes all the
       // same has left it open, with nothing else to close it. (The real
-      // client's connect does not complete once it has been closed; the
-      // store does not depend on that.) The schema apply below is then
+      // client's connect did not complete after a close in any run: it ended
+      // at its five-second limit each time. The store does not depend on
+      // that.) The close has the limit every close of a client has
+      // (closeClient), and is waited for. The schema apply below is then
       // refused, unsent.
       if (this.shutdownFlag) await this.closeClient();
       // S1: bounded retry of the schema apply. A transient server hiccup
@@ -1110,8 +1117,8 @@ export class SurrealStore {
    * the schema), the pause between two schema attempts (1.5 at most), the
    * diagnostic row (10). A query waiting on a reconnect is refused with
    * STORE_CLOSED_NOT_SENT when that reconnect returns, at whichever step the
-   * close came. A first connect is rejected with what ended its step, which
-   * is not always a closed store's reason (see initialize).
+   * close came. What a first connect is rejected with depends on the step
+   * it was at, and is not always a closed store's reason (see initialize).
    */
   async close(): Promise<void> {
     this.markShutdown();

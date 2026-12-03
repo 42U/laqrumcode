@@ -1944,9 +1944,9 @@ describe("no tool call is served while the store's first connect is in flight", 
   // close() while the first connect is connecting has closed that client. A
   // connect that completes all the same has left it open, and nothing else
   // would close it: a reconnect closes it again in that case, and the first
-  // connect did not. The real client's connect does not complete once it has
-  // been closed (seen: it ends at its five-second limit); the store does not
-  // depend on that. Found in review.
+  // connect did not. The real client's connect did not complete after a
+  // close in any run (it ended at its five-second limit each time); the store
+  // does not depend on that. Found in review.
   it("a first connect closed while it connects closes the client again if the connect completes all the same, and sends nothing", async () => {
     const st = offline() as unknown as Wedged;
     let closes = 0;
@@ -1973,6 +1973,39 @@ describe("no tool call is served while the store's first connect is in flight", 
     open.connectWithTimeout = async () => undefined;
     expect(await open.initialize()).toBe(true);
     expect(openCloses).toBe(0);
+  });
+
+  // That second close has the limit every close of a client has, 2 seconds.
+  // The first connect waits for it, and for no longer. Found in review: with
+  // the close not waited for, or made without its limit, the test above passed.
+  it("a first connect that closes its client again waits for that close, and for no longer than its 2 seconds", async () => {
+    vi.useFakeTimers();
+    try {
+      const st = offline() as unknown as Wedged;
+      let closes = 0;
+      let sent = 0;
+      let connected!: () => void;
+      // the close made by close() completes; the one after the connect never does
+      st.db.close = () => { closes++; return closes === 1 ? Promise.resolve() : new Promise<void>(() => {}); };
+      st.db.query = () => { sent++; return Promise.resolve([]); };
+      st.connectWithTimeout = () => new Promise<void>((r) => { connected = r; });
+      let out: string | undefined;
+      void st.initialize().then(() => { out = "connected"; }, (e: Error) => { out = e.message; });
+      await vi.advanceTimersByTimeAsync(0);
+      await (st as unknown as { close(): Promise<void> }).close();
+      expect(closes).toBe(1);
+      connected();
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(closes).toBe(2);
+      expect(out).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(out).toBe(STORE_CLOSED_NOT_SENT);
+      expect(sent).toBe(0);
+      expect(st.isStarting()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // A closed store opens no connection: nothing would close it.

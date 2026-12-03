@@ -221,14 +221,19 @@ export declare class SurrealStore {
      *  connection since: withRetry marks it not initialized, and only this
      *  method marks it initialized.
      *
-     *  Closed while it runs, it ends with the step it is at (see close()) and
-     *  is rejected with what ended that step. A step that failed by itself
-     *  gives its own error: the deadline of a connect or of the schema, which
-     *  a closed client never answers, or the rejection the schema was answered
-     *  with. Otherwise the next statement is not sent and the reason is
-     *  STORE_CLOSED_NOT_SENT: closed during the ns/db step, in the pause
-     *  between two schema attempts, or during a connect that completes all the
-     *  same. A schema that is answered all the same leaves the store
+     *  Closed while it runs, it ends with the step it is at (see close()). What
+     *  it is rejected with depends on that step. A step that failed by itself
+     *  gives its own error: the connect's (with the real client its passed
+     *  deadline: a closed client's connect did not complete in any run), the
+     *  schema statement's passed deadline (a closed client did not answer it
+     *  in any run), or the rejection the schema was answered with. A
+     *  unique-index rejection of the schema is what it is rejected with also
+     *  when the close comes later, while the diagnostic row for that rejection
+     *  is being written: the write ends at its own limit, and its failure is
+     *  not what is reported. Otherwise the next statement is not sent and the
+     *  reason is STORE_CLOSED_NOT_SENT: closed during the ns/db step, in the
+     *  pause between two schema attempts, or during a connect that completes
+     *  all the same. A schema that is answered all the same leaves the store
      *  initialized, and closed. */
     initialize(): Promise<boolean>;
     /**
@@ -387,8 +392,8 @@ export declare class SurrealStore {
      * the schema), the pause between two schema attempts (1.5 at most), the
      * diagnostic row (10). A query waiting on a reconnect is refused with
      * STORE_CLOSED_NOT_SENT when that reconnect returns, at whichever step the
-     * close came. A first connect is rejected with what ended its step, which
-     * is not always a closed store's reason (see initialize).
+     * close came. What a first connect is rejected with depends on the step
+     * it was at, and is not always a closed store's reason (see initialize).
      */
     close(): Promise<void>;
     /** 0.7.118: a zombie WS (queries never settle, no error event, isConnected
