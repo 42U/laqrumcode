@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { CONNECTION_REPLACED, QUERY_DEADLINE_MS, SurrealStore } from "../src/engine/surreal.js";
+import { CONNECTION_REPLACED, QUERY_DEADLINE_MS, STORE_CLOSED, SurrealStore, isRetryableSurrealError } from "../src/engine/surreal.js";
 import { adoptHookCwd, ensureSessionProject, resolveProjectRoot, restoreSessionCwd, SHARED_SESSION_IDS, UNAVAILABLE_LOOKUP_MS, __resetProjectIdentityForTest } from "../src/engine/project-identity.js";
 import { isIgnoredProject, _resetPrivacyCache, type PrivacyConfig } from "../src/engine/redact.js";
 import { GlobalPluginState, SessionState as RealSessionState } from "../src/engine/state.js";
@@ -1186,6 +1186,86 @@ describe("no tool call is served while the store's first connect is in flight", 
     }
   });
 
+  // The order of a reconnect's steps. The queries of the old connection are
+  // ended after its close is over or given up, and before the new connect.
+  it("an answer that still arrives while the old connection closes is kept: its query is not ended before the close is over, and is not sent again", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      const sentOnOld: string[] = [];
+      let answer: ((result: unknown) => void) | undefined;
+      st.db.query = (sql: string) => { sentOnOld.push(sql); return new Promise((r) => { answer = r; }); };
+      let closed: (() => void) | undefined;
+      st.db.close = () => new Promise<void>((r) => { closed = r; });
+      const out: Record<string, unknown> = {};
+      const ask = async (name: string) => {
+        void st.queryFirst(`RETURN '${name}'`).then((rows) => { out[name] = rows; }, (e: Error) => { out[name] = e.message; });
+        for (let i = 0; i < 20; i++) await turn();
+      };
+      await ask("slow"); // in flight on the old connection
+      st.zombieSuspect = true; // another query's deadline flags the connection
+      await ask("next"); // begins the reconnect, which is waiting for the close
+      expect(closed).toBeDefined();
+      expect(seen.connects).toBe(1);
+      expect(out).toEqual({});
+      answer!([[{ from: "the old connection" }]]);
+      for (let i = 0; i < 20; i++) await turn();
+      expect(out).toEqual({ slow: [{ from: "the old connection" }] });
+      closed!();
+      for (let i = 0; i < 200 && !("next" in out); i++) await turn();
+      expect(seen.connects).toBe(2);
+      expect(out.next).toEqual([]); // the new connection's answer
+      expect(sentOnOld.length).toBe(1);
+      expect(seen.queries.filter((q) => q.sql.includes("'slow'")).length).toBe(0); // never sent on the new one
+      expect(seen.queries.filter((q) => q.sql.includes("'next'")).length).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a reconnect that cannot connect fails the queries left on the old connection when it gives up, not at their own deadlines", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      const sentOnOld: string[] = [];
+      st.db.query = (sql: string) => { sentOnOld.push(sql); return new Promise(() => {}); };
+      const out: Record<string, string> = {};
+      const ask = async (name: string) => {
+        void st.queryFirst(`RETURN '${name}'`).then(() => { out[name] = "answered"; }, (e: Error) => { out[name] = e.message; });
+        for (let i = 0; i < 40; i++) await turn();
+      };
+      await ask("left"); // in flight on the old connection, its deadline QUERY_DEADLINE_MS away
+      expect(vi.getTimerCount()).toBe(1);
+      let attempts = 0;
+      st.connectWithTimeout = async () => { attempts++; throw new Error("connection refused"); };
+      st.zombieSuspect = true;
+      await ask("next"); // begins the reconnect
+      // The first attempt has failed. The query left on the old connection was
+      // ended before that attempt was made: the only timer is the half second
+      // to the second attempt, and its own deadline is gone.
+      expect(attempts).toBe(1);
+      expect(out).toEqual({});
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(500);
+      for (let i = 0; i < 40; i++) await turn();
+      expect(attempts).toBe(2);
+      await vi.advanceTimersByTimeAsync(1_500);
+      for (let i = 0; i < 200 && Object.keys(out).length < 2; i++) await turn();
+      expect(attempts).toBe(3);
+      expect(out).toEqual({ left: "SurrealDB reconnection failed", next: "SurrealDB reconnection failed" });
+      expect(sentOnOld.length).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+      expect((st as unknown as { inFlight: Set<unknown> }).inFlight.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a reconnect that close() overtakes opens no connection, and one overtaken while it connects closes what it opened", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     type Closable = { close(): Promise<void> };
@@ -1277,6 +1357,66 @@ describe("no tool call is served while the store's first connect is in flight", 
     }
   });
 
+  // The client's close() settles none of its pending calls, at shutdown as in
+  // a reconnect. A query in flight when the store was closed waited out its
+  // own deadline, up to QUERY_DEADLINE_MS after close() had returned, and its
+  // timer kept the process from ending. Found in review, with the real store.
+  it("close() ends the queries still in flight once the connection is closed, with a reason that is not retried; an answer that comes while it closes is kept", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      const sent: string[] = [];
+      const answers: Record<string, (result: unknown) => void> = {};
+      st.db.query = (sql: string) => {
+        sent.push(sql);
+        return new Promise((r) => { answers[/RETURN '(\w+)'/.exec(sql)![1]] = r; });
+      };
+      let closed: (() => void) | undefined;
+      st.db.close = () => new Promise<void>((r) => { closed = r; });
+      const out: Record<string, unknown> = {};
+      const ask = async (name: string) => {
+        void st.queryFirst(`RETURN '${name}'`).then((rows) => { out[name] = rows; }, (e: Error) => { out[name] = e.message; });
+        for (let i = 0; i < 20; i++) await turn();
+      };
+      await ask("kept");
+      await ask("left");
+      await ask("other");
+      expect(vi.getTimerCount()).toBe(3); // each has its own deadline ahead of it
+      let done = false;
+      void (st as unknown as { close(): Promise<void> }).close().then(() => { done = true; });
+      for (let i = 0; i < 20; i++) await turn();
+      expect(closed).toBeDefined();
+      expect(out).toEqual({}); // none is ended before the close is over
+      answers.kept([[{ from: "the old connection" }]]);
+      for (let i = 0; i < 20; i++) await turn();
+      expect(out).toEqual({ kept: [{ from: "the old connection" }] });
+      expect(done).toBe(false);
+      closed!();
+      for (let i = 0; i < 200 && !done; i++) await turn();
+      for (let i = 0; i < 20; i++) await turn();
+      expect(done).toBe(true);
+      expect(out).toEqual({ kept: [{ from: "the old connection" }], left: STORE_CLOSED, other: STORE_CLOSED });
+      expect(sent.length).toBe(3); // neither was sent again
+      expect(seen.connects).toBe(1); // and no connection was opened to send it on
+      expect((st as unknown as { inFlight: Set<unknown> }).inFlight.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0); // nothing is left to keep a process waiting
+      // Nothing happens when their deadlines would have passed.
+      await vi.advanceTimersByTimeAsync(QUERY_DEADLINE_MS);
+      for (let i = 0; i < 20; i++) await turn();
+      expect(seen.connects).toBe(1);
+      expect(st.zombieSuspect).toBe(false);
+      expect(sent.length).toBe(3);
+      // The reason is one the store does not retry, unlike a replaced connection's.
+      expect(isRetryableSurrealError(new Error(STORE_CLOSED))).toBe(false);
+      expect(isRetryableSurrealError(new Error(CONNECTION_REPLACED))).toBe(true);
+      expect(STORE_CLOSED.includes(CONNECTION_REPLACED) || CONNECTION_REPLACED.includes(STORE_CLOSED)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // The real client and a real socket, no database: a server that completes
   // the WebSocket upgrade and answers nothing after it. Left as it was, the
   // client's close() stayed pending, its ping timer kept running and each
@@ -1331,6 +1471,66 @@ describe("no tool call is served while the store's first connect is in flight", 
       await new Promise<void>((r) => server.close(() => r()));
     }
   });
+
+  // The client reconnects by itself when its socket closes, on a new socket.
+  // The one to tell of a close is the socket it is using now.
+  it("a client that has reconnected by itself is released through the socket it uses now, not the first it opened", async () => {
+    const upgraded: Socket[] = []; // every socket the server upgraded, in order
+    let reopen!: () => void;
+    const reopened = new Promise<string>((r) => { reopen = () => r("reopened"); });
+    const server = createServer((sock) => {
+      let head = "";
+      let up = false;
+      sock.on("data", (chunk) => {
+        if (up) {
+          // The client's first call on this socket. The first socket is
+          // dropped here, as a restarted server drops it; the second is kept
+          // open and never answered.
+          if (upgraded[0] === sock) sock.destroy();
+          else reopen();
+          return;
+        }
+        head += chunk.toString("latin1");
+        const key = /sec-websocket-key: *(\S+)/i.exec(head)?.[1];
+        if (!key || !head.includes("\r\n\r\n")) return;
+        up = true;
+        upgraded.push(sock);
+        const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+        sock.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "Sec-WebSocket-Protocol: cbor", "", ""].join("\r\n"));
+      });
+      sock.on("error", () => undefined);
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/rpc`;
+    type Client = { connect(url: string, opts: object): Promise<unknown>; close(): Promise<unknown>; status: string };
+    const st = new SurrealStore({ url, ns: "t", db: "t", user: "u", pass: "p" } as never, { skipSupervisorRegister: true }) as unknown as { db: Client; close(): Promise<void> };
+    const Store = SurrealStore as unknown as { CLOSE_TIMEOUT_MS: number };
+    const limit = Store.CLOSE_TIMEOUT_MS;
+    Store.CLOSE_TIMEOUT_MS = 300;
+    try {
+      const client = st.db;
+      // The client's own reconnect, on by default, with a shorter wait than its default.
+      void client.connect(url, { namespace: "t", database: "t", reconnect: { retryDelay: 50 } }).catch(() => undefined);
+      expect(await Promise.race([reopened, new Promise<string>((r) => setTimeout(() => r("NO SECOND SOCKET"), 4_000))])).toBe("reopened");
+      expect(upgraded.length).toBe(2);
+      expect(upgraded[0].destroyed).toBe(true);
+      expect(client.status).not.toBe("disconnected");
+      let ownCloseEnded = false;
+      const close = client.close.bind(client);
+      client.close = () => close().then((v) => { ownCloseEnded = true; return v; });
+      const t0 = Date.now();
+      await st.close();
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(290); // the server never answered the close
+      for (let i = 0; i < 100 && !ownCloseEnded; i++) await new Promise<void>((r) => setImmediate(r));
+      expect(ownCloseEnded).toBe(true);
+      expect(client.status).toBe("disconnected");
+      expect(upgraded[1].destroyed).toBe(false); // the socket itself is still open
+    } finally {
+      Store.CLOSE_TIMEOUT_MS = limit;
+      for (const sock of upgraded) sock.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  }, 15_000);
 
   it("the first connect ends within 287 seconds, whatever the database does", async () => {
     // 5 for the handshake, three schema attempts of 30 + 60 with 0.5 and 1.5
@@ -1607,6 +1807,54 @@ describe("no tool call is served while the store's first connect is in flight", 
       await st.dispose().catch(() => undefined);
     }
   }, 30_000);
+
+  itDb("against a database: close() ends a query in flight on a connection that has gone silent when the close is given up, not at the query's deadline", async () => {
+    const [, host, port] = /^wss?:\/\/([^:/]+):(\d+)/.exec(URL)!;
+    const pairs = new Set<{ client: Socket; upstream: Socket; silent: boolean }>();
+    let opened = 0;
+    const proxy = createServer((client) => {
+      opened++;
+      const upstream = netConnect(Number(port), host);
+      const pair = { client, upstream, silent: false };
+      pairs.add(pair);
+      client.on("data", (chunk) => { if (!pair.silent) upstream.write(chunk); });
+      upstream.on("data", (chunk) => { if (!pair.silent) client.write(chunk); });
+      const end = () => { pairs.delete(pair); client.destroy(); upstream.destroy(); };
+      client.on("close", end);
+      upstream.on("close", end);
+      client.on("error", () => undefined);
+      upstream.on("error", () => undefined);
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+    const via = `ws://127.0.0.1:${(proxy.address() as { port: number }).port}/rpc`;
+    const st = new SurrealStore({ url: via, httpUrl: via.replace("ws://", "http://").replace("/rpc", ""), user: USER, pass: PASS, ns: TEST_NS, db: TEST_DB } as never, { skipSupervisorRegister: true });
+    const Store = SurrealStore as unknown as { CLOSE_TIMEOUT_MS: number };
+    const limit = Store.CLOSE_TIMEOUT_MS;
+    Store.CLOSE_TIMEOUT_MS = 200;
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    try {
+      await st.initialize();
+      expect(opened).toBe(1);
+      const client = (st as unknown as { db: { isConnected: boolean } }).db;
+      for (const p of pairs) p.silent = true;
+      // As queryFirst() sends it: its own deadline is QUERY_DEADLINE_MS away.
+      const asked = st.queryFirst("RETURN 1").then(() => "answered", (e: Error) => e.message);
+      await sleep(50);
+      expect((st as unknown as { inFlight: Set<unknown> }).inFlight.size).toBe(1);
+      const t0 = Date.now();
+      await st.close();
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(190); // the close was never answered
+      expect(await Promise.race([asked, sleep(1_000).then(() => "STILL WAITING")])).toBe(STORE_CLOSED);
+      expect((st as unknown as { inFlight: Set<unknown> }).inFlight.size).toBe(0);
+      expect(client.isConnected).toBe(false);
+      expect(opened).toBe(1); // no connection was opened to send it again on
+    } finally {
+      Store.CLOSE_TIMEOUT_MS = limit;
+      for (const p of pairs) { p.client.destroy(); p.upstream.destroy(); }
+      await new Promise<void>((r) => proxy.close(() => r()));
+      await st.dispose().catch(() => undefined);
+    }
+  }, 15_000);
 
   itDb("in that state the directory decides, not the row, and nothing is created through the store", async () => {
     const dirA = dir("spr-h-"), dirB = dir("spr-i-"), dirNew = dir("spr-j-");

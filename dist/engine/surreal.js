@@ -280,6 +280,10 @@ export class WedgeDetector {
  *  client it was sent on (SurrealStore.retireInFlight). Retryable: withRetry()
  *  runs the query again, on the new client. */
 export const CONNECTION_REPLACED = "SurrealDB connection replaced while the query was in flight";
+/** What a query in flight is rejected with when the store is closed under it
+ *  (SurrealStore.close). Not retryable: a closed store opens no connection,
+ *  so there is nothing to run the query again on. */
+export const STORE_CLOSED = "SurrealDB store closed while the query was in flight";
 /** The WebSocket each client made by newClient() is using, so that a client
  *  whose close() does not complete can be let go (releaseClient). */
 const clientSockets = new WeakMap();
@@ -700,9 +704,11 @@ export class SurrealStore {
      *  0.9.4, it held a reconnect at its first step: no new connection was
      *  opened and every query waited on that reconnect (seen with the real
      *  store, a real database and a proxy that goes silent). After this long
-     *  the client is told its socket has closed (releaseClient), which ends
-     *  its ping timer and its pending calls, and the socket is left to the
-     *  server or the network: nothing here can close it harder. */
+     *  the client is told its socket has closed (releaseClient), which stops
+     *  its ping timer and has it drop its pending calls (it settles none of
+     *  them: retireInFlight and close() do that for the store's queries), and
+     *  the socket is left to the server or the network: nothing here can close
+     *  it harder. */
     static CLOSE_TIMEOUT_MS = 2_000;
     /** Close the current client, waiting CLOSE_TIMEOUT_MS at most; a client
      *  that has not closed by then is released. Never throws. */
@@ -727,7 +733,8 @@ export class SurrealStore {
     /** One entry for each query in flight: called with an error, it ends that
      *  query. A query adds its own on the way in and takes it out when it
      *  settles (deadlineQuery). No query is sent while a reconnect is replacing
-     *  the client, so at that moment these are the old client's (retireInFlight). */
+     *  the client, so at that moment these are the old client's (retireInFlight).
+     *  close() ends whatever is left when the store shuts down. */
     inFlight = new Set();
     /**
      * End every query in flight on the client a reconnect is replacing.
@@ -754,7 +761,11 @@ export class SurrealStore {
             return;
         log.warn(`[surreal] ${n} quer${n === 1 ? "y" : "ies"} in flight on the connection being replaced: ` +
             "ended, and run again on the new one unless already a retry");
-        const err = new Error(CONNECTION_REPLACED);
+        this.endInFlight(CONNECTION_REPLACED);
+    }
+    /** End every query in flight, with `reason` as its error. */
+    endInFlight(reason) {
+        const err = new Error(reason);
         // Each takes its own entry out as it settles.
         for (const end of [...this.inFlight])
             end(err);
@@ -897,9 +908,27 @@ export class SurrealStore {
             return false;
         }
     }
+    /**
+     * Shut the store down and close its connection.
+     *
+     * Queries still in flight are ended with STORE_CLOSED once the client is
+     * closed or given up, as a reconnect ends those of the client it replaces.
+     * The client's close() settles none of them, so each waited out its own
+     * deadline, up to QUERY_DEADLINE_MS after close() had returned, and its
+     * timer kept the process from ending for that long (seen with the real
+     * store and a proxy that goes silent: close() back after 2 seconds, the
+     * query failing 3 seconds later, at its 5-second deadline). They are ended
+     * after the close, not before it: an answer that still arrives while the
+     * connection closes is kept. The reason is not retried (see STORE_CLOSED).
+     */
     async close() {
         this.markShutdown();
         await this.closeClient();
+        const n = this.inFlight.size;
+        if (n === 0)
+            return;
+        log.warn(`[surreal] ${n} quer${n === 1 ? "y" : "ies"} in flight when the store was closed: ended`);
+        this.endInFlight(STORE_CLOSED);
     }
     /** 0.7.118: a zombie WS (queries never settle, no error event, isConnected
      *  still true) was observed in production — rpcsInFlight grew unboundedly

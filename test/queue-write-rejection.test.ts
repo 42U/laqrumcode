@@ -9,12 +9,13 @@
  * is an ordinary outcome there: the unique index refuses a second pending
  * item of a kind for one conversation, and the code after the allSettled
  * handles it. The daemon logs such a report and goes on (142 lines in the log
- * of the install where this was found, every one with this cause). A process
+ * of the install where this was found, every one naming that index). A process
  * with no handler for it, as the single-process server is, exits.
  *
- * Each of three single reversions (the helper attaching nothing, either
- * caller sending its writes unmarked) fails the test written for it, on the
- * count these tests keep themselves.
+ * Each of four single reversions (the helper attaching nothing, either
+ * caller sending its writes unmarked, session end sending only its last
+ * write unmarked) fails the test written for it, on the count these tests
+ * keep themselves.
  */
 
 import { describe, it, expect, vi } from "vitest";
@@ -37,6 +38,8 @@ vi.mock("../src/engine/handoff-file.js", () => ({
 
 import { runDeferredCleanup } from "../src/engine/deferred-cleanup.js";
 import { settledLater } from "../src/engine/errors.js";
+import { hasSoul } from "../src/engine/soul.js";
+import { ensureSoulConsolidationQueued } from "../src/engine/soul-v2.js";
 import { GlobalPluginState, SessionState } from "../src/engine/state.js";
 import type { SurrealStore } from "../src/engine/surreal.js";
 import { handleSessionEnd } from "../src/hook-handlers/session-end.js";
@@ -121,6 +124,41 @@ describe("a queue write the database refuses", () => {
       // The refusals were read: every write failed, so the claim was given back.
       expect(s.released).toEqual(["session:ending1"]);
       expect(removeSession).toHaveBeenCalledWith("sess-queue");
+      expect(watch.seen).toEqual([]);
+    } finally {
+      watch.stop();
+    }
+  });
+
+  // With a soul, session end makes one more check after its last write, and
+  // against a database that check is a read that takes time. Without one
+  // (the test above) the last write is read at once.
+  it("at session end, with a soul, the last write is followed by one more read and is still not reported", async () => {
+    const watch = watchUnhandled();
+    vi.mocked(hasSoul).mockResolvedValueOnce(true);
+    vi.mocked(ensureSoulConsolidationQueued).mockClear();
+    vi.mocked(ensureSoulConsolidationQueued).mockImplementationOnce(() => wait(10));
+    try {
+      const s = refusingStore();
+      const session = new SessionState("sess-soul", "sess-soul");
+      (session as unknown as { surrealSessionId: string }).surrealSessionId = "session:ending2";
+      (session as unknown as { userTurnCount: number }).userTurnCount = 3;
+      const removeSession = vi.fn();
+      const state = {
+        store: s.store,
+        config: { paths: { cacheDir: "/tmp/laqrumcode-test-cache" } },
+        workspaceDir: "/tmp",
+        getSession: (k: string) => (k === "sess-soul" ? session : undefined),
+        removeSession,
+      } as unknown as GlobalPluginState;
+
+      const out = await handleSessionEnd(state, { session_id: "sess-soul", hook_event_name: "SessionEnd" });
+      await wait(30);
+      expect(out).toEqual({});
+      expect(s.writes).toEqual(["coalesced_extraction", "causal_graduate", "soul_evolve"]);
+      expect(vi.mocked(ensureSoulConsolidationQueued)).toHaveBeenCalledTimes(1);
+      expect(s.released).toEqual(["session:ending2"]);
+      expect(removeSession).toHaveBeenCalledWith("sess-soul");
       expect(watch.seen).toEqual([]);
     } finally {
       watch.stop();
