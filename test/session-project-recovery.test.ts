@@ -1436,7 +1436,7 @@ describe("no tool call is served while the store's first connect is in flight", 
     }
   });
 
-  it("close() ends a single query in flight too, and it has failed by the time close() returns", async () => {
+  it("close() ends a single query in flight too, before it returns: its caller sees the failure with no turn of the event loop in between", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const { st, seen } = wedged("ok");
@@ -1450,8 +1450,10 @@ describe("no tool call is served while the store's first connect is in flight", 
       expect(sent.length).toBe(1);
       expect(vi.getTimerCount()).toBe(1);
       await (st as unknown as { close(): Promise<void> }).close();
+      // The failure has a few promise jobs to go through before the caller's
+      // handler runs, so what follows an awaited close() can run first.
       // Promise jobs only from here, no turn of the event loop: a query that
-      // has failed now was ended before close() returned.
+      // has failed after them was ended before close() returned.
       for (let i = 0; i < 200; i++) await Promise.resolve();
       expect(out).toBe(STORE_CLOSED);
       expect(vi.getTimerCount()).toBe(0);
@@ -1492,6 +1494,78 @@ describe("no tool call is served while the store's first connect is in flight", 
         expect(STORE_CLOSED_NOT_SENT.includes(other) || other.includes(STORE_CLOSED_NOT_SENT)).toBe(false);
       }
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // A client whose close is not over still reports a connection, and the
+  // store passed that on. Found in review, with the real store: close() while
+  // a reconnect waited for the old connection to close, then isAvailable()
+  // true on a store that sends nothing.
+  it("a closed store says it is neither connected nor available, whatever its client still reports", async () => {
+    const { st, seen } = wedged("ok");
+    st.runSchema = async () => { seen.schema++; };
+    await st.initialize();
+    const store = st as unknown as { close(): Promise<void>; getInfo(): { connected: boolean }; db: { isConnected: boolean } };
+    expect([st.isAvailable(), st.isConnected(), store.getInfo().connected]).toEqual([true, true, true]);
+    await store.close();
+    expect(store.db.isConnected).toBe(true); // the stand-in goes on reporting a connection
+    expect([st.isAvailable(), st.isConnected(), store.getInfo().connected]).toEqual([false, false, false]);
+  });
+
+  // close() while an attempt of a reconnect is connecting, and that connect
+  // then fails. The attempt went on as if the store were open: it waited its
+  // pause and made the next attempt, which found the store closed, and the
+  // last attempt reported a reconnect that had failed. Found in review.
+  it("a reconnect whose connect fails after close() ends there, at whichever attempt: no pause, no further attempt, and its query is refused as on any closed store", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      for (const closeDuring of [1, 2, 3]) {
+        const { st, seen } = wedged("ok");
+        st.runSchema = async () => { seen.schema++; };
+        await st.initialize();
+        st.zombieSuspect = true;
+        let attempts = 0;
+        let refuse: ((e: Error) => void) | undefined;
+        st.connectWithTimeout = () => {
+          attempts++;
+          if (attempts < closeDuring) return Promise.reject(new Error("connection refused"));
+          return new Promise<void>((_, rej) => { refuse = rej; });
+        };
+        let out: string | undefined;
+        void st.queryFirst("RETURN 1").then(() => { out = "answered"; }, (e: Error) => { out = e.message; });
+        for (let i = 0; i < 40; i++) await turn();
+        for (const pause of [500, 1_500].slice(0, closeDuring - 1)) {
+          await vi.advanceTimersByTimeAsync(pause);
+          for (let i = 0; i < 40; i++) await turn();
+        }
+        expect(attempts).toBe(closeDuring);
+        expect(refuse).toBeDefined();
+        expect(vi.getTimerCount()).toBe(0); // connecting: no pause is running
+        // close() closes the client that is connecting. Nothing else would
+        // once this attempt has failed, and the real client goes on trying to
+        // connect by itself.
+        const connecting = st.db;
+        let closedByClose = 0;
+        connecting.close = async () => { closedByClose++; };
+        await (st as unknown as { close(): Promise<void> }).close();
+        expect(closedByClose).toBe(1);
+        expect(out).toBeUndefined(); // waiting on the reconnect, which is still connecting
+        refuse!(new Error("connection refused"));
+        for (let i = 0; i < 200 && out === undefined; i++) await turn();
+        expect(out).toBe(STORE_CLOSED_NOT_SENT);
+        expect(vi.getTimerCount()).toBe(0); // no pause before a next attempt
+        await vi.advanceTimersByTimeAsync(10_000);
+        for (let i = 0; i < 20; i++) await turn();
+        expect(attempts).toBe(closeDuring);
+        expect(closedByClose).toBe(1);
+      }
+      // and none of the three logged a reconnect that had failed
+      const lines = errors.mock.calls.map((call) => call.map(String).join(" "));
+      expect(lines.filter((line) => line.includes("reconnection failed"))).toEqual([]);
+    } finally {
+      errors.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -1971,6 +2045,9 @@ describe("no tool call is served while the store's first connect is in flight", 
       const t0 = Date.now();
       await st.close();
       expect(Date.now() - t0).toBeLessThan(1_000); // the client is closing already: its close() returns at once
+      // The client's own close is not over and it still reports a connection. The store does not.
+      expect((st as unknown as { db: { isConnected: boolean } }).db.isConnected).toBe(true);
+      expect([st.isAvailable(), st.isConnected(), st.getInfo().connected]).toEqual([false, false, false]);
       // The client would still take a call here, and never answer it.
       const late = st.queryFirst("RETURN 2").then(() => "answered", (e: Error) => e.message);
       expect(await Promise.race([late, sleep(1_000).then(() => "STILL WAITING")])).toBe(STORE_CLOSED_NOT_SENT);

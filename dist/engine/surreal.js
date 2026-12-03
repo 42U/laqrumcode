@@ -794,8 +794,8 @@ export class SurrealStore {
             for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
                 try {
                     log.warn(`SurrealDB disconnected — reconnecting (attempt ${attempt}/${MAX_ATTEMPTS})...`);
-                    // Drain the stale socket, for CLOSE_TIMEOUT_MS at most: a zombie's
-                    // close never completes (see closeClient).
+                    // Close the client being replaced, waiting CLOSE_TIMEOUT_MS at most:
+                    // a zombie's close never completes (see closeClient).
                     await this.closeClient();
                     // close() can be called while a reconnect waits: on the close
                     // above, between attempts, or on the connect below. The store is
@@ -846,6 +846,13 @@ export class SurrealStore {
                     return;
                 }
                 catch (e) {
+                    // The store was closed while this attempt was connecting: no pause
+                    // and no further attempt, and not the error of a reconnect that
+                    // failed. A query that waited on this is refused as on any closed
+                    // store (deadlineQuery). close() has closed the client this attempt
+                    // was connecting.
+                    if (this.shutdownFlag)
+                        return;
                     if (attempt < MAX_ATTEMPTS) {
                         await new Promise((r) => setTimeout(r, BACKOFF_MS[attempt - 1]));
                     }
@@ -886,15 +893,23 @@ export class SurrealStore {
         // on every reconnect.)
         await raceWithDeadline(this.db.query(schema), 60_000, "SurrealDB schema apply");
     }
+    /** Whether the client reports a connection, on a store that has not been
+     *  closed. A closed store has none to offer, whatever its client says: a
+     *  client whose close is not over yet still reports one (seen with the real
+     *  store: close() while a reconnect waited for the old connection to close,
+     *  then isAvailable() true on a store that sends nothing). */
+    clientConnected() {
+        return !this.shutdownFlag && (this.db?.isConnected ?? false);
+    }
     isConnected() {
-        return this.db?.isConnected ?? false;
+        return this.clientConnected();
     }
     getInfo() {
         return {
             url: this.config.url,
             ns: this.config.ns,
             db: this.config.db,
-            connected: this.db?.isConnected ?? false,
+            connected: this.clientConnected(),
         };
     }
     async ping() {
@@ -916,8 +931,10 @@ export class SurrealStore {
     /**
      * Shut the store down and close its connection.
      *
-     * Queries still in flight have been ended with STORE_CLOSED by the time
-     * this returns, as a reconnect ends those of the client it replaces. The
+     * Queries still in flight are ended with STORE_CLOSED before this returns,
+     * as a reconnect ends those of the client it replaces. Their callers see
+     * the failure a few promise jobs later, in the same turn of the event loop:
+     * what follows an awaited close() runs before their handlers do. The
      * client's close() settles none of them, so each waited out its own
      * deadline, up to QUERY_DEADLINE_MS after close() had returned, and its
      * timer kept the process from ending for that long (seen with the real
@@ -928,11 +945,14 @@ export class SurrealStore {
      * had already begun closing that client. Waiting that long saves no answer
      * and ending them sooner would lose none: Node's WebSocket delivers no
      * message once its close() has been called. From the call on, the store
-     * sends nothing more (deadlineQuery). Neither reason is retried.
+     * sends nothing more (deadlineQuery) and says it is neither connected nor
+     * available. Neither reason is retried.
      *
      * Not ended: a first connect or a reconnect that is under way. It runs to
-     * the end of the step it is at, within that step's own limit, and a query
-     * waiting on a reconnect fails when that reconnect ends.
+     * the end of the step it is at, within that step's own limit (the pause
+     * between two attempts is such a step), and makes no further attempt. A
+     * query waiting on a reconnect is refused with STORE_CLOSED_NOT_SENT when
+     * that reconnect returns, at whichever attempt the close came.
      */
     async close() {
         this.markShutdown();
@@ -3609,7 +3629,7 @@ export class SurrealStore {
             // the write path + dedup campaign rely on. Gate on schemaApplied so such a
             // store reports unavailable (daemon routes to degraded mode) instead of
             // serving writes ungated for its whole lifetime.
-            return (this.db?.isConnected ?? false) && this.schemaApplied;
+            return this.clientConnected() && this.schemaApplied;
         }
         catch {
             return false;
