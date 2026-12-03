@@ -10,7 +10,8 @@ Use the laqrumcode MCP tools for all persistent knowledge:
 - `record_finding` — save a decision / preference / correction / fact
 - `core_memory` — manage always-loaded directives (Tier 0 = injected verbatim into `<active_directives>`; `get <id>` reads one in full)
 - `create_knowledge_gems` — bulk-write structured concepts from a source
-- `supersede` — mark a stale belief as replaced by a new understanding
+- `supersede` — mark a stale belief as replaced by a new understanding (name it by record id, `old_id`)
+- `restore_superseded` — undo a supersede that hit the wrong record
 - `introspect` — DB health, counts, retrieval quality
 - `memory_health` — quick status check
 

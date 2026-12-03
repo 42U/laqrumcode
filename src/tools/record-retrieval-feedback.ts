@@ -110,7 +110,7 @@ export async function handleRecordRetrievalFeedback(
       { table, id: idPart },
     );
     result.decayed = `${field} reduced`;
-    result.hint = "For a definitive fix, call supersede(old_text, new_text) with the corrected understanding — it writes a correction memory + supersedes edge.";
+    result.hint = "For a definitive fix, call supersede with this id as old_id and the corrected understanding as new_text — it writes a correction memory + supersedes edge.";
   }
 
   // pin → boost so it surfaces when relevant. memory uses importance; concept uses stability.

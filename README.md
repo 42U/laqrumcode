@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/github/license/42U/laqrumcode?style=for-the-badge&logo=opensourceinitiative&color=blue)](https://opensource.org/licenses/MIT)
 [![Node.js](https://img.shields.io/badge/Node.js-22.12+-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
 [![SurrealDB](https://img.shields.io/badge/SurrealDB-3.1-ff00a0?style=for-the-badge&logo=surrealdb&logoColor=white)](https://surrealdb.com)
-[![Tests](https://img.shields.io/badge/Tests-2607_passing-brightgreen?style=for-the-badge&logo=vitest&logoColor=white)](https://vitest.dev)
+[![Tests](https://img.shields.io/badge/Tests-2682_passing-brightgreen?style=for-the-badge&logo=vitest&logoColor=white)](https://vitest.dev)
 
 **Graph-backed permanent memory for [Claude Code](https://claude.ai/claude-code).**
 
@@ -295,7 +295,9 @@ LaqrumCode exposes **slash commands** (you type) and **MCP tools** (the assistan
 | `/introspect [action]` | Database diagnostics: `status`, `count`, `verify`, `query`, `migrate` |
 | `/laqrumcode-status` | One-shot health dashboard (counts, embedding coverage, graduation progress) |
 
-The assistant also has access to MCP tools it calls autonomously: `recall`, `core_memory`, `introspect`, `memory_health`, `record_finding`, `supersede`, `link_hierarchy`, `what_is_missing`, `cluster_scan`, `create_knowledge_gems`, `fetch_pending_work`, `commit_work_results`, `create_skill`, and `get_skill_body`.
+The assistant also has access to MCP tools it calls autonomously: `recall`, `core_memory`, `introspect`, `memory_health`, `record_finding`, `supersede`, `restore_superseded`, `record_retrieval_feedback`, `link_hierarchy`, `what_is_missing`, `cluster_scan`, `create_knowledge_gems`, `fetch_pending_work`, `commit_work_results`, `create_skill`, `update_skill`, and `get_skill_body`.
+
+`supersede` demotes a stale memory or concept, named by record id (`recall` and the injected context print ids); `restore_superseded` undoes it. To review what versions before 0.9.2 demoted, run `node scripts/audit-supersedes.mjs` (read-only; see the script header for the guarded bulk restore).
 
 ## Configuration
 

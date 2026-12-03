@@ -2272,14 +2272,23 @@ export class SurrealStore {
     // content is preserved as siblings; consolidation (now soft-archiving)
     // can collapse later, audit trail intact.
     if (text && text.length > 0) {
-      const exact = await this.queryFirst<{ id: string; importance: number }>(
+      // A re-save only of a row this writer can see: one of its own project
+      // first, else an unscoped row. Another project's identical text is a
+      // different memory (its id must not be handed out, nor its importance
+      // raised, from here). Two lookups, so that which row answers does not
+      // depend on the order the store happens to return them in.
+      const findExact = (scope: string, binds: Record<string, unknown>) => this.queryFirst<{ id: string; importance: number }>(
         `SELECT id, importance FROM memory
          WHERE string::lowercase(text) = string::lowercase($text)
            AND category = $cat
            AND (status = 'active' OR status IS NONE)
+           AND ${scope}
          LIMIT 1`,
-        { text, cat: source },
+        { text, cat: source, ...binds },
       );
+      let exact = projectId ? await findExact("<string>project_id = $pid", { pid: String(projectId) }) : [];
+      // "No project" is stored as an absent field, and by older writers as NULL or "".
+      if (exact.length === 0) exact = await findExact("(project_id IS NONE OR project_id IS NULL OR project_id = '')", {});
       if (exact.length > 0) {
         const existingId = String(exact[0]!.id);
         assertRecordId(existingId);

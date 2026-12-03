@@ -1,20 +1,18 @@
 /**
  * supersede MCP tool — explicit stale-knowledge correction.
  *
- * Lets users/bots say "this thing we believed is no longer true — here is
- * the new version." The substrate:
- *   1. Embeds the old text, finds the top-N concepts whose embedding
- *      matches (via linkSupersedesEdges threshold)
- *   2. Writes a new memory node with the correction text (category
- *      "correction", importance 9)
- *   3. Creates supersedes edges: correction_memory → stale_concept
- *   4. Decays the stability of each superseded concept so it loses
- *      priority in recall
+ * "This thing we believed is no longer true — here is the new version."
+ *   1. Writes a correction memory (category "correction", importance 9).
+ *   2. Resolves the stale rows: by record id (`old_id`, checked one by one),
+ *      or by `old_text` — which supersedes only rows the text is
+ *      (near-)verbatim from; see src/engine/supersede-match.ts for why cosine
+ *      similarity is not enough.
+ *   3. Seals a `supersedes` edge to each target and demotes it (concept:
+ *      stability decay; memory: status "superseded").
  *
- * This is the explicit, structured alternative to letting the daemon
- * detect corrections from transcript text — useful when the bot KNOWS
- * a belief is stale and wants to mark it definitively rather than hope
- * the extractor catches it.
+ * The response names every row it demoted, with a preview, and lists near
+ * misses with their ids, so the caller can see what happened and follow up by
+ * id instead of rewording and hoping.
  *
  * Bounds (writepath #5): both texts ≤ SUPERSEDE_TEXT_MAX chars; at most
  * SUPERSEDE_SESSION_MAX calls per session, counted from the correction rows
@@ -29,3 +27,4 @@ export declare function handleSupersede(state: GlobalPluginState, session: Sessi
         text: string;
     }>;
 }>;
+export declare function parseRecordIdList(raw: unknown): string[];

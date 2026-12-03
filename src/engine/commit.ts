@@ -28,6 +28,11 @@ import { classifyReflection } from "./reflection-filter.js";
 import { supersedeOldSkills } from "./skills.js";
 import { isSeedName, isSeedForkName } from "./seed-skills.js";
 import { redactCounted, redactDeep, redactForWrite } from "./write-guard.js";
+import {
+  selectSupersedeTargets, supersedeSearchTerms, SUPERSEDE_MAX_TARGETS,
+  SUPERSEDE_CANDIDATE_MAX_CHARS, SUPERSEDE_NOT_FOUND_HERE,
+  type SupersedeCandidate, type SupersedeNearMiss,
+} from "./supersede-match.js";
 
 /**
  * Minimal dependency shape commitKnowledge needs. GlobalPluginState satisfies
@@ -317,12 +322,17 @@ export interface CommitCorrectionData {
    *  Kind inferred from the record-id prefix (`memory:xxx` → memory,
    *  `concept:xxx` → concept) unless oldKind is set. */
   oldId?: string;
-  /** Text describing the OLD (incorrect) belief. commitCorrection resolves
-   *  the best-matching concept and/or memory via cosine similarity against
-   *  this text. */
+  /** Record ids of the supersession targets (memory:… / concept:…), at most
+   *  SUPERSEDE_MAX_TARGETS. The dependable way to name a target: each id is
+   *  checked (exists, not another project's row, not already superseded) and
+   *  no text matching happens. Takes precedence over oldText. */
+  oldIds?: string[];
+  /** Text of the OLD (incorrect) belief. commitCorrection supersedes the rows
+   *  this text is (near-)verbatim from — see supersede-match.ts. A paraphrase
+   *  matches nothing and comes back as near misses. */
   oldText?: string;
-  /** Optional hint when oldId's prefix is ambiguous or oldText resolution
-   *  should be restricted to one kind. */
+  /** Optional assertion of the target kind for oldId/oldIds: an id whose
+   *  prefix disagrees is refused. (It does not restrict oldText matching.) */
   oldKind?: "concept" | "memory";
 
   // ── Optional ───────────────────────────────────────────────────────────
@@ -378,6 +388,15 @@ export interface CommitResult {
    *  excluded by the long-body collateral guard. Surfaced so callers can
    *  verify the guard didn't skip a legitimate target (dry-run-lite). */
   skippedByGuard?: Array<{ id: string; kind: "concept" | "memory"; score: number; reason: string }>;
+  /** 0.9.2: rows that share much of oldText's wording but were not
+   *  superseded — returned so the caller can re-issue the correction by id. */
+  nearMisses?: SupersedeNearMiss[];
+  /** Set when the search for targets by text could not run (embedding or
+   *  query failure): "nothing was superseded" then does not mean "nothing
+   *  matches". Short and free of stored text. */
+  resolveError?: string;
+  /** old_text had too few distinctive words to identify any row by text. */
+  oldTextTooShort?: boolean;
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────
@@ -1185,23 +1204,13 @@ async function commitSkill(
   return { id: skillId, edges };
 }
 
-// ── Supersede constants (mirror of src/engine/supersedes.ts) ─────────────
-/** Minimum cosine similarity to consider a candidate the target of a correction. */
-const COMMIT_SUPERSEDE_THRESHOLD = 0.70;
-/** Long-body collateral guard (2026-06-09 incident, memory:ety7rj662y98liipw70c):
- *  a short oldText slug appearing VERBATIM inside a healthy long-form concept
- *  inflates cosine past 0.70 (token overlap), so supersede decayed the real
- *  spec gem alongside the stub it targeted. A candidate whose content is more
- *  than LONG_BODY_RATIO× the oldText length is almost certainly a document
- *  that MENTIONS the belief rather than the belief itself — require the
- *  STRICT bar (the same 0.85 the skill-supersede path chose against
- *  "long-body cosine inflation", see supersedeOldSkills) or skip it.
- *  Skipped candidates are reported in CommitResult.skippedByGuard so callers
- *  can verify nothing legitimate was excluded. */
-const COMMIT_SUPERSEDE_LONG_BODY_RATIO = 4;
-const COMMIT_SUPERSEDE_LONG_BODY_STRICT = 0.85;
-/** Most rows one correction may supersede (highest similarity first). */
-export const COMMIT_SUPERSEDE_MAX_TARGETS = 3;
+// ── Supersede constants ──────────────────────────────────────────────────
+// Target matching (thresholds, the long-body guard, the cap) lives in
+// supersede-match.ts.
+/** Most rows one correction may supersede. */
+export const COMMIT_SUPERSEDE_MAX_TARGETS = SUPERSEDE_MAX_TARGETS;
+/** Rows the lexical arm fetches per table. */
+const SUPERSEDE_LEXICAL_CANDIDATES = 40;
 /** Multiplicative decay applied to a superseded concept's stability score. */
 const COMMIT_STABILITY_DECAY_FACTOR = 0.4;
 /** Floor: don't decay below this so the concept remains discoverable. */
@@ -1218,8 +1227,8 @@ async function commitCorrection(
   if (!data.text) throw new Error("commitCorrection: text is required");
   if (data.importance == null) throw new Error("commitCorrection: importance is required");
   if (!data.sessionId) throw new Error("commitCorrection: sessionId is required");
-  if (data.linkSupersedes !== false && !data.oldId && !data.oldText) {
-    throw new Error("commitCorrection: oldId or oldText is required when linkSupersedes is true");
+  if (data.linkSupersedes !== false && !data.oldId && !data.oldIds?.length && !data.oldText) {
+    throw new Error("commitCorrection: oldId, oldIds or oldText is required when linkSupersedes is true");
   }
 
   // 1. Write the correction memory via commitMemory. Composes the existing
@@ -1251,31 +1260,95 @@ async function commitCorrection(
   }
 
   // 2. Resolve targets. Two paths:
-  //    (a) oldId provided → direct, kind inferred from id prefix or oldKind.
-  //    (b) oldText provided → cosine match against concept + memory tables.
-  //        Resolution runs AFTER memory write but the candidate query
-  //        explicitly excludes the correction memory's id, so self-edges
-  //        cannot happen by this path. Stage 2 of v0.7.80 also adds a
-  //        belt-and-suspenders id-equality check below to handle the 7
-  //        existing self-edges' pattern (which had `in == out` historically
-  //        for reasons that remain UNCONFIRMED at audit time).
+  //    (a) ids provided → each one checked, no text matching.
+  //    (b) oldText provided → candidates from a vector arm AND a lexical
+  //        arm, then selectSupersedeTargets() (supersede-match.ts) decides.
+  //        Cosine alone cannot identify a row on a real graph; see that file.
   type ResolvedTarget = { id: string; kind: "concept" | "memory"; stability?: number };
   const targets: ResolvedTarget[] = [];
+  let nearMisses: SupersedeNearMiss[] = [];
+  let resolveError: string | undefined;
+  let oldTextTooShort = false;
+  // The word search is one of two ways candidates are found. If it fails the
+  // similarity search still runs, but "nothing matched" would then overstate
+  // what was looked at.
+  let lexicalFailed = false;
+  // The link was written but the row itself was not demoted: it is still
+  // live, so it must not be reported as superseded.
+  const demoteFailed = (target: { id: string; kind: "concept" | "memory" }, e: unknown, tag: string) => {
+    const at = supersededIds.lastIndexOf(target.id);
+    if (at !== -1) supersededIds.splice(at, 1);
+    skippedByGuard.push({ id: target.id, kind: target.kind, score: 0, reason: "the link was recorded but the row could not be demoted; it is still live, call supersede again with this id" });
+    swallow.warn(`${logTag}:${tag}`, e);
+  };
+  const pid = data.projectId ? String(data.projectId) : "";
+  const scopeOf = (p: unknown): SupersedeCandidate["scope"] => {
+    const v = p == null ? "" : String(p);
+    if (!v) return "legacy";
+    return pid && v === pid ? "same" : "other";
+  };
+  const explicitIds = [...new Set([...(data.oldIds ?? []), ...(data.oldId ? [data.oldId] : [])].map((x) => String(x).trim()).filter(Boolean))];
 
-  if (data.oldId) {
-    const inferred: "concept" | "memory" = data.oldId.startsWith("memory:") ? "memory" : "concept";
-    targets.push({ id: data.oldId, kind: data.oldKind ?? inferred });
-  } else if (data.oldText) {
+  if (explicitIds.length > 0) {
+    for (const id of explicitIds) {
+      const kind: "concept" | "memory" | null = data.oldKind ?? (id.startsWith("memory:") ? "memory" : id.startsWith("concept:") ? "concept" : null);
+      const skipId = (reason: string) => skippedByGuard.push({ id, kind: kind ?? "memory", score: 0, reason });
+      if (kind === null || !id.startsWith(`${kind}:`)) { skipId("not a memory: or concept: record id"); continue; }
+      if (id === memoryId) continue;
+      if (targets.length >= SUPERSEDE_MAX_TARGETS) { skipId(`target_cap: at most ${SUPERSEDE_MAX_TARGETS} targets per correction`); continue; }
+      try { assertRecordIdLocal(id); } catch { skipId("invalid record id"); continue; }
+      try {
+        const rows = await store.queryFirst<{ id: unknown; project_id?: unknown; stability?: number; status?: string; superseded_at?: unknown }>(
+          `SELECT id, project_id, stability, status, superseded_at FROM ${id}`,
+        );
+        const row = rows[0];
+        // A missing row and another project's row get the same answer, so
+        // the reason does not tell a session whether a foreign id exists.
+        if (!row?.id || scopeOf(row.project_id) === "other") {
+          skipId(pid ? SUPERSEDE_NOT_FOUND_HERE : `${SUPERSEDE_NOT_FOUND_HERE} (this session has no project; only unscoped rows can be superseded from it)`);
+          continue;
+        }
+        if (kind === "memory" ? row.status === "superseded" : row.superseded_at != null) { skipId("already_superseded"); continue; }
+        // Archived (forgotten) or resolved memories keep their state: flipping
+        // them to "superseded" would lose it for a later un-forget.
+        if (kind === "memory" && row.status != null && row.status !== "active") { skipId(`not_active (status ${String(row.status).slice(0, 24)})`); continue; }
+        targets.push({ id, kind, stability: row.stability });
+      } catch (e) {
+        // A database error, not a verdict on the id.
+        skipId("lookup failed; nothing was done to this id, try again");
+        swallow.warn(`${logTag}:resolveId`, e);
+      }
+    }
+  } else if (data.oldText && data.oldText.trim()) {
     try {
       const vec = await embeddings.embed(data.oldText);
+      if (!vec?.length) resolveError = "old_text could not be embedded";
       if (vec?.length) {
-        // project_id is selected so each candidate can be classified below.
-        // 10 per table (was 5): other-project rows are now skipped rather than
-        // targeted, so a wider window keeps same-project candidates in reach.
-        const [conceptCandidates, memoryCandidates] = await Promise.all([
-          store.queryFirst<{ id: string; score: number; stability: number; content: string; project_id?: unknown }>(
+        type ConceptRow = { id: string; score: number; stability: number; content: string; full_len?: number; project_id?: unknown };
+        type MemoryRow = { id: string; score: number; content: string; full_len?: number; project_id?: unknown; category?: string; source?: string };
+        // Lexical arm: the row old_text was taken from can sit far down the
+        // cosine ranking (an excerpt is not the body the row was embedded
+        // from), so it is also looked up by its words. A missing full-text
+        // index (fresh install) just leaves the vector arm.
+        const terms = supersedeSearchTerms(data.oldText);
+        const termBinds: Record<string, unknown> = {};
+        terms.forEach((t, i) => { termBinds[`t${i}`] = t; });
+        const lexScore = terms.map((_, i) => `search::score(${i + 1})`).join(" + ");
+        // Candidate bodies are read capped: a stored row can be megabytes,
+        // and up to 100 of them are tokenized on the daemon's event loop.
+        // `full_len` lets the matcher tell a capped row from a short one.
+        const candBody = (field: string) =>
+          `string::slice(<string>(${field} ?? ''), 0, ${SUPERSEDE_CANDIDATE_MAX_CHARS}) AS content, string::len(<string>(${field} ?? '')) AS full_len`;
+        const lexWhere = (field: string) => terms.map((_, i) => `${field} @${i + 1}@ $t${i}`).join(" OR ");
+        const lexical = async <T>(sql: string, binds: Record<string, unknown>): Promise<T[]> => {
+          if (terms.length === 0) return [];
+          try { return await store.queryFirst<T>(sql, { ...termBinds, ...binds }); }
+          catch (e) { lexicalFailed = true; swallow.warn(`${logTag}:lexical`, e); return []; }
+        };
+        const [conceptVec, memoryVec, conceptLex, memoryLex] = await Promise.all([
+          store.queryFirst<ConceptRow>(
             // COSINE_GUARD_OK: read-only supersede-candidate search; the destructive supersede UPDATE is a separate guarded step downstream.
-            `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, stability, content, project_id
+            `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, stability, ${candBody("content")}, project_id
              FROM concept
              WHERE embedding != NONE AND array::len(embedding) > 0
                AND superseded_at IS NONE
@@ -1283,9 +1356,9 @@ async function commitCorrection(
              ORDER BY score DESC LIMIT 10`,
             { vec, floor: COMMIT_STABILITY_FLOOR },
           ),
-          store.queryFirst<{ id: string; score: number; content: string; project_id?: unknown }>(
+          store.queryFirst<MemoryRow>(
             // COSINE_GUARD_OK: read-only supersede-candidate search; the destructive supersede UPDATE is a separate guarded step downstream.
-            `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, text AS content, project_id
+            `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, ${candBody("text")}, project_id, category, source
              FROM memory
              WHERE embedding != NONE AND array::len(embedding) > 0
                AND (status = 'active' OR status IS NONE)
@@ -1293,75 +1366,75 @@ async function commitCorrection(
              ORDER BY score DESC LIMIT 10`,
             { vec, correctionId: memoryId },
           ),
+          lexical<ConceptRow & { lex: number }>(
+            // COSINE_GUARD_OK: read-only supersede-candidate search (lexical arm); cosine is only reported here.
+            `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, (${lexScore}) AS lex, stability, ${candBody("content")}, project_id
+             FROM concept
+             WHERE (${lexWhere("content")})
+               AND embedding != NONE AND array::len(embedding) > 0
+               AND superseded_at IS NONE
+               AND stability > $floor
+             ORDER BY lex DESC LIMIT ${SUPERSEDE_LEXICAL_CANDIDATES}`,
+            { vec, floor: COMMIT_STABILITY_FLOOR },
+          ),
+          lexical<MemoryRow & { lex: number }>(
+            // COSINE_GUARD_OK: read-only supersede-candidate search (lexical arm); cosine is only reported here.
+            `SELECT id, vector::similarity::cosine(embedding, $vec) AS score, (${lexScore}) AS lex, ${candBody("text")}, project_id, category, source
+             FROM memory
+             WHERE (${lexWhere("text")})
+               AND embedding != NONE AND array::len(embedding) > 0
+               AND (status = 'active' OR status IS NONE)
+               AND id != type::record($correctionId)
+             ORDER BY lex DESC LIMIT ${SUPERSEDE_LEXICAL_CANDIDATES}`,
+            { vec, correctionId: memoryId },
+          ),
         ]);
-        // 2026-06-09 collateral-decay guards (memory:ety7rj662y98liipw70c):
-        //  (1) exact-content short-circuit — when any candidate's content IS
-        //      the oldText (normalized), target only those: the belief itself
-        //      always outranks documents that merely reference it.
-        //  (2) long-body ratio guard — a candidate much longer than oldText
-        //      that only PARTIALLY matches is a doc mentioning the phrase,
-        //      not the stale belief; require the strict bar or skip+report.
         // Project rule (writepath #5): a correction from one project must not
-        // decay another project's knowledge. Same-project rows are eligible as
-        // before; rows of another project are skipped (reason other_project);
-        // unscoped rows (no project_id — everything written through the MCP
-        // tools before 2026-12, i.e. most of the owner's own findings) are
-        // visible in every project, so they stay correctable from every
-        // project under the same match rules.
-        const normalize = (s: string) => s.trim().toLowerCase();
-        const oldNorm = normalize(data.oldText);
-        const oldLen = Math.max(oldNorm.length, 1);
-        type Cand = { id: string; kind: "concept" | "memory"; score: number; stability?: number; content: string; scope: "same" | "legacy" | "other" };
-        const pid = data.projectId ? String(data.projectId) : "";
-        const scopeOf = (p: unknown): Cand["scope"] => {
-          const v = p == null ? "" : String(p);
-          if (!v) return "legacy";
-          return pid && v === pid ? "same" : "other";
-        };
-        const all: Cand[] = [
-          ...conceptCandidates.map((c): Cand => ({ id: String(c.id), kind: "concept", score: c.score ?? 0, stability: c.stability, content: String(c.content ?? ""), scope: scopeOf(c.project_id) })),
-          ...memoryCandidates.map((m): Cand => ({ id: String(m.id), kind: "memory", score: m.score ?? 0, content: String(m.content ?? ""), scope: scopeOf(m.project_id) })),
-        ].sort((a, b) => b.score - a.score);
-        const skip = (c: Cand, reason: string) => skippedByGuard.push({ id: c.id, kind: c.kind, score: Number(c.score.toFixed(3)), reason });
-        const eligible: Cand[] = [];
-        for (const c of all) {
-          if (c.scope === "other") {
-            // Reported only when it would otherwise have been a target, so the
-            // caller is not flooded with unrelated neighbours.
-            if (c.score >= COMMIT_SUPERSEDE_THRESHOLD || normalize(c.content) === oldNorm) skip(c, "other_project");
-            continue;
-          }
-          eligible.push(c);
-        }
-        const exact = eligible.filter((c) => normalize(c.content) === oldNorm);
-        const chosen: Cand[] = [];
-        if (exact.length > 0) {
-          chosen.push(...exact);
-        } else {
-          for (const c of eligible) {
-            if (c.score < COMMIT_SUPERSEDE_THRESHOLD) continue;
-            const longBody = c.content.trim().length > COMMIT_SUPERSEDE_LONG_BODY_RATIO * oldLen;
-            if (longBody && c.score < COMMIT_SUPERSEDE_LONG_BODY_STRICT) {
-              skip(c, `long-body partial match (content ${c.content.trim().length} chars > ${COMMIT_SUPERSEDE_LONG_BODY_RATIO}x old_text ${oldLen}; score ${c.score.toFixed(3)} < strict ${COMMIT_SUPERSEDE_LONG_BODY_STRICT})`);
-              continue;
-            }
-            chosen.push(c);
-          }
-        }
-        // At most COMMIT_SUPERSEDE_MAX_TARGETS per call, highest score first
-        // (`all` is score-sorted, so `chosen` is too). Previously one call could
-        // decay up to 10 rows (top 5 concepts + top 5 memories).
-        for (const c of chosen.slice(COMMIT_SUPERSEDE_MAX_TARGETS)) skip(c, `target_cap: at most ${COMMIT_SUPERSEDE_MAX_TARGETS} targets per correction`);
-        for (const c of chosen.slice(0, COMMIT_SUPERSEDE_MAX_TARGETS)) targets.push({ id: c.id, kind: c.kind, stability: c.stability });
+        // decay another project's knowledge. Unscoped rows (no project_id —
+        // most of the owner's findings written before 2026-12) are visible in
+        // every project, so they stay correctable under the same match rules.
+        const candidates: SupersedeCandidate[] = [
+          ...[...conceptVec, ...conceptLex].map((c): SupersedeCandidate => ({ id: String(c.id), kind: "concept", score: c.score ?? 0, stability: c.stability, content: String(c.content ?? ""), fullLength: Number(c.full_len) || undefined, scope: scopeOf(c.project_id) })),
+          ...[...memoryVec, ...memoryLex].map((m): SupersedeCandidate => ({
+            id: String(m.id), kind: "memory", score: m.score ?? 0, content: String(m.content ?? ""), fullLength: Number(m.full_len) || undefined, scope: scopeOf(m.project_id),
+            isCorrection: m.category === "correction",
+          })),
+        ].filter((c) => c.id !== memoryId);
+        // A repeat of a by-text call that already worked may only take a row
+        // that IS old_text (one a failed write left live, or this project's
+        // own copy): the row it matched before is superseded and no longer a
+        // candidate, so the same text would otherwise fall through to the
+        // looser rules and demote rows the first call left alone. Counted
+        // only for rows this session can see: the correction memory can be
+        // shared with another project, whose targets are not ours. A row this
+        // correction once superseded counts while it is superseded at all,
+        // also by a later correction: the looser rules stay off either way.
+        const prior = await store.queryFirst<{ id: unknown; status?: string; superseded_at?: unknown; project_id?: unknown }>(
+          `SELECT out AS id, out.status AS status, out.superseded_at AS superseded_at, out.project_id AS project_id FROM supersedes
+           WHERE in = type::record($m) AND (out.status = 'superseded' OR out.superseded_at != NONE)
+             AND (out.project_id IS NONE OR out.project_id IS NULL OR <string>out.project_id IN ['', $pid]) LIMIT 1`,
+          { m: memoryId, pid: pid || "" },
+        );
+        // (The visibility test is in the WHERE, so another project's rows
+        // cannot crowd this session's row out of the result.)
+        const alreadyApplied = prior.some((r) => scopeOf(r.project_id) !== "other"
+          && (String(r.id).startsWith("memory:") ? r.status === "superseded" : r.superseded_at != null));
+        const selection = selectSupersedeTargets(data.oldText, candidates, { exactOnly: alreadyApplied });
+        skippedByGuard.push(...selection.skipped);
+        nearMisses = selection.nearMisses;
+        oldTextTooShort = selection.oldTextTooShort;
+        for (const c of selection.chosen) targets.push({ id: c.id, kind: c.kind, stability: c.stability });
       }
     } catch (e) {
+      resolveError = "the candidate search raised an error";
       swallow.warn(`${logTag}:resolve`, e);
     }
   }
 
+  if (targets.length === 0 && lexicalFailed && !resolveError) resolveError = "the word search failed, so only the similarity search ran";
   if (targets.length === 0) {
-    swallow.warn(`${logTag}:no_target`, new Error(`oldText="${(data.oldText ?? "").slice(0, 80)}" did not resolve to any concept/memory above threshold ${COMMIT_SUPERSEDE_THRESHOLD}`));
-    return { id: memoryId, edges, supersededIds, decayApplied, skippedByGuard };
+    swallow.warn(`${logTag}:no_target`, new Error(`${explicitIds.length > 0 ? `oldIds=${explicitIds.join(",").slice(0, 120)}` : `oldText="${(data.oldText ?? "").slice(0, 80)}"`} did not resolve to any concept/memory`));
+    return { id: memoryId, edges, supersededIds, decayApplied, skippedByGuard, nearMisses, resolveError, oldTextTooShort };
   }
 
   // 3. For each target: relate supersedes, decay (if enabled), record.
@@ -1373,29 +1446,54 @@ async function commitCorrection(
     // W2-10 decay-once (2026-06-10): a retried correction (RPC-timeout class)
     // re-related supersedes AND re-applied stability decay multiplicatively
     // (1.0 → 0.4 → 0.16), over-demoting the target. If the edge already
-    // exists, the decay already ran — record the id and skip both.
+    // exists AND the row is demoted, the decay already ran — record the id
+    // and skip both.
+    //
+    // 0.9.2: the edge alone no longer proves that. A correction with the
+    // same text is the same memory (exact-text dedup), and its edge to a row
+    // survives restore_superseded (history) and a demote that failed. So an
+    // existing edge is followed by a look at the row: if it is live, it is
+    // demoted now.
+    let edgeExisted = false;
     try {
       const already = await store.queryFirst<{ id: string }>(
         `SELECT id FROM supersedes WHERE in = type::record($m) AND out = type::record($t) LIMIT 1`,
         { m: memoryId, t: target.id },
       );
-      if (already[0]?.id) {
-        supersededIds.push(target.id);
-        continue;
-      }
+      edgeExisted = Boolean(already[0]?.id);
     } catch (e) {
       swallow.warn(`${logTag}:supersedesCheck`, e);
     }
-    try {
-      const createdEdge = await store.relate(memoryId, "supersedes", target.id);
-      edges++;
-      supersededIds.push(target.id);
-      // Backstop: with the UNIQUE (in,out) index armed, relate() reports
-      // existed-as-false — skip decay then too (pre-check raced).
-      if (!createdEdge) continue;
-    } catch (e) {
-      swallow.warn(`${logTag}:relate`, e);
-      continue;
+    if (!edgeExisted) {
+      try {
+        const createdEdge = await store.relate(memoryId, "supersedes", target.id);
+        edges++;
+        // Backstop: with the UNIQUE (in,out) index armed, relate() reports
+        // existed-as-false (the pre-check raced).
+        if (!createdEdge) edgeExisted = true;
+      } catch (e) {
+        // Say so: an id that is neither superseded nor explained is a silent failure.
+        skippedByGuard.push({ id: target.id, kind: target.kind, score: 0, reason: "write failed; nothing was done to this row, try again" });
+        swallow.warn(`${logTag}:relate`, e);
+        continue;
+      }
+    }
+    supersededIds.push(target.id);
+    if (edgeExisted) {
+      let demoted: boolean;
+      try {
+        assertRecordIdLocal(target.id);
+        const rows = await store.queryFirst<{ status?: string; superseded_at?: unknown }>(`SELECT status, superseded_at FROM ${target.id}`);
+        demoted = target.kind === "memory" ? rows[0]?.status === "superseded" : rows[0]?.superseded_at != null;
+      } catch (e) {
+        // Its state is unknown, so it is not reported as superseded.
+        const at = supersededIds.lastIndexOf(target.id);
+        if (at !== -1) supersededIds.splice(at, 1);
+        skippedByGuard.push({ id: target.id, kind: target.kind, score: 0, reason: "the row's state could not be read after linking it; check it, and call supersede again with this id if it is still live" });
+        swallow.warn(`${logTag}:demoteCheck`, e);
+        continue;
+      }
+      if (demoted) continue;
     }
     if (data.runDecay !== false) {
       if (target.kind === "concept") {
@@ -1405,11 +1503,11 @@ async function commitCorrection(
           assertRecordIdLocal(target.id);
           assertRecordIdLocal(memoryId);
           await store.queryExec(
-            `UPDATE ${target.id} SET stability = $s, superseded_at = time::now(), superseded_by = type::record($cid)`,
-            { s: newStability, cid: memoryId },
+            `UPDATE ${target.id} SET stability = $s, stability_before_supersede = $prev, superseded_at = time::now(), superseded_by = type::record($cid)`,
+            { s: newStability, prev: oldStability, cid: memoryId },
           );
           decayApplied.push({ id: target.id, oldStability, newStability });
-        } catch (e) { swallow.warn(`${logTag}:decay`, e); }
+        } catch (e) { demoteFailed(target, e, "decay"); }
       } else {
         try {
           assertRecordIdLocal(target.id);
@@ -1418,12 +1516,12 @@ async function commitCorrection(
             { cid: memoryId },
           );
           decayApplied.push({ id: target.id, oldStability: 1.0, newStability: 0.0 });
-        } catch (e) { swallow.warn(`${logTag}:decay-memory`, e); }
+        } catch (e) { demoteFailed(target, e, "decay-memory"); }
       }
     }
   }
 
-  return { id: memoryId, edges, supersededIds, decayApplied, skippedByGuard };
+  return { id: memoryId, edges, supersededIds, decayApplied, skippedByGuard, nearMisses, resolveError, oldTextTooShort };
 }
 
 // Inline assertion to avoid the cross-import; mirrors src/engine/surreal.ts's

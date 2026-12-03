@@ -57,12 +57,10 @@ const READ_ONLY_COSINE_SITES = new Set<string>([
   // a destructive op.
   "src/engine/surreal.ts:1040",
 
-  // commitCorrection oldText resolver (commit.ts:1053 concept, :1062 memory)
-  // — vector match to find the user-named supersede target. Decays stability
-  // explicitly (not silent), invoked only via the supersede MCP tool with
-  // explicit user intent.
-  "src/engine/commit.ts:1053",
-  "src/engine/commit.ts:1062",
+  // commitCorrection's four candidate queries (vector + lexical arm, concept
+  // + memory) carry inline COSINE_GUARD_OK markers; cosine there is a
+  // candidate source and a sanity floor, never the identity test
+  // (supersede-match.ts).
 
   // upsertConcept race-recovery KNN match — read-only fallback on UNIQUE
   // collision; returns existing id without mutating.

@@ -57,7 +57,7 @@ export async function handleRecordRetrievalFeedback(state, session, args) {
         const floor = table === "memory" ? 0.05 : 0.1;
         await store.queryExec(`UPDATE type::record($table, $id) SET ${field} = math::max([(${field} ?? ${base}) * 0.4, ${floor}])`, { table, id: idPart });
         result.decayed = `${field} reduced`;
-        result.hint = "For a definitive fix, call supersede(old_text, new_text) with the corrected understanding — it writes a correction memory + supersedes edge.";
+        result.hint = "For a definitive fix, call supersede with this id as old_id and the corrected understanding as new_text — it writes a correction memory + supersedes edge.";
     }
     // pin → boost so it surfaces when relevant. memory uses importance; concept uses stability.
     if (signal === "pin") {

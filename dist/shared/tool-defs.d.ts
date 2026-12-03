@@ -299,13 +299,25 @@ export declare const MCP_TOOLS: readonly [{
     };
 }, {
     readonly name: "supersede";
-    readonly description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory and creates supersedes edges to the concept(s) that matched the old belief, decaying their stability so they lose priority in recall. Use when you KNOW a prior belief is wrong. Only items of the current project are superseded (unscoped legacy items only on an exact old_text match), at most 3 per call; old_text/new_text up to 2000 chars; 20 calls per session.";
+    readonly description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory, creates supersedes edges to the stale item(s) and hides them from recall (a concept's stability is also lowered). Use when you KNOW a prior belief is wrong. Preferred: pass old_id, the record id(s) of the stale memory/concept (recall and the injected context print each item's id). With old_text instead, only rows that text is (near-)verbatim from are superseded — a paraphrase supersedes nothing and returns near_misses with ids to retry by. The result lists every superseded row with a preview: check it, and undo a wrong one with restore_superseded. Rows of another project are never superseded; at most 3 per call; old_text/new_text up to 2000 chars; 20 calls per session.";
     readonly inputSchema: {
         readonly type: "object";
         readonly properties: {
+            readonly old_id: {
+                readonly description: "Record id of the stale item, e.g. 'memory:abc' or 'concept:xyz', or an array of up to 3 (a comma-separated string also works). Preferred over old_text.";
+                readonly anyOf: readonly [{
+                    readonly type: "string";
+                }, {
+                    readonly type: "array";
+                    readonly items: {
+                        readonly type: "string";
+                    };
+                    readonly maxItems: 3;
+                }];
+            };
             readonly old_text: {
                 readonly type: "string";
-                readonly description: "The stale belief — phrase it similarly to how the concept was originally saved for best match";
+                readonly description: "The stale belief, copied (near-)verbatim from how it is stored. Used to find the target only when old_id is not given.";
             };
             readonly new_text: {
                 readonly type: "string";
@@ -316,7 +328,28 @@ export declare const MCP_TOOLS: readonly [{
                 readonly description: "Importance of the correction memory (1-10, default 9)";
             };
         };
-        readonly required: readonly ["old_text", "new_text"];
+        readonly required: readonly ["new_text"];
+    };
+}, {
+    readonly name: "restore_superseded";
+    readonly description: "Undo a supersede: bring back a memory or concept that a correction demoted by mistake. Takes the record id(s) of the superseded item(s) (at most 3). Only rows superseded by a correction are restored (not archived/forgotten ones), never another project's rows; a memory becomes active again and a concept gets its previous stability back. The correction memory itself stays. Use right after a supersede whose response shows a row you did not mean. 20 calls per session.";
+    readonly inputSchema: {
+        readonly type: "object";
+        readonly properties: {
+            readonly id: {
+                readonly description: "Record id of the superseded item, e.g. 'memory:abc' or 'concept:xyz', or an array of up to 3 (a comma-separated string also works).";
+                readonly anyOf: readonly [{
+                    readonly type: "string";
+                }, {
+                    readonly type: "array";
+                    readonly items: {
+                        readonly type: "string";
+                    };
+                    readonly maxItems: 3;
+                }];
+            };
+        };
+        readonly required: readonly ["id"];
     };
 }, {
     readonly name: "record_retrieval_feedback";
@@ -326,7 +359,7 @@ export declare const MCP_TOOLS: readonly [{
         readonly properties: {
             readonly memory_id: {
                 readonly type: "string";
-                readonly description: "Full record id of the injected memory or concept, e.g. 'memory:abc' or 'concept:xyz' (the id shown in the recalled context).";
+                readonly description: "Full record id of the injected memory or concept, e.g. 'memory:abc' or 'concept:xyz' (recall and the injected context print it with each item).";
             };
             readonly signal: {
                 readonly type: "string";

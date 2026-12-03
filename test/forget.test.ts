@@ -86,6 +86,18 @@ function itDb(name: string, fn: () => Promise<void>) {
 }
 
 describe("forget (live, laqrum_test) — reversible soft-deactivate", () => {
+  itDb("a sample printed to the terminal carries no escape sequence or angle bracket from stored text", async () => {
+    await db!.query(`CREATE memory:f_esc SET text = $t, embedding = $e, status = 'active', importance = 0.5, created_at = time::now()`, { t: "zzescprobe \u001b[31mRED\u001b[0m <b> \uff1cx\uff1e \u202e\u061c\ufe0fend " + "\u{1f600}".repeat(60), e: EMB });
+    try {
+      const { stdout } = await runForget(["--query", "zzescprobe"]); // dry run
+      expect(stdout).toContain("zzescprobe");
+      expect(stdout).not.toMatch(/[\u001b<>\uff1c\uff1e\u202e\u061c\ufe0f]/);
+      expect(stdout.isWellFormed()).toBe(true);
+    } finally {
+      await db!.query(`DELETE memory:f_esc`);
+    }
+  });
+
   itDb("dry-run changes nothing", async () => {
     await runForget(["--query", "apikey"]); // no --commit
     expect(await scalar<string>(`SELECT VALUE status FROM memory:f_secret`)).toBe("active");
@@ -113,6 +125,27 @@ describe("forget (live, laqrum_test) — reversible soft-deactivate", () => {
   itDb("nothing was DELETEd — the rows still exist (D4)", async () => {
     expect(await scalar<unknown>(`SELECT VALUE id FROM memory:f_secret`)).toBeTruthy();
     expect(await scalar<unknown>(`SELECT VALUE id FROM concept:f_secret`)).toBeTruthy();
+  });
+
+  itDb("a match that is already superseded is marked, so restore_superseded refuses it; --undo removes only the mark", async () => {
+    await db!.query(`CREATE memory:f_hid SET text = 'old apikey location, superseded', embedding = $e, status = 'superseded', resolved_by = 'memory:f_corr', importance = 0.5, created_at = time::now()`, { e: EMB });
+    await db!.query(`CREATE concept:f_hid SET content = 'apikey lived in the wiki', embedding = $e, stability = 0.4, superseded_at = time::now(), superseded_by = memory:f_corr, created_at = time::now()`, { e: EMB });
+    const dry = await runForget(["--query", "apikey"]);
+    expect(dry.stdout).toMatch(/already hidden from retrieval.*1 memory \+ 1 concept.*would be marked/);
+    expect(await scalar<unknown>(`SELECT VALUE archive_reason FROM memory:f_hid`)).toBeFalsy();
+    await runForget(["--query", "apikey", "--commit"]);
+    expect(await scalar<string>(`SELECT VALUE archive_reason FROM memory:f_hid`)).toBe("forget-hidden:query=apikey");
+    expect(await scalar<string>(`SELECT VALUE archive_reason FROM concept:f_hid`)).toBe("forget-hidden:query=apikey");
+    // Its state is otherwise untouched.
+    expect(await scalar<string>(`SELECT VALUE status FROM memory:f_hid`)).toBe("superseded");
+    expect(await scalar<unknown>(`SELECT VALUE superseded_by FROM concept:f_hid`)).toBeTruthy();
+    const undone = await runForget(["--undo", "--commit"]);
+    expect(undone.stdout).toMatch(/plus 2 already-hidden items whose forget mark is removed/);
+    expect(await scalar<unknown>(`SELECT VALUE archive_reason FROM memory:f_hid`)).toBeFalsy();
+    expect(await scalar<string>(`SELECT VALUE status FROM memory:f_hid`)).toBe("superseded");
+    expect(await scalar<unknown>(`SELECT VALUE superseded_at FROM concept:f_hid`)).toBeTruthy();
+    // Leave the rows forgotten again for the tests below.
+    await runForget(["--query", "apikey", "--commit"]);
   });
 
   itDb("--undo --commit reactivates the forgotten rows", async () => {

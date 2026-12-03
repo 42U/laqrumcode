@@ -70,6 +70,7 @@ export const IPC_METHODS = [
     "tool.memoryHealth",
     "tool.linkHierarchy",
     "tool.supersede",
+    "tool.restoreSuperseded",
     "tool.recordRetrievalFeedback",
     "tool.recordFinding",
     "tool.clusterScan",

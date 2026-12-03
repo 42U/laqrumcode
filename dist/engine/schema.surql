@@ -1195,6 +1195,13 @@ DEFINE FIELD IF NOT EXISTS error ON subagent TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS reason ON subagent TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS kc_session_id ON session TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS superseded_at ON concept TYPE option<datetime>;
+-- 0.9.2: the stability a concept had when a correction superseded it, so
+-- restore_superseded can put it back exactly.
+DEFINE FIELD IF NOT EXISTS stability_before_supersede ON concept TYPE option<float>;
+-- 0.9.2: trace left by the restore_superseded tool (when, and the id of the
+-- correction whose supersede was undone). memory rows get the same two fields.
+DEFINE FIELD IF NOT EXISTS restored_at ON concept TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS restored_from ON concept TYPE option<string>;
 -- superseded_by accepts ANY record: a concept is superseded EITHER by a
 -- correction memory (the supersede tool: memory→concept) OR by a newer concept
 -- (extraction dedup — commit.ts concept-supersede path, target.kind="concept",

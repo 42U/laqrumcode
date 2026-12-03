@@ -12,6 +12,11 @@
  * set. Both are excluded by the retrieval query the moment the flag is set, with
  * no change to the hot path.
  *
+ * A match that is ALREADY out of retrieval (superseded, resolved…) keeps its
+ * state and is marked archive_reason='forget-hidden:…': the restore_superseded
+ * tool refuses marked rows, so a superseded row the owner asked to forget
+ * cannot be brought back. `--undo` removes that mark without reactivating.
+ *
  * Selectors (v1):  --query <substr>   case-insensitive substring of the content
  *                  --before <date>    created_at older than an ISO date
  * (Project/session scoping via edges is a planned follow-up.)
@@ -35,6 +40,10 @@ const NS = process.env.SURREAL_NS || "laqrum";
 const DB = process.env.SURREAL_DB || "memory";
 
 const argv = process.argv.slice(2);
+/** A sample of stored text as printed: one line, no control or invisible
+ *  characters (a stored escape sequence must not reach the terminal), no
+ *  angle brackets. Same filter as scripts/audit-supersedes.mjs. */
+const inert = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\u061c\u034f\u115f\u1160\u180b-\u180f\u3164\ufe00-\ufe0f\ufff9-\ufffb\ufeff\s]+/g, " ").replace(/[\u{e0000}-\u{e0fff}]/gu, "").replace(/[<\uff1c\ufe64\u226e]/g, "‹").replace(/[>\uff1e\ufe65\u226f]/g, "›").replace(/[\u{1d173}-\u{1d17a}]/gu, "").match(/^[^]{0,90}/u)[0];
 const has = (n) => argv.includes(n);
 const val = (n) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
 
@@ -84,12 +93,19 @@ try {
     const memWhere = `archive_reason != NONE AND string::starts_with(archive_reason, 'forget:')`;
     const memN = await count(`SELECT id FROM memory WHERE ${memWhere}`);
     const conN = await count(`SELECT id FROM concept WHERE ${memWhere}`);
+    const hidden = `archive_reason != NONE AND string::starts_with(archive_reason, 'forget-hidden:')`;
+    const hidN = (await count(`SELECT id FROM memory WHERE ${hidden}`)) + (await count(`SELECT id FROM concept WHERE ${hidden}`));
     console.log(`forget --undo: ${memN} memor${memN === 1 ? "y" : "ies"} + ${conN} concept${conN === 1 ? "" : "s"} to reactivate`);
+    if (hidN > 0) console.log(`  plus ${hidN} already-hidden item${hidN === 1 ? "" : "s"} whose forget mark ${commit ? "is" : "would be"} removed (they stay hidden, but become restorable with restore_superseded again)`);
     if (!commit) { console.log(`(dry run — re-run with --commit to apply)`); }
     else {
       await db.query(`UPDATE memory SET status = 'active', archived_at = NONE, archive_reason = NONE WHERE ${memWhere}`);
       await db.query(`UPDATE concept SET superseded_at = NONE, archive_reason = NONE WHERE ${memWhere}`);
-      console.log(`Reactivated ${memN + conN} item(s).`);
+      // Rows that were already hidden when they were forgotten go back to
+      // exactly that: only the mark is removed, they are not reactivated.
+      await db.query(`UPDATE memory SET archive_reason = NONE WHERE ${hidden}`);
+      await db.query(`UPDATE concept SET archive_reason = NONE WHERE ${hidden}`);
+      console.log(`Reactivated ${memN + conN} item(s)${hidN > 0 ? `; removed the forget mark from ${hidN} already-hidden item(s)` : ""}.`);
     }
   } else {
     // Build the per-table WHERE for the selector (only touch currently-live rows).
@@ -110,28 +126,42 @@ try {
 
     const memN = await count(`SELECT id FROM memory WHERE ${memWhere}`, binds);
     const conN = await count(`SELECT id FROM concept WHERE ${conWhere}`, binds);
+    // Matching rows that are ALREADY out of retrieval (superseded, resolved…)
+    // and carry no mark yet. They need no deactivation, but a superseded row
+    // can be brought back with the restore_superseded tool, so they are
+    // marked too ("forget-hidden:…") and that tool refuses marked rows.
+    const hiddenReason = reason.replace(/^forget:/, "forget-hidden:");
+    const memHiddenWhere = `${memWhere.replace(" AND (status = 'active' OR status IS NONE)", "")} AND status != NONE AND status != 'active' AND archive_reason IS NONE`;
+    const conHiddenWhere = `${conWhere.replace(" AND superseded_at IS NONE", "")} AND superseded_at != NONE AND archive_reason IS NONE`;
+    const memHiddenN = await count(`SELECT id FROM memory WHERE ${memHiddenWhere}`, binds);
+    const conHiddenN = await count(`SELECT id FROM concept WHERE ${conHiddenWhere}`, binds);
     console.log(`forget (${reason}):`);
     console.log(`  memory:  ${memN} match${memN === 1 ? "" : "es"}`);
     console.log(`  concept: ${conN} match${conN === 1 ? "" : "es"}`);
+    if (memHiddenN + conHiddenN > 0) {
+      console.log(`  already hidden from retrieval (superseded, resolved…): ${memHiddenN} memor${memHiddenN === 1 ? "y" : "ies"} + ${conHiddenN} concept${conHiddenN === 1 ? "" : "s"} — ${commit ? "marked" : "would be marked"} so they cannot be restored`);
+    }
 
     // Show a few samples so the operator sees what they're forgetting.
     if (memN > 0) {
       const s = flat(await db.query(`SELECT VALUE text FROM memory WHERE ${memWhere} LIMIT 3`, binds));
-      s.forEach((t) => console.log(`    mem: ${String(t).slice(0, 90).replace(/\n/g, " ")}`));
+      s.forEach((t) => console.log(`    mem: ${inert(t)}`));
     }
     if (conN > 0) {
       const s = flat(await db.query(`SELECT VALUE content FROM concept WHERE ${conWhere} LIMIT 3`, binds));
-      s.forEach((t) => console.log(`    con: ${String(t).slice(0, 90).replace(/\n/g, " ")}`));
+      s.forEach((t) => console.log(`    con: ${inert(t)}`));
     }
 
     if (!commit) {
       console.log(`\n(dry run — nothing changed. Re-run with --commit to soft-forget. Reverse later with --undo.)`);
-    } else if (memN + conN === 0) {
+    } else if (memN + conN + memHiddenN + conHiddenN === 0) {
       console.log(`\nNothing matched — nothing to do.`);
     } else {
+      await db.query(`UPDATE memory SET archive_reason = $r WHERE ${memHiddenWhere}`, { ...binds, r: hiddenReason });
+      await db.query(`UPDATE concept SET archive_reason = $r WHERE ${conHiddenWhere}`, { ...binds, r: hiddenReason });
       await db.query(`UPDATE memory SET status = 'archived', archived_at = time::now(), archive_reason = $r WHERE ${memWhere}`, { ...binds, r: reason });
       await db.query(`UPDATE concept SET superseded_at = time::now(), archive_reason = $r WHERE ${conWhere}`, { ...binds, r: reason });
-      console.log(`\nSoft-forgot ${memN + conN} item(s) — they no longer surface in retrieval. Reverse with: node scripts/forget.mjs --undo --commit`);
+      console.log(`\nSoft-forgot ${memN + conN} item(s)${memHiddenN + conHiddenN > 0 ? ` and marked ${memHiddenN + conHiddenN} already-hidden item(s)` : ""} — they no longer surface in retrieval. Reverse with: node scripts/forget.mjs --undo --commit`);
     }
   }
 } catch (e) {

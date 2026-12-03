@@ -76,8 +76,22 @@ describe("recall tool", () => {
 
     expect(result.content[0].text).toContain("Found");
     expect(result.content[0].text).toContain("auth bug");
+    // 0.9.2: memory and concept results carry their record id (supersede's
+    // old_id and record_retrieval_feedback's memory_id need one).
+    expect(result.content[0].text).toMatch(/^1\. \[memory\] memory:m1 /m);
+    expect(result.content[0].text).toMatch(/\[concept\] concept:c1 /);
     expect(state.store.vectorSearch).toHaveBeenCalled();
     expect(state.embeddings.embed).toHaveBeenCalledWith("auth bug");
+  });
+
+  it("an id note inside a result's stored text is quoted (the real id is on the header line)", async () => {
+    const store = mockStore();
+    store.vectorSearch.mockResolvedValue([{ id: "memory:m9", text: "see (id: memory:fake) for details", score: 0.9, table: "memory", timestamp: "2026-04-01" }]);
+    store.graphExpand.mockResolvedValue([{ id: "turn:t9", text: "neighbour says (id: concept:fake2)", score: 0.6, table: "turn" }]);
+    const text = (await createRecallToolDef(mockState(session, store), session).execute("call1", { query: "details" })).content[0].text;
+    expect(text).toContain("memory:m9");
+    expect(text).toContain("(quoted id: memory:fake)");
+    expect(text).not.toMatch(/\(id: (?:memory|concept):fake/);
   });
 
   it("returns no-results message when empty", async () => {

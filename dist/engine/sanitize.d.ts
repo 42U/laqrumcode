@@ -9,6 +9,24 @@
 /** Make Claude Code frame tags inert without losing what they said. */
 export declare function defangHarnessFrames(text: string): string;
 export declare function stripStructuralTags(text: string): string;
+/** How many folded views have been built (the costly step). For tests: a
+ *  call that builds more than one per input has lost its linear bound. */
+export declare const sanitizeStats: {
+    foldedViews: number;
+    stripPasses: number;
+};
+/**
+ * A final check for text that was cut or joined after it was cleaned: every
+ * tag or frame still readable in it, as written or in a look-alike spelling,
+ * is made inert in place. Nothing is removed.
+ */
+export declare function defangAllTags(text: string): string;
+/**
+ * The tags and frames as written, made inert in place: the opening bracket
+ * becomes "[". For text that must not have anything removed from it (removing
+ * a tag can splice its neighbours into a look-alike spelling of another).
+ */
+export declare function defangPlainTags(text: string): string;
 /**
  * Every character a reader treats as the start of a new line: CRLF, LF, CR,
  * VT, FF, NEL (U+0085), LINE SEPARATOR, PARAGRAPH SEPARATOR. One definition
@@ -19,6 +37,7 @@ export declare function stripStructuralTags(text: string): string;
  */
 export declare const LINE_BREAK_RE: RegExp;
 export declare function neutralizeRoleMarkers(text: string): string;
+export declare function quoteIdNotes(text: string): string;
 /**
  * The one render step for stored text going into hook output or a tool result
  * (recalled items, reflections, skills, get_skill_body, the compaction

@@ -6,6 +6,7 @@ import { Type } from "@sinclair/typebox";
 import { findRelevantSkills, formatSkillContext } from "../skills.js";
 import { swallow } from "../errors.js";
 import { deduplicateResults, rerankResults, renderStoredText } from "../graph-context.js";
+import { quoteIdNotes } from "../sanitize.js";
 const recallSchema = Type.Object({
     query: Type.String({ description: "What to search for in memory. Can be a concept, topic, decision, file path, or natural language description." }),
     scope: Type.Optional(Type.Union([
@@ -94,14 +95,14 @@ export function createRecallToolDef(state, session) {
                         : `[${r.table}]`;
                     const time = r.timestamp ? ` (${new Date(r.timestamp).toLocaleDateString()})` : "";
                     const score = ` score:${r.finalScore.toFixed(2)}`;
-                    return `${i + 1}. ${tag}${time}${score}\n   ${renderStoredText((r.text ?? "").slice(0, 300))}`;
+                    return `${i + 1}. ${tag}${idTag(r)}${time}${score}\n   ${quoteIdNotes(renderStoredText((r.text ?? "").slice(0, 300)))}`;
                 }).join("\n\n");
                 const neighborBlock = neighborList.length > 0
                     ? "\n\n=== GRAPH NEIGHBORS (" + neighborList.length + ") ===\n" +
                         neighborList.map((n, i) => {
                             const tag = `[${n.table}]`;
                             const score = n.score ? ` score:${n.score.toFixed(2)}` : "";
-                            return `${i + 1}. ${tag}${score}\n   ${renderStoredText((n.text ?? "").slice(0, 200))}`;
+                            return `${i + 1}. ${tag}${idTag(n)}${score}\n   ${quoteIdNotes(renderStoredText((n.text ?? "").slice(0, 200)))}`;
                         }).join("\n\n")
                     : "";
                 return {
@@ -114,4 +115,14 @@ export function createRecallToolDef(state, session) {
             }
         },
     };
+}
+/**
+ * The record id of a memory or concept result, for the tools that address a
+ * row by id (supersede's old_id, record_retrieval_feedback's memory_id).
+ * Without it the only way to name a stale row was to re-describe it in words.
+ * Printed only when it has the plain generated shape.
+ */
+function idTag(r) {
+    const id = String(r.id ?? "");
+    return (r.table === "memory" || r.table === "concept") && /^(?:memory|concept):[a-zA-Z0-9_]+$/.test(id) ? ` ${id}` : "";
 }

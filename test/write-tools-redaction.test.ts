@@ -202,7 +202,7 @@ const FIXTURES: Record<string, { handler: Handler; all: Record<string, unknown>;
   },
   supersede: {
     handler: handleSupersede,
-    all: { old_text: c("old"), new_text: c("new"), importance: 9 },
+    all: { old_id: c("oid"), old_text: c("old"), new_text: c("new"), importance: 9 },
     valid: { old_text: c("the old belief"), new_text: c("the new understanding") },
     proof: "createMemory",
   },

@@ -58,6 +58,7 @@ import {
 import { handleMemoryHealth } from "../tools/memory-health.js";
 import { handleLinkHierarchy } from "../tools/link-hierarchy.js";
 import { handleSupersede } from "../tools/supersede.js";
+import { handleRestoreSuperseded } from "../tools/restore-superseded.js";
 import { handleRecordRetrievalFeedback } from "../tools/record-retrieval-feedback.js";
 import { handleRecordFinding } from "../tools/record-finding.js";
 import { handleClusterScan } from "../tools/cluster-scan.js";
@@ -1216,6 +1217,7 @@ async function main(): Promise<void> {
   server.register("tool.memoryHealth", wrapToolHandler(handleMemoryHealth, "memory_health"));
   server.register("tool.linkHierarchy", wrapToolHandler(handleLinkHierarchy, "link_hierarchy"));
   server.register("tool.supersede", wrapToolHandler(handleSupersede, "supersede"));
+  server.register("tool.restoreSuperseded", wrapToolHandler(handleRestoreSuperseded, "restore_superseded"));
   server.register("tool.recordRetrievalFeedback", wrapToolHandler(handleRecordRetrievalFeedback, "record_retrieval_feedback"));
   server.register("tool.recordFinding", wrapToolHandler(handleRecordFinding, "record_finding"));
   server.register("tool.clusterScan", wrapToolHandler(handleClusterScan, "cluster_scan"));

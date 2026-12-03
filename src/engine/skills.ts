@@ -80,7 +80,7 @@ export async function supersedeOldSkills(
           // skill.superseded_by is `option<record<skill>>` — SurrealDB's
           // type coercer rejects bare strings against record-typed fields,
           // so use type::record($val) to parse the string id back into a
-          // Thing on the server side. Same pattern as supersedes.ts for
+          // Thing on the server side. Same pattern as commitCorrection (commit.ts) for
           // concept.superseded_by after the 2026-05-13 retype migration.
           await store.queryExec(
             `UPDATE ${row.id} SET active = false, superseded_by = type::record($newId)`,

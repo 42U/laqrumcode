@@ -192,15 +192,27 @@ export const MCP_TOOLS = [
     },
     {
         name: "supersede",
-        description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory and creates supersedes edges to the concept(s) that matched the old belief, decaying their stability so they lose priority in recall. Use when you KNOW a prior belief is wrong. Only items of the current project are superseded (unscoped legacy items only on an exact old_text match), at most 3 per call; old_text/new_text up to 2000 chars; 20 calls per session.",
+        description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory, creates supersedes edges to the stale item(s) and hides them from recall (a concept's stability is also lowered). Use when you KNOW a prior belief is wrong. Preferred: pass old_id, the record id(s) of the stale memory/concept (recall and the injected context print each item's id). With old_text instead, only rows that text is (near-)verbatim from are superseded — a paraphrase supersedes nothing and returns near_misses with ids to retry by. The result lists every superseded row with a preview: check it, and undo a wrong one with restore_superseded. Rows of another project are never superseded; at most 3 per call; old_text/new_text up to 2000 chars; 20 calls per session.",
         inputSchema: {
             type: "object",
             properties: {
-                old_text: { type: "string", description: "The stale belief — phrase it similarly to how the concept was originally saved for best match" },
+                old_id: { description: "Record id of the stale item, e.g. 'memory:abc' or 'concept:xyz', or an array of up to 3 (a comma-separated string also works). Preferred over old_text.", anyOf: [{ type: "string" }, { type: "array", items: { type: "string" }, maxItems: 3 }] },
+                old_text: { type: "string", description: "The stale belief, copied (near-)verbatim from how it is stored. Used to find the target only when old_id is not given." },
                 new_text: { type: "string", description: "The corrected understanding" },
                 importance: { type: "number", description: "Importance of the correction memory (1-10, default 9)" },
             },
-            required: ["old_text", "new_text"],
+            required: ["new_text"],
+        },
+    },
+    {
+        name: "restore_superseded",
+        description: "Undo a supersede: bring back a memory or concept that a correction demoted by mistake. Takes the record id(s) of the superseded item(s) (at most 3). Only rows superseded by a correction are restored (not archived/forgotten ones), never another project's rows; a memory becomes active again and a concept gets its previous stability back. The correction memory itself stays. Use right after a supersede whose response shows a row you did not mean. 20 calls per session.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                id: { description: "Record id of the superseded item, e.g. 'memory:abc' or 'concept:xyz', or an array of up to 3 (a comma-separated string also works).", anyOf: [{ type: "string" }, { type: "array", items: { type: "string" }, maxItems: 3 }] },
+            },
+            required: ["id"],
         },
     },
     {
@@ -209,7 +221,7 @@ export const MCP_TOOLS = [
         inputSchema: {
             type: "object",
             properties: {
-                memory_id: { type: "string", description: "Full record id of the injected memory or concept, e.g. 'memory:abc' or 'concept:xyz' (the id shown in the recalled context)." },
+                memory_id: { type: "string", description: "Full record id of the injected memory or concept, e.g. 'memory:abc' or 'concept:xyz' (recall and the injected context print it with each item)." },
                 signal: { type: "string", enum: ["helpful", "irrelevant", "outdated", "pin"], description: "helpful = relevant/useful; irrelevant = wrong/not useful; outdated = stale (also decays it; pair with supersede); pin = boost so it surfaces when relevant." },
                 reason: { type: "string", description: "Optional short reason, stored as llm_reason on the training sample." },
             },
@@ -276,6 +288,7 @@ export const MCP_TO_IPC_METHOD = {
     cluster_scan: "tool.clusterScan",
     what_is_missing: "tool.whatIsMissing",
     supersede: "tool.supersede",
+    restore_superseded: "tool.restoreSuperseded",
     record_retrieval_feedback: "tool.recordRetrievalFeedback",
     create_skill: "tool.createSkill",
     get_skill_body: "tool.getSkillBody",
@@ -325,7 +338,7 @@ export const WRITE_TOOL_IDENTIFIER_FIELDS = {
     create_knowledge_gems: ["source", "source_type", "gems[].name", "links[].from", "links[].to", "links[].edge"],
     link_hierarchy: [],
     record_finding: ["finding_type"],
-    supersede: [],
+    supersede: ["old_id", "old_id[]"],
     record_retrieval_feedback: ["memory_id", "signal"],
     create_skill: ["name"],
     update_skill: ["name"],
@@ -340,6 +353,7 @@ export const WRITE_TOOL_IDENTIFIER_FIELDS = {
  */
 export const READ_TOOL_IDENTIFIER_FIELDS = {
     fetch_pending_work: ["segment"],
+    restore_superseded: ["id"],
 };
 /** READ-tool arguments whose text becomes an embed() input. embed() redacts
  *  it (a secret is never embedded or cached), which changes what the search
@@ -357,6 +371,7 @@ export const READ_TOOLS = new Set([
     "cluster_scan",
     "what_is_missing",
     "get_skill_body", // bumps a usage counter only
+    "restore_superseded", // changes rows, but stores none of its arguments: record ids only, shape-checked by the handler
 ]);
 // ── Drain-session tool scope (LAQ-SEC-015) ─────────────────────────────────
 //

@@ -230,6 +230,7 @@ export declare function renderRecalledText(n: Pick<ScoredResult, "text" | "table
  *  shared by every renderer of stored text (reflections, skills,
  *  get_skill_body, the compaction summary); re-exported here for callers. */
 export { renderStoredText };
+export declare function formatContextMessage(nodes: ScoredResult[], store: SurrealStore, session: SessionState, skillContext?: string): Promise<AgentMessage>;
 export interface GraphTransformParams {
     messages: AgentMessage[];
     session: SessionState;

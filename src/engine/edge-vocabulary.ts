@@ -44,7 +44,7 @@ export const CANONICAL_EDGES = {
   describes:        "IN memory OUT memory — the IN memory describes the OUT memory",
 
   // ── Concept evolution ──────────────────────────────────────────────────
-  supersedes:       "IN memory OUT concept|memory — a memory row marks a concept or earlier memory as superseded; written only via src/engine/supersedes.ts after a contradiction is detected. The IN row carries the correction text.",
+  supersedes:       "IN memory OUT concept|memory — a memory row marks a concept or earlier memory as superseded; written only by commitCorrection in src/engine/commit.ts (the supersede tool) after a contradiction is detected. The IN row carries the correction text.",
 
   // ── Cross-pillar links ─────────────────────────────────────────────────
   about_concept:    "IN memory OUT concept — a memory is about a concept (canonical retrieval bridge)",

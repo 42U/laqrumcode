@@ -45,6 +45,7 @@ import { handleFetchPendingWork, handleCommitWorkResults, handleCreateKnowledgeG
 import { handleMemoryHealth } from "./tools/memory-health.js";
 import { handleLinkHierarchy } from "./tools/link-hierarchy.js";
 import { handleSupersede } from "./tools/supersede.js";
+import { handleRestoreSuperseded } from "./tools/restore-superseded.js";
 import { handleRecordRetrievalFeedback } from "./tools/record-retrieval-feedback.js";
 import { handleRecordFinding } from "./tools/record-finding.js";
 import { handleClusterScan } from "./tools/cluster-scan.js";
@@ -284,15 +285,27 @@ const TOOLS = [
   },
   {
     name: "supersede",
-    description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory and creates supersedes edges to the concept(s) that matched the old belief, decaying their stability so they lose priority in recall. Use when you KNOW a prior belief is wrong. Only items of the current project are superseded (unscoped legacy items only on an exact old_text match), at most 3 per call; old_text/new_text up to 2000 chars; 20 calls per session.",
+    description: "Mark a stale belief as superseded by a new understanding. Writes a correction memory, creates supersedes edges to the stale item(s) and hides them from recall (a concept's stability is also lowered). Use when you KNOW a prior belief is wrong. Preferred: pass old_id, the record id(s) of the stale memory/concept (recall and the injected context print each item's id). With old_text instead, only rows that text is (near-)verbatim from are superseded — a paraphrase supersedes nothing and returns near_misses with ids to retry by. The result lists every superseded row with a preview: check it, and undo a wrong one with restore_superseded. Rows of another project are never superseded; at most 3 per call; old_text/new_text up to 2000 chars; 20 calls per session.",
     inputSchema: {
       type: "object" as const,
       properties: {
-        old_text: { type: "string", description: "The stale belief — phrase it similarly to how the concept was originally saved for best match" },
+        old_id: { description: "Record id of the stale item, e.g. 'memory:abc' or 'concept:xyz', or an array of up to 3 (a comma-separated string also works). Preferred over old_text.", anyOf: [{ type: "string" }, { type: "array", items: { type: "string" }, maxItems: 3 }] },
+        old_text: { type: "string", description: "The stale belief, copied (near-)verbatim from how it is stored. Used to find the target only when old_id is not given." },
         new_text: { type: "string", description: "The corrected understanding" },
         importance: { type: "number", description: "Importance of the correction memory (1-10, default 9)" },
       },
-      required: ["old_text", "new_text"],
+      required: ["new_text"],
+    },
+  },
+  {
+    name: "restore_superseded",
+    description: "Undo a supersede: bring back a memory or concept that a correction demoted by mistake. Takes the record id(s) of the superseded item(s) (at most 3). Only rows superseded by a correction are restored (not archived/forgotten ones), never another project's rows; a memory becomes active again and a concept gets its previous stability back. The correction memory itself stays. Use right after a supersede whose response shows a row you did not mean. 20 calls per session.",
+    inputSchema: {
+      type: "object" as const,
+      properties: {
+        id: { description: "Record id of the superseded item, e.g. 'memory:abc' or 'concept:xyz', or an array of up to 3 (a comma-separated string also works).", anyOf: [{ type: "string" }, { type: "array", items: { type: "string" }, maxItems: 3 }] },
+      },
+      required: ["id"],
     },
   },
   {
@@ -301,7 +314,7 @@ const TOOLS = [
     inputSchema: {
       type: "object" as const,
       properties: {
-        memory_id: { type: "string", description: "Full record id of the injected memory or concept, e.g. 'memory:abc' or 'concept:xyz' (the id shown in the recalled context)." },
+        memory_id: { type: "string", description: "Full record id of the injected memory or concept, e.g. 'memory:abc' or 'concept:xyz' (recall and the injected context print it with each item)." },
         signal: { type: "string", enum: ["helpful", "irrelevant", "outdated", "pin"], description: "helpful = relevant/useful; irrelevant = wrong/not useful; outdated = stale (also decays it; pair with supersede); pin = boost so it surfaces when relevant." },
         reason: { type: "string", description: "Optional short reason, stored as llm_reason on the training sample." },
       },
@@ -426,6 +439,8 @@ async function handleToolCall(
           return await handleLinkHierarchy(gs, session, a);
         case "supersede":
           return await handleSupersede(gs, session, a);
+        case "restore_superseded":
+          return await handleRestoreSuperseded(gs, session, a);
         case "record_retrieval_feedback":
           return await handleRecordRetrievalFeedback(gs, session, a);
         case "record_finding":

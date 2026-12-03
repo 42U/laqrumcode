@@ -130,7 +130,7 @@ await fire("tool.createKnowledgeGems", async () => {
 
 await fire("tool.supersede", async () => {
   const r = await rpc("tool.supersede", { sessionId: SESSION_ID, args: {
-    old_text: "[live-fire] gem A — safe to delete",
+    ...(liveGemIds[0] ? { old_id: liveGemIds[0] } : { old_text: "[live-fire] gem A — safe to delete" }),
     new_text: "[live-fire] superseded gem A — safe to delete",
   }});
   return JSON.stringify(r).slice(0, 120);

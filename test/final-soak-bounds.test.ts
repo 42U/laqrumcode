@@ -479,18 +479,20 @@ describe("B3 — commitCorrection: same-project targets only, at most 3", () => 
     return { store, embeddings, decayed };
   }
 
+  // Fixture texts share old_text's words: since 0.9.2 a row is a target only when
+  // it contains them (supersede-match.ts); similarity alone no longer qualifies.
   it("skips other-project candidates (reason other_project), keeps unscoped rows correctable, caps at 3 by score", async () => {
     const { store, embeddings, decayed } = correctionStore([
-      { id: "concept:other", score: 0.99, stability: 1, content: "the stale belief here", project_id: "project:b" },
-      { id: "concept:s1", score: 0.95, stability: 1, content: "the stale belief one", project_id: "project:a" },
-      { id: "concept:legacy", score: 0.94, stability: 1, content: "the stale belief legacy", project_id: undefined },
-      { id: "concept:s2", score: 0.93, stability: 1, content: "the stale belief two", project_id: "project:a" },
-      { id: "concept:s3", score: 0.92, stability: 1, content: "the stale belief three", project_id: "project:a" },
+      { id: "concept:other", score: 0.99, stability: 1, content: "the laqrumcode daemon listens on tcp port 18765 by default for every local user (other)", project_id: "project:b" },
+      { id: "concept:s1", score: 0.95, stability: 1, content: "the laqrumcode daemon listens on tcp port 18765 by default for every local user (one)", project_id: "project:a" },
+      { id: "concept:legacy", score: 0.94, stability: 1, content: "the laqrumcode daemon listens on tcp port 18765 by default for every local user (legacy)", project_id: undefined },
+      { id: "concept:s2", score: 0.93, stability: 1, content: "the laqrumcode daemon listens on tcp port 18765 by default for every local user (two)", project_id: "project:a" },
+      { id: "concept:s3", score: 0.92, stability: 1, content: "the laqrumcode daemon listens on tcp port 18765 by default for every local user (three)", project_id: "project:a" },
     ], [
-      { id: "memory:s4", score: 0.91, content: "the stale belief four", project_id: "project:a" },
+      { id: "memory:s4", score: 0.91, content: "the laqrumcode daemon listens on tcp port 18765 by default for every local user (four)", project_id: "project:a" },
     ]);
     const r = await commitKnowledge({ store, embeddings } as never, {
-      kind: "correction", text: "CORRECTION: x", oldText: "the stale belief", importance: 9, sessionId: "sess-1", projectId: "project:a",
+      kind: "correction", text: "CORRECTION: x", oldText: "the laqrumcode daemon listens on tcp port 18765 by default for every local user", importance: 9, sessionId: "sess-1", projectId: "project:a",
     });
     expect(COMMIT_SUPERSEDE_MAX_TARGETS).toBe(3);
     // Unscoped rows (most of the owner's own findings) are visible in every
@@ -498,7 +500,9 @@ describe("B3 — commitCorrection: same-project targets only, at most 3", () => 
     expect(r.supersededIds).toEqual(["concept:s1", "concept:legacy", "concept:s2"]);
     expect(decayed).toEqual(["concept:s1", "concept:legacy", "concept:s2"]);
     const reasons = Object.fromEntries((r.skippedByGuard ?? []).map((s) => [s.id, s.reason]));
-    expect(reasons["concept:other"]).toBe("other_project");
+    // Another project's matching row is reported, without its id.
+    expect(reasons["(a row of another project)"]).toBe("other_project");
+    expect(JSON.stringify(r.skippedByGuard)).not.toContain("concept:other");
     expect(reasons["concept:s3"]).toMatch(/target_cap/);
     expect(reasons["memory:s4"]).toMatch(/target_cap/);
   });
@@ -512,19 +516,20 @@ describe("B3 — commitCorrection: same-project targets only, at most 3", () => 
       kind: "correction", text: "CORRECTION: y", oldText: "exact old belief", importance: 9, sessionId: "sess-1", projectId: "project:a",
     });
     expect(r.supersededIds).toEqual(["concept:legacy"]);
-    expect((r.skippedByGuard ?? []).map((s) => s.id)).toEqual(["concept:other"]);
+    expect((r.skippedByGuard ?? []).map((s) => s.id)).toEqual(["(a row of another project)"]);
   });
 
   it("with no project, only unscoped rows are eligible (never another project's)", async () => {
     const { store, embeddings } = correctionStore([
       { id: "concept:scoped", score: 0.97, stability: 1, content: "old belief text", project_id: "project:a" },
-      { id: "concept:legacy", score: 0.95, stability: 1, content: "old belief text, longer", project_id: undefined },
+      { id: "concept:legacy", score: 0.95, stability: 1, content: "Old belief text.", project_id: undefined },
     ]);
     const r = await commitKnowledge({ store, embeddings } as never, {
       kind: "correction", text: "CORRECTION: z", oldText: "old belief text", importance: 9, sessionId: "sess-1",
     });
     expect(r.supersededIds).toEqual(["concept:legacy"]);
-    expect((r.skippedByGuard ?? []).find((x) => x.id === "concept:scoped")?.reason).toBe("other_project");
+    expect((r.skippedByGuard ?? []).find((x) => x.id === "(a row of another project)")?.reason).toBe("other_project");
+    expect(JSON.stringify(r.skippedByGuard)).not.toContain("concept:scoped");
   });
 });
 

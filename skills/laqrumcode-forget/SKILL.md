@@ -25,6 +25,10 @@ node scripts/forget.mjs --undo --commit               # reactivate everything fo
 - **memory** → `status='archived'`; **concept** → `superseded_at` set — both with
   `archive_reason='forget:…'`. The retrieval pipeline already excludes these, so
   they stop surfacing immediately, with no change to the hot retrieval path.
+- **Already-hidden matches are marked too** (0.9.2): a matching row that is
+  already superseded or resolved keeps its state and gets
+  `archive_reason='forget-hidden:…'`, so the `restore_superseded` tool cannot
+  bring it back. `--undo` removes that mark and does not reactivate the row.
 - **Reversible**: `--undo --commit` reactivates everything this tool forgot.
 - **Nothing is DELETEd** — rows survive for forensic recovery (D4).
 

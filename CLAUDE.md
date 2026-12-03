@@ -51,7 +51,7 @@ laqrumcode automatically stores every turn and every tool call. Do not record th
 - Conversation transcripts or tool call history. Already auto-stored.
 - Recap-style summaries of recent changes. The git history is authoritative.
 
-When a saved belief is later contradicted, do not just save the new one. Call `supersede(old_text, new_text)` so the stale belief decays in retrieval and stops competing.
+When a saved belief is later contradicted, do not just save the new one. Call `supersede` with the stale item's record id (`old_id`; `recall` and the injected context print it) and the corrected `new_text`, so the stale belief decays in retrieval and stops competing; then check the rows the response says it superseded, and undo a wrong one with `restore_superseded`.
 
 ## Self-healing (do not ask the user to run things)
 

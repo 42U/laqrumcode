@@ -17,6 +17,7 @@
  */
 import type { SurrealStore, ConceptProvenance } from "./surreal.js";
 import type { EmbeddingService } from "./embeddings.js";
+import { type SupersedeNearMiss } from "./supersede-match.js";
 /**
  * Minimal dependency shape commitKnowledge needs. GlobalPluginState satisfies
  * this structurally, but leaf modules (causal.ts, workspace-migrate.ts, etc.)
@@ -272,12 +273,17 @@ export interface CommitCorrectionData {
      *  Kind inferred from the record-id prefix (`memory:xxx` → memory,
      *  `concept:xxx` → concept) unless oldKind is set. */
     oldId?: string;
-    /** Text describing the OLD (incorrect) belief. commitCorrection resolves
-     *  the best-matching concept and/or memory via cosine similarity against
-     *  this text. */
+    /** Record ids of the supersession targets (memory:… / concept:…), at most
+     *  SUPERSEDE_MAX_TARGETS. The dependable way to name a target: each id is
+     *  checked (exists, not another project's row, not already superseded) and
+     *  no text matching happens. Takes precedence over oldText. */
+    oldIds?: string[];
+    /** Text of the OLD (incorrect) belief. commitCorrection supersedes the rows
+     *  this text is (near-)verbatim from — see supersede-match.ts. A paraphrase
+     *  matches nothing and comes back as near misses. */
     oldText?: string;
-    /** Optional hint when oldId's prefix is ambiguous or oldText resolution
-     *  should be restricted to one kind. */
+    /** Optional assertion of the target kind for oldId/oldIds: an id whose
+     *  prefix disagrees is refused. (It does not restrict oldText matching.) */
     oldKind?: "concept" | "memory";
     /** Override the default embed target (which is `text`). Used when the
      *  stored text has prefixes/rationale that dilute embedding quality for
@@ -332,6 +338,15 @@ export interface CommitResult {
         score: number;
         reason: string;
     }>;
+    /** 0.9.2: rows that share much of oldText's wording but were not
+     *  superseded — returned so the caller can re-issue the correction by id. */
+    nearMisses?: SupersedeNearMiss[];
+    /** Set when the search for targets by text could not run (embedding or
+     *  query failure): "nothing was superseded" then does not mean "nothing
+     *  matches". Short and free of stored text. */
+    resolveError?: string;
+    /** old_text had too few distinctive words to identify any row by text. */
+    oldTextTooShort?: boolean;
 }
 export declare function commitKnowledge(deps: CommitDeps, input: CommitData): Promise<CommitResult>;
 /**
@@ -369,5 +384,5 @@ export declare function redactCommitData<T extends CommitData>(data: T): T;
  * invalid edge.
  */
 export declare function linkConceptCrossLink(deps: CommitDeps, fromId: string, toId: string, edge: "broader" | "narrower" | "related_to"): Promise<number>;
-/** Most rows one correction may supersede (highest similarity first). */
+/** Most rows one correction may supersede. */
 export declare const COMMIT_SUPERSEDE_MAX_TARGETS = 3;

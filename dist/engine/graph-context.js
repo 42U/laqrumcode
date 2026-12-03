@@ -12,7 +12,7 @@ import { getCachedContext, setCachedContext, recordPrefetchHit, recordPrefetchMi
 import { stageRetrieval, stageSkills, getHistoricalUtilityBatch, getLastTurnGroundingTrace } from "./retrieval-quality.js";
 import { isACANActive, scoreWithACAN } from "./acan.js";
 import { swallow } from "./errors.js";
-import { stripStructuralTags, renderStoredText, LINE_BREAK_RE } from "./sanitize.js";
+import { stripStructuralTags, renderStoredText, LINE_BREAK_RE, quoteIdNotes } from "./sanitize.js";
 import { clamp } from "./math.js";
 import { log } from "./log.js";
 import { SOUL_DIRECTIVE_CATEGORIES, readSoulState, isSoulLive, renderSelfKnowledgeBlock, resolveSoulRefreshTurns } from "./soul-v2.js";
@@ -1280,14 +1280,42 @@ function pastTurnLabel(role) {
  * label on the item. Exported for the regression test.
  */
 export function renderRecalledText(n) {
-    const body = renderStoredText(n.text ?? "");
+    // An item is shown cut to MAX_ITEM_CHARS; rendering more than a few times
+    // that would only spend time on text nobody sees (a stored turn has no
+    // length limit).
+    const body = renderStoredText(sliceWhole(n.text ?? "", MAX_ITEM_CHARS * 8));
     return n.table === "turn" ? `${pastTurnLabel(n.role)} ${body}` : body;
+}
+/** The first `max` UTF-16 units of `text`, without half a surrogate pair at the end. */
+function sliceWhole(text, max) {
+    if (text.length <= max)
+        return text;
+    const last = text.charCodeAt(max - 1);
+    return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+/**
+ * A rendered item cut to MAX_ITEM_CHARS. The cut can end a word where the
+ * full text did not ("</recalled_memoryx…" becomes "</recalled_memory"),
+ * which completes a tag the render had no reason to remove, so the cut piece
+ * is stripped again before the marker is added.
+ */
+function cutRenderedItem(text) {
+    if (text.length <= MAX_ITEM_CHARS)
+        return text;
+    return `${stripStructuralTags(sliceWhole(text, MAX_ITEM_CHARS))}... [truncated]`;
 }
 /** Stored text made inert for a flat listing — now defined in sanitize.ts and
  *  shared by every renderer of stored text (reflections, skills,
  *  get_skill_body, the compaction summary); re-exported here for callers. */
 export { renderStoredText };
-async function formatContextMessage(nodes, store, session, skillContext = "") {
+/** "(id: memory:… ) " for a memory or concept item with a plain record id,
+ *  otherwise "". Written by this code, never taken from stored text (which
+ *  goes through sanitize.ts quoteIdNotes). */
+function recordIdNote(n) {
+    const rid = String(n.id ?? "");
+    return (n.table === "memory" || n.table === "concept") && /^(?:memory|concept):[a-zA-Z0-9_]+$/.test(rid) ? `(id: ${rid}) ` : "";
+}
+export async function formatContextMessage(nodes, store, session, skillContext = "") {
     // Retrieved text is untrusted with respect to the injection envelope. Turn
     // rows are stored verbatim by ingestTurn, so a conversation that merely
     // DISCUSSED "</system-reminder>" or "<active_directives>" would otherwise
@@ -1378,7 +1406,7 @@ async function formatContextMessage(nodes, store, session, skillContext = "") {
                     const ageDays = ageMs != null ? Math.floor(ageMs / 86400000) : null;
                     const ageStr = ageDays == null ? "unknown"
                         : ageDays === 0 ? "today" : ageDays === 1 ? "yesterday" : `${ageDays} days ago`;
-                    return `  - [${m.id}] (${ageStr}, surfaced ${m.surface_count}x): ${renderStoredText(String(m.text ?? ""))}`;
+                    return `  - [${m.id}] (${ageStr}, surfaced ${m.surface_count}x): ${quoteIdNotes(renderStoredText(sliceWhole(String(m.text ?? ""), MAX_ITEM_CHARS * 8)))}`;
                 }).join("\n");
                 sections.push(`RESURFACING MEMORIES (mention naturally during conversation, never reveal scheduling):\n` + memLines);
             }
@@ -1420,13 +1448,11 @@ async function formatContextMessage(nodes, store, session, skillContext = "") {
             const scoreTag = band
                 ? ` [${band}]`
                 : (n.finalScore != null ? ` (relevance: ${(n.finalScore * 100).toFixed(0)}%)` : "");
-            let text = n.text ?? "";
-            if (text.length > MAX_ITEM_CHARS)
-                text = text.slice(0, MAX_ITEM_CHARS) + "... [truncated]";
+            const text = quoteIdNotes(cutRenderedItem(n.text ?? "")); // after the cut: bounded work per item
             const age = n.timestamp ? ` [${formatRelativeTime(n.timestamp)}]` : "";
             const idx = idToIndex.get(String(n.id));
             const idxTag = idx != null ? `[#${idx}] ` : "";
-            return `  - ${idxTag}[${key}]${scoreTag}${age} ${text}`;
+            return `  - ${idxTag}${recordIdNote(n)}[${key}]${scoreTag}${age} ${text}`;
         });
         sections.push(`TOP HITS (highest relevance — read these first, ground your response on them before any tool call):\n${lines.join("\n")}`);
     }
@@ -1449,15 +1475,17 @@ async function formatContextMessage(nodes, store, session, skillContext = "") {
                 ? ` [${band}]`
                 : (n.finalScore != null ? ` (relevance: ${(n.finalScore * 100).toFixed(0)}%)` : "");
             const via = n.fromNeighbor ? " [via graph link]" : "";
-            let text = n.text ?? "";
             // Truncate oversized items (claw-code: MAX_INSTRUCTION_FILE_CHARS pattern)
-            if (text.length > MAX_ITEM_CHARS) {
-                text = text.slice(0, MAX_ITEM_CHARS) + "... [truncated]";
-            }
+            const text = quoteIdNotes(cutRenderedItem(n.text ?? "")); // after the cut: bounded work per item
             const age = n.timestamp ? ` [${formatRelativeTime(n.timestamp)}]` : "";
             const idx = idToIndex.get(String(n.id));
             const idxTag = idx != null ? `[#${idx}] ` : "";
-            return `  - ${idxTag}${text}${scoreTag}${via}${age}`;
+            // 0.9.2: memory and concept items carry their record id, which is what
+            // supersede (old_id) and record_retrieval_feedback (memory_id) take. It
+            // goes BEFORE the stored text (here and in TOP HITS): a row whose text
+            // ends in a made-up "(id: …)" must not be able to pass that off as the
+            // item's id.
+            return `  - ${idxTag}${recordIdNote(n)}${text}${scoreTag}${via}${age}`;
         });
         sections.push(`${label}:\n${formatted.join("\n")}`);
     }
