@@ -2987,8 +2987,68 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     const writes = ["const counts = await writeExtractionResults(", "await commitHandoffNote(parsed.handoff_note, item, state);", "await commitReflection(parsed.reflection.slice(0, REFLECTION_MAX), item, state);"].map(at);
     for (const w of writes) expect(w).toBeGreaterThan(adopt);
     expect(src.slice(adopt, Math.max(...writes))).not.toContain('\n    case "');
-    // The item's own row in the queue is left as it was queued: no statement in this file sets a row's project.
-    expect(src.split(/\r?\n/).filter((line) => /\bSET\b.*\bproject_id\b/.test(line))).toEqual([]);
+  });
+
+  /** commit_work_results as a model calls it, against a stand-in store that records every statement it is sent. */
+  const commitWith = async (queued: Record<string, unknown>, rowAnswer: unknown[]) => {
+    const WORK = "pending_work:spr1";
+    const statements: Array<{ sql: string; binds: string }> = [];
+    const sent = (answer: (sql: string) => unknown) =>
+      vi.fn(async (sql: string, binds?: unknown) => { statements.push({ sql, binds: JSON.stringify(binds ?? {}) }); return answer(sql); });
+    let claimed = false;
+    const queryFirst = sent((sql) => {
+      if (!claimed) { claimed = true; return [{ id: WORK, work_type: "coalesced_extraction", session_id: "claude-session-41", ...queued }]; }
+      if (sql.includes('status = "committing" AND committing_token')) return [{ id: WORK }];
+      if (sql.startsWith("SELECT project_id FROM session:")) return rowAnswer;
+      return [];
+    });
+    const createMemory = vi.fn(async (..._args: unknown[]) => "memory:m1");
+    // Every way this stand-in has of sending a statement records it. A member the commit asks for that the
+    // stand-in does not have is noted, so that nothing can be sent past the record: give the stand-in that member.
+    const notInTheStandIn: string[] = [];
+    const store = new Proxy({
+      isAvailable: () => true, queryFirst, queryExec: sent(() => undefined), queryMulti: sent(() => ({ changed: 1, archived: 0 })), createMemory,
+      upsertConcept: vi.fn(async () => ({ id: "concept:x", existed: false })), getSessionTurnsRich: vi.fn(async () => []),
+      createMonologue: vi.fn(async () => "monologue:m"), relate: vi.fn(async () => true),
+    } as Record<string, unknown>, {
+      get(members, name) {
+        if (typeof name === "string" && !(name in members)) notInTheStandIn.push(name);
+        return Reflect.get(members, name);
+      },
+    });
+    const state = { store, embeddings: { isAvailable: () => false } } as unknown as GlobalPluginState;
+    const res = await handleCommitWorkResults(state, {} as SessionState, {
+      work_id: WORK,
+      results: { decisions: [{ decision: "Berth four takes bow lines first, then the springs." }], handoff_note: "Stopped after the mooring plan for berth four was agreed; the crane schedule is next." },
+    });
+    const out = JSON.parse(res.content[0].text);
+    expect(out.success, JSON.stringify(out)).toBe(true);
+    expect(notInTheStandIn).toEqual([]);
+    const written = createMemory.mock.calls.map((c) => ({ category: c[3], project: c[5] }));
+    // About the item or the queue: named in the statement's text or in its values (the item's id begins with the table's name).
+    const aboutTheItem = statements.filter((st) => (st.sql + st.binds).includes("pending_work"));
+    return { written, statements, aboutTheItem };
+  };
+
+  it("the commit run against a stand-in store: what it writes is under the session row's project, and nothing it sends about the item or the queue names a project", async () => {
+    const adopted = await commitWith({ surreal_session_id: "session:abc" }, [{ project_id: "project:abc123" }]);
+    expect(adopted.written).toEqual([{ category: "decision", project: "project:abc123" }, { category: "handoff", project: "project:abc123" }]);
+    expect(adopted.statements.filter((st) => st.sql.startsWith("SELECT project_id FROM session:")).map((st) => st.sql)).toEqual(["SELECT project_id FROM session:abc"]);
+    // The item's own row is left as it was queued: the claim and the completion are sent, and neither
+    // they nor anything else sent about the item or the queue carries a project, in its text or its values.
+    expect(adopted.aboutTheItem.length).toBeGreaterThanOrEqual(2);
+    for (const st of adopted.aboutTheItem) expect(/project/i.test(st.sql + st.binds), st.sql).toBe(false);
+
+    // A session row without a project: as before, what is written has none and there is no handoff note.
+    const none = await commitWith({ surreal_session_id: "session:abc" }, [{}]);
+    expect(none.written).toEqual([{ category: "decision", project: undefined }]);
+    for (const st of none.aboutTheItem) expect(/project/i.test(st.sql + st.binds), st.sql).toBe(false);
+
+    // An item that carries a project: its session row is not read, and what is written is under its own.
+    const own = await commitWith({ surreal_session_id: "session:abc", project_id: "project:own" }, [{ project_id: "project:other" }]);
+    expect(own.written).toEqual([{ category: "decision", project: "project:own" }, { category: "handoff", project: "project:own" }]);
+    expect(own.statements.some((st) => st.sql.startsWith("SELECT project_id FROM session:"))).toBe(false);
+    for (const st of own.aboutTheItem) expect(/project/i.test(st.sql + st.binds), st.sql).toBe(false);
   });
 
   itDb("end to end against a database: an item queued without a project is committed under its session row's project, handoff note included", async () => {
