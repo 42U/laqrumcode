@@ -1,5 +1,5 @@
 import { MONOLOGUE_CATEGORIES } from "./daemon-types.js";
-import { swallow } from "./errors.js";
+import { swallow, RECORD_ID_RE } from "./errors.js";
 import { linkToRelevantConcepts } from "./concept-links.js";
 import { commitKnowledge } from "./commit.js";
 import { stripStructuralTags, neutralizeRoleMarkers } from "./sanitize.js";
@@ -147,7 +147,10 @@ export function buildTranscript(turns) {
 function hasUserQuote(e) {
     return typeof e.user_quote === "string" && e.user_quote.trim().length >= USER_QUOTE_MIN;
 }
-export async function writeExtractionResults(result, sessionId, store, embeddings, priorState, taskId, projectId, turns) {
+export async function writeExtractionResults(result, sessionId, store, embeddings, priorState, taskId, projectId, turns, 
+/** The session row the work item names. An extracted concept's
+ *  derived_from edge goes to it when the item has no task. */
+sessionRowId) {
     sanitizeExtraction(result);
     const counts = {
         causal: 0, monologue: 0, concept: 0,
@@ -185,13 +188,23 @@ export async function writeExtractionResults(result, sessionId, store, embedding
                 }
                 // v0.7.81: migrated from upsertConcept + 3 hand-wired relates to a
                 // single commitKnowledge call. derivedFromTargetId encodes the
-                // 0.7.70 task-or-session fallback (taskId preferred, sessionId as
-                // backup). projectId auto-seals relevant_to via linkToProject.
+                // 0.7.70 task-or-session fallback. projectId auto-seals relevant_to
+                // via linkToProject.
                 // commitConcept also runs linkConceptHierarchy + linkToRelevantConcepts
                 // internally so we no longer call those here.
-                const targetForProvenance = taskId || sessionId || undefined;
+                //
+                // The edge takes a record id: the item's task, else the session row
+                // the item names. `sessionId` is the conversation's id here, which is
+                // a session row's id only for a row that has no id of its own; handed
+                // over as it was, it made the edge fail for every item without a
+                // task ("Invalid record ID format"), which is every item queued at
+                // session start.
+                const isSessionRow = (v) => typeof v === "string" && /^session:[a-zA-Z0-9_]+$/.test(v);
+                const targetForProvenance = (typeof taskId === "string" && RECORD_ID_RE.test(taskId) ? taskId : undefined)
+                    ?? (isSessionRow(sessionRowId) ? sessionRowId : undefined)
+                    ?? (isSessionRow(sessionId) ? sessionId : undefined);
                 if (!targetForProvenance) {
-                    swallow.warn("daemon:concept:derived_from_skipped", new Error(`taskId and sessionId both empty when extracting concept "${c.name}" — concept will lack derived_from edge`));
+                    swallow.warn("daemon:concept:derived_from_skipped", new Error(`no task and no session row to point at when extracting concept "${c.name}": the concept will have no derived_from edge`));
                 }
                 const { id: conceptId } = await commitKnowledge({ store, embeddings }, {
                     kind: "concept",

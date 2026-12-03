@@ -2100,6 +2100,9 @@ async function commitResults(
         prior,
         item.task_id,
         item.project_id,
+        undefined,
+        // Where a concept's derived_from edge goes when the item has no task.
+        item.surreal_session_id,
       );
       if (item.work_type === "coalesced_extraction") {
         const parsed = extractionData as Record<string, any>;

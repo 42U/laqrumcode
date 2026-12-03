@@ -33,4 +33,7 @@ export interface ExtractionCounts {
     decision: number;
     skill: number;
 }
-export declare function writeExtractionResults(result: Record<string, any>, sessionId: string, store: SurrealStore, embeddings: EmbeddingService, priorState: PriorExtractions, taskId?: string, projectId?: string, turns?: TurnData[]): Promise<ExtractionCounts>;
+export declare function writeExtractionResults(result: Record<string, any>, sessionId: string, store: SurrealStore, embeddings: EmbeddingService, priorState: PriorExtractions, taskId?: string, projectId?: string, turns?: TurnData[], 
+/** The session row the work item names. An extracted concept's
+ *  derived_from edge goes to it when the item has no task. */
+sessionRowId?: string): Promise<ExtractionCounts>;

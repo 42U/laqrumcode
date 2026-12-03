@@ -1893,7 +1893,9 @@ async function commitResults(item, results, state) {
             // without one takes its session row's (see adoptSessionRowProject).
             await adoptSessionRowProject(item, store);
             const prior = { conceptNames: [], artifactPaths: [], skillNames: [] };
-            const counts = await writeExtractionResults(extractionData, item.session_id, store, embeddings, prior, item.task_id, item.project_id);
+            const counts = await writeExtractionResults(extractionData, item.session_id, store, embeddings, prior, item.task_id, item.project_id, undefined, 
+            // Where a concept's derived_from edge goes when the item has no task.
+            item.surreal_session_id);
             if (item.work_type === "coalesced_extraction") {
                 const parsed = extractionData;
                 if (typeof parsed.handoff_note === "string" && parsed.handoff_note.length >= 20 && !isJunkExtractionText(parsed.handoff_note)) {
