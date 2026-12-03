@@ -219,10 +219,13 @@ export async function ensureSessionProject(
  *  session row carrying one says nothing about who is calling. */
 export const SHARED_SESSION_IDS: ReadonlySet<string> = new Set(["default", "daemon-default", "mcp-default"]);
 
-/** How long a lookup may take through a store that is not available. Such a
- *  store can be reconnecting, and trying its schema again, on every query; a
- *  lookup then gives up for this call, with nothing remembered, so that it
- *  holds a tool call or the Stop hook for this long at most. */
+/** How long a lookup may take through a store that is not available, the git
+ *  call that names a directory's root included. Such a store can be
+ *  reconnecting, and trying its schema again, on every query; a lookup with
+ *  no answer by then gives up for this call and remembers nothing, so that it
+ *  holds a tool call or the Stop hook for this long at most. (An answer of
+ *  "no project" that does arrive is remembered for a session with no
+ *  directory, as through any store: see recoverSessionProject.) */
 export const UNAVAILABLE_LOOKUP_MS = 3_000;
 
 /** `p`, or a rejection after `ms`. The timer is cleared either way, and `p`
@@ -276,14 +279,22 @@ async function recoverSessionProject(store: SurrealStore, session: SessionState)
  * never names a project that route would not. Nothing is written: no project
  * row is created or claimed and the session row is not stamped. A directory
  * with no such row resolves to nothing, is asked for again on the next call,
- * and is resolved by the cwd route once the store is available. Waits
- * UNAVAILABLE_LOOKUP_MS at most. Never throws.
+ * and is resolved by the cwd route once the store is available; so does one
+ * whose project is still a row from before root keys, which that route
+ * claims by name (a write). Waits UNAVAILABLE_LOOKUP_MS at most, git
+ * included. Never throws.
  */
 async function existingProjectForCwd(store: SurrealStore, session: SessionState, cwd: string): Promise<string> {
   try {
     if (!store.isConnected()) return "";
-    const root = await resolveProjectRoot(cwd);
-    const projectId = await withinMs(store.findProjectByRoot(root.rootKey), UNAVAILABLE_LOOKUP_MS, "the directory's project lookup");
+    // One limit for both steps: git can take GIT_TIMEOUT_MS to say which
+    // root the directory belongs to, and an answer it did not give in time
+    // is not cached, so every call would wait for it again.
+    const { root, projectId } = await withinMs(
+      resolveProjectRoot(cwd).then(async (r) => ({ root: r, projectId: await store.findProjectByRoot(r.rootKey) })),
+      UNAVAILABLE_LOOKUP_MS,
+      "the directory's project lookup",
+    );
     if (!projectId || session.projectId) return session.projectId || "";
     session.projectId = projectId;
     log.info(`[project] session ${session.sessionId} resolved to ${projectId} (${root.name}), which exists for its directory; the store is connected but not available`);

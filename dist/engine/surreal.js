@@ -494,7 +494,9 @@ export class SurrealStore {
      * up, and while the schema is still being applied, isAvailable() says false
      * and yet a query is answered. Not true during a later reconnect.
      *
-     * It always ends: the connect, each schema attempt and the wedge record are
+     * It always ends, after 287 seconds at most: the connect (5 s), each of the
+     * three schema attempts (30 s for the ns/db step and 60 s for the schema,
+     * with 0.5 s and 1.5 s between attempts) and the wedge record (10 s) are
      * each raced against a deadline, and nothing in initialize() goes through
      * ensureConnected().
      */
@@ -538,9 +540,10 @@ export class SurrealStore {
                 // maintenance_runs error row (memory_health RED) carrying the EXACT
                 // recovery command. The pending_work.status case does NOT reach here —
                 // it is normalized in-band by schema.surql before its ASSERT evaluates
-                // (the unambiguously-safe move-to-'failed' migration). This recovery
-                // record is written once per failing apply; it does not retry the apply
-                // (no point — the dups persist), so we break to the rethrow immediately.
+                // (the unambiguously-safe move-to-'failed' migration). The recovery
+                // record is written until one write of it has succeeded and then not
+                // again by this store (see recordSchemaWedgeRecovery); the apply is not
+                // retried (no point — the dups persist), so we break to the rethrow.
                 if (isUniqueViolation(e)) {
                     await this.recordSchemaWedgeRecovery(e);
                     break;
@@ -581,10 +584,16 @@ export class SurrealStore {
      *  running in. The first connect then never finished (the daemon never
      *  served a hook), and on a store already running every later query hung.
      *
-     *  One row per store: a store flagged zombie whose schema never applied
-     *  tries the apply again on every query, and each rejection comes here. */
+     *  One row per store, once a write of it has succeeded: a store flagged
+     *  zombie whose schema never applied tries the apply again on every query,
+     *  and each rejection comes here. Two rejections at once (the first
+     *  connect's apply and a reconnect's) share one write. A write that fails,
+     *  or passes its deadline (it may have landed all the same), is tried again
+     *  at the next rejection. memory_health reads the newest row of the job, so
+     *  one is enough; the log line is written every time. */
     static WEDGE_RECORD_TIMEOUT_MS = 10_000;
     wedgeRecorded = false;
+    wedgeRecording = null;
     async recordSchemaWedgeRecovery(e) {
         const msg = String(e?.message ?? e).slice(0, 300);
         const recoveryCmd = "node scripts/predeploy-dedup.mjs --apply";
@@ -594,6 +603,10 @@ export class SurrealStore {
             `restart the daemon. Underlying error: ${msg}`);
         if (this.wedgeRecorded)
             return;
+        if (this.wedgeRecording)
+            return this.wedgeRecording;
+        let written;
+        this.wedgeRecording = new Promise((r) => { written = r; });
         try {
             await raceWithDeadline(this.db.query(`USE NS ${this.config.ns} DB ${this.config.db}; CREATE maintenance_runs CONTENT $data`, {
                 data: {
@@ -613,6 +626,37 @@ export class SurrealStore {
             // already carries the recovery command even if the row write fails (e.g.
             // the connection is the very thing that's wedged).
             swallow.warn("surreal:recordSchemaWedgeRecovery", writeErr);
+        }
+        finally {
+            this.wedgeRecording = null;
+            written();
+        }
+    }
+    /** How long the client's close() is waited for. It resolves when the server
+     *  answers the WebSocket close handshake, and a connection the server has
+     *  stopped answering on, which is the state a reconnect exists for, never
+     *  gets that answer: with Node 22's WebSocket the close was still pending
+     *  after 45 seconds of watching. Awaited without a limit, as it was until
+     *  0.9.4, it held a reconnect at its first step: no new connection was
+     *  opened and every query waited on that reconnect (seen with the real
+     *  store, a real database and a proxy that goes silent). After this long
+     *  the old connection is left behind; nothing here can close it harder. */
+    static CLOSE_TIMEOUT_MS = 2_000;
+    /** Close the current client, waiting CLOSE_TIMEOUT_MS at most. Never throws. */
+    async closeClient() {
+        const db = this.db;
+        if (!db)
+            return;
+        try {
+            await raceWithDeadline(Promise.resolve(db.close()), SurrealStore.CLOSE_TIMEOUT_MS, "SurrealDB close");
+        }
+        catch (e) {
+            if (e instanceof Error && e.message.includes("deadline exceeded")) {
+                log.warn(`[surreal] the connection did not close within ${SurrealStore.CLOSE_TIMEOUT_MS}ms; leaving it behind`);
+            }
+            else {
+                swallow("surreal:close", e);
+            }
         }
     }
     markShutdown() {
@@ -634,10 +678,9 @@ export class SurrealStore {
             for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
                 try {
                     log.warn(`SurrealDB disconnected — reconnecting (attempt ${attempt}/${MAX_ATTEMPTS})...`);
-                    try {
-                        await this.db?.close();
-                    }
-                    catch { /* drain stale socket */ }
+                    // Drain the stale socket, for CLOSE_TIMEOUT_MS at most: a zombie's
+                    // close never completes (see closeClient).
+                    await this.closeClient();
                     this.db = new Surreal();
                     // K32: shared deadlined connect (raceWithDeadline clears its timer on
                     // every exit path, so a fast connect leaks no pending Timeout — the
@@ -709,9 +752,9 @@ export class SurrealStore {
             log.warn(`[surreal] ns/db provision (DEFINE IF NOT EXISTS) failed; proceeding to schema apply: ${e.message}`);
         }
         // Generous fixed deadline so schema DDL over a wedged server fails this
-        // step loudly (degraded mode) instead of hanging it. (initialize()'s
-        // first db.connect() is a separate, still-undeadlined step — the
-        // reconnect path has its own 5s connect timeout.)
+        // step loudly (degraded mode) instead of hanging it. (The connect before
+        // it has its own deadline, CONNECT_TIMEOUT_MS, on the first connect and
+        // on every reconnect.)
         await raceWithDeadline(this.db.query(schema), 60_000, "SurrealDB schema apply");
     }
     isConnected() {
@@ -742,13 +785,8 @@ export class SurrealStore {
         }
     }
     async close() {
-        try {
-            this.markShutdown();
-            await this.db?.close();
-        }
-        catch (e) {
-            swallow("surreal:close", e);
-        }
+        this.markShutdown();
+        await this.closeClient();
     }
     /** 0.7.118: a zombie WS (queries never settle, no error event, isConnected
      *  still true) was observed in production — rpcsInFlight grew unboundedly
@@ -1170,7 +1208,10 @@ export class SurrealStore {
     /**
      * The project row that already carries this root key (the oldest one), or
      * "". One read, nothing written: the first step of ensureProjectByRoot, and
-     * all that is asked of a store that is connected but not available.
+     * all that is asked, for a session that has a directory, of a store that is
+     * connected but not available. A project that exists only as a row from
+     * before root keys (matched by name, claimed by ensureProjectByRoot) is not
+     * found here.
      */
     async findProjectByRoot(rootKey) {
         const rows = await this.queryFirst(`SELECT id, created_at FROM project WHERE root_key = $rk ORDER BY created_at ASC LIMIT 1`, { rk: rootKey });

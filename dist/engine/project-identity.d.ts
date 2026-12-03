@@ -82,10 +82,13 @@ export declare function ensureSessionProject(store: SurrealStore, session: Sessi
  *  wrapper, the single-process server). They name no one session, so a
  *  session row carrying one says nothing about who is calling. */
 export declare const SHARED_SESSION_IDS: ReadonlySet<string>;
-/** How long a lookup may take through a store that is not available. Such a
- *  store can be reconnecting, and trying its schema again, on every query; a
- *  lookup then gives up for this call, with nothing remembered, so that it
- *  holds a tool call or the Stop hook for this long at most. */
+/** How long a lookup may take through a store that is not available, the git
+ *  call that names a directory's root included. Such a store can be
+ *  reconnecting, and trying its schema again, on every query; a lookup with
+ *  no answer by then gives up for this call and remembers nothing, so that it
+ *  holds a tool call or the Stop hook for this long at most. (An answer of
+ *  "no project" that does arrive is remembered for a session with no
+ *  directory, as through any store: see recoverSessionProject.) */
 export declare const UNAVAILABLE_LOOKUP_MS = 3000;
 /**
  * Give a session the working directory its hook payload reports, when it has

@@ -207,7 +207,9 @@ export declare class SurrealStore {
      * up, and while the schema is still being applied, isAvailable() says false
      * and yet a query is answered. Not true during a later reconnect.
      *
-     * It always ends: the connect, each schema attempt and the wedge record are
+     * It always ends, after 287 seconds at most: the connect (5 s), each of the
+     * three schema attempts (30 s for the ns/db step and 60 s for the schema,
+     * with 0.5 s and 1.5 s between attempts) and the wedge record (10 s) are
      * each raced against a deadline, and nothing in initialize() goes through
      * ensureConnected().
      */
@@ -244,11 +246,29 @@ export declare class SurrealStore {
      *  running in. The first connect then never finished (the daemon never
      *  served a hook), and on a store already running every later query hung.
      *
-     *  One row per store: a store flagged zombie whose schema never applied
-     *  tries the apply again on every query, and each rejection comes here. */
+     *  One row per store, once a write of it has succeeded: a store flagged
+     *  zombie whose schema never applied tries the apply again on every query,
+     *  and each rejection comes here. Two rejections at once (the first
+     *  connect's apply and a reconnect's) share one write. A write that fails,
+     *  or passes its deadline (it may have landed all the same), is tried again
+     *  at the next rejection. memory_health reads the newest row of the job, so
+     *  one is enough; the log line is written every time. */
     private static readonly WEDGE_RECORD_TIMEOUT_MS;
     private wedgeRecorded;
+    private wedgeRecording;
     private recordSchemaWedgeRecovery;
+    /** How long the client's close() is waited for. It resolves when the server
+     *  answers the WebSocket close handshake, and a connection the server has
+     *  stopped answering on, which is the state a reconnect exists for, never
+     *  gets that answer: with Node 22's WebSocket the close was still pending
+     *  after 45 seconds of watching. Awaited without a limit, as it was until
+     *  0.9.4, it held a reconnect at its first step: no new connection was
+     *  opened and every query waited on that reconnect (seen with the real
+     *  store, a real database and a proxy that goes silent). After this long
+     *  the old connection is left behind; nothing here can close it harder. */
+    private static readonly CLOSE_TIMEOUT_MS;
+    /** Close the current client, waiting CLOSE_TIMEOUT_MS at most. Never throws. */
+    private closeClient;
     markShutdown(): void;
     private ensureConnected;
     private runSchema;
@@ -348,7 +368,10 @@ export declare class SurrealStore {
     /**
      * The project row that already carries this root key (the oldest one), or
      * "". One read, nothing written: the first step of ensureProjectByRoot, and
-     * all that is asked of a store that is connected but not available.
+     * all that is asked, for a session that has a directory, of a store that is
+     * connected but not available. A project that exists only as a row from
+     * before root keys (matched by name, claimed by ensureProjectByRoot) is not
+     * found here.
      */
     findProjectByRoot(rootKey: string): Promise<string>;
     /**

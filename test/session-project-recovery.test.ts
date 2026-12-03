@@ -20,6 +20,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vites
 import { readFile } from "node:fs/promises";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { createServer, connect as netConnect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +36,27 @@ import { backfillSessionScopedProjectIds, recoverProjectIdRows } from "../src/en
 import { handleRestoreSuperseded, resetRestoreBudgets, NOT_FOUND_HERE } from "../src/tools/restore-superseded.js";
 import { handleRecordFinding } from "../src/tools/record-finding.js";
 import type { GlobalPluginState, SessionState } from "../src/engine/state.js";
+
+// A stand-in for git, for one directory at a time: it does not answer until
+// the caller's own timeout would have killed it. git for every other
+// directory, and everything else in child_process, is the real thing.
+const slowGit = vi.hoisted(() => ({ cwd: "", calls: 0 }));
+vi.mock("node:child_process", async (importActual) => {
+  const actual = await importActual<typeof import("node:child_process")>();
+  const { promisify } = await import("node:util");
+  type Done = (err: Error | null, stdout: string, stderr: string) => void;
+  const execFile = ((...args: unknown[]) => {
+    const opts = args[2] as { cwd?: string; timeout?: number } | undefined;
+    if (args[0] === "git" && slowGit.cwd && opts?.cwd === slowGit.cwd) {
+      slowGit.calls++;
+      setTimeout(() => (args[3] as Done)(Object.assign(new Error("git was killed by its timeout"), { killed: true, signal: "SIGTERM", code: null }), "", ""), opts.timeout ?? 0);
+      return undefined as never;
+    }
+    return (actual.execFile as unknown as (...a: unknown[]) => unknown)(...args);
+  }) as unknown as typeof actual.execFile;
+  Object.defineProperty(execFile, promisify.custom, { value: (actual.execFile as unknown as Record<symbol, unknown>)[promisify.custom] });
+  return { ...actual, execFile };
+});
 
 const URL = process.env.SURREAL_URL ?? "ws://127.0.0.1:8000/rpc";
 const USER = process.env.SURREAL_USER ?? "root";
@@ -315,7 +337,7 @@ describe("recovery bookkeeping", () => {
     expect(a.projectRecoveryMissed).toBeFalsy();
   });
 
-  it("through a store that is not available a lookup waits UNAVAILABLE_LOOKUP_MS at most and remembers nothing; an available store is not cut short", async () => {
+  it("through a store that is not available a lookup waits UNAVAILABLE_LOOKUP_MS at most, and one given up remembers nothing; an available store is not cut short", async () => {
     expect(UNAVAILABLE_LOOKUP_MS).toBe(3_000);
     // Only the timers the cap uses are faked: git (which names the directory's
     // root) runs for real, and is waited for with setImmediate.
@@ -346,6 +368,64 @@ describe("recovery bookkeeping", () => {
       answer("project:slow");
       await vi.advanceTimersByTimeAsync(0);
       expect(late).toBe("project:slow");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the limit covers the git call that names the directory's root, not only the query after it", async () => {
+    // git is given 2 seconds of its own, and an answer it did not give in
+    // time is not cached. Outside the limit a call was held for 2 + 3 seconds,
+    // every time.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const turn = () => new Promise<void>((r) => setImmediate(r));
+    try {
+      const d = dir("spr-deg7-");
+      slowGit.cwd = d;
+      slowGit.calls = 0;
+      const byRoot = vi.fn(() => new Promise<string>(() => {}));
+      const degraded = { isAvailable: () => false, isConnected: () => true, findProjectByRoot: byRoot } as never;
+      const s = fresh("claude-session-cap-git", { cwd: d });
+      let out: string | undefined;
+      void ensureSessionProject(degraded, s).then((v) => { out = v; });
+      expect(slowGit.calls).toBe(1);               // git is asked at once
+      await vi.advanceTimersByTimeAsync(2_000);    // and gives no answer for its whole 2 seconds
+      for (let i = 0; i < 200_000 && byRoot.mock.calls.length === 0; i++) await turn();
+      expect(byRoot).toHaveBeenCalledTimes(1);     // then the query is made, and is never answered
+      await vi.advanceTimersByTimeAsync(UNAVAILABLE_LOOKUP_MS - 2_000 - 1);
+      expect(out).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(out).toBe("");                        // 3 seconds after the call
+      expect(s.projectId).toBe("");
+
+      // the next call asks git again, and is held no longer
+      let again: string | undefined;
+      void ensureSessionProject(degraded, s).then((v) => { again = v; });
+      expect(slowGit.calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(UNAVAILABLE_LOOKUP_MS - 1);
+      expect(again).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(again).toBe("");
+    } finally {
+      slowGit.cwd = "";
+      vi.useRealTimers();
+    }
+  });
+
+  it("a lookup that answers, or fails, before the limit leaves no timer behind", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const before = vi.getTimerCount();
+      const quick = { isAvailable: () => false, isConnected: () => true, projectOfSession: async () => "project:quick", findProjectByRoot: async () => "project:quick" } as never;
+      expect(await ensureSessionProject(quick, fresh("claude-session-cap-1"))).toBe("project:quick");
+      expect(vi.getTimerCount()).toBe(before);
+      expect(await ensureSessionProject(quick, fresh("claude-session-cap-2", { cwd: dir("spr-deg8-") }))).toBe("project:quick");
+      expect(vi.getTimerCount()).toBe(before);
+      const failing = { isAvailable: () => false, isConnected: () => true, projectOfSession: async () => { throw new Error("db away"); }, findProjectByRoot: async () => { throw new Error("db away"); } } as never;
+      expect(await ensureSessionProject(failing, fresh("claude-session-cap-3"))).toBe("");
+      expect(vi.getTimerCount()).toBe(before);
+      expect(await ensureSessionProject(failing, fresh("claude-session-cap-4", { cwd: dir("spr-deg9-") }))).toBe("");
+      expect(vi.getTimerCount()).toBe(before);
     } finally {
       vi.useRealTimers();
     }
@@ -828,7 +908,8 @@ describe("no tool call is served while the store's first connect is in flight", 
     const records = () => seen.queries.filter((q) => q.sql.includes("maintenance_runs"));
     return { st, seen, records };
   };
-  const settled = (p: Promise<unknown>, ms = 8_000) => Promise.race([
+  // 3 seconds: under a test's own 5, so a hang reads NEVER SETTLED, not a timeout.
+  const settled = (p: Promise<unknown>, ms = 3_000) => Promise.race([
     p.then(() => "resolved", (e: Error) => `rejected: ${e.message}`),
     new Promise<string>((r) => setTimeout(() => r("NEVER SETTLED"), ms)),
   ]);
@@ -873,10 +954,84 @@ describe("no tool call is served while the store's first connect is in flight", 
     expect(records().length).toBe(1);
   });
 
-  it("whatever the database does, the first connect ends within 277 seconds", async () => {
-    // 5 for the handshake, then three schema attempts of 30 + 60 with 0.5 and
-    // 1.5 between them. The daemon answers "still initializing" for this long
-    // at most.
+  it("two rejections at once share one write of the diagnostic row, and a write that failed is tried again", async () => {
+    type Recorder = Wedged & { recordSchemaWedgeRecovery(e: unknown): Promise<void> };
+    const st = offline() as unknown as Recorder;
+    const sent: string[] = [];
+    let answer!: (v: unknown) => void;
+    let fail!: (e: Error) => void;
+    st.db.query = (sql: string) => { sent.push(sql); return new Promise((res, rej) => { answer = res; fail = rej; }); };
+    // the first connect's schema apply and a reconnect's, rejected at the same time
+    const both = Promise.all([st.recordSchemaWedgeRecovery(new Error(UNIQUE)), st.recordSchemaWedgeRecovery(new Error(UNIQUE))]);
+    await turn();
+    expect(sent.length).toBe(1);
+    fail(new Error("connection lost"));
+    await both; // neither throws
+    // nothing was written, so the next rejection writes; once that has succeeded, no other does
+    const third = st.recordSchemaWedgeRecovery(new Error(UNIQUE));
+    await turn();
+    expect(sent.length).toBe(2);
+    answer([[]]);
+    await third;
+    await st.recordSchemaWedgeRecovery(new Error(UNIQUE));
+    expect(sent.length).toBe(2);
+    for (const sql of sent) expect(sql).toBe("USE NS t DB t; CREATE maintenance_runs CONTENT $data");
+  });
+
+  // A reconnect begins by closing the connection it replaces, and the client's
+  // close() waits for the server to answer the close handshake. On a
+  // connection the server has stopped answering on, which is what a reconnect
+  // is for, that answer never comes: the reconnect stayed at its first step,
+  // opened no new connection, and every query waited on it.
+  it("a reconnect does not wait for a connection that never closes: 2 seconds, then a new one; nor does close()", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; }; // a healthy store
+      await st.initialize();
+      expect(st.isAvailable()).toBe(true);
+      let closes = 0;
+      st.db.close = () => { closes++; return new Promise(() => {}); };
+      st.zombieSuspect = true; // what a query that passed its deadline sets
+      let out: string | undefined;
+      void st.queryFirst("RETURN 1").then(() => { out = "answered"; }, (e: Error) => { out = e.message; });
+      await vi.advanceTimersByTimeAsync(1_999);
+      for (let i = 0; i < 20; i++) await turn();
+      expect(out).toBeUndefined();
+      expect(seen.connects).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 200 && out === undefined; i++) await turn();
+      expect(out).toBe("answered");
+      expect(closes).toBe(1);
+      expect(seen.connects).toBe(2);
+      expect(st.zombieSuspect).toBe(false);
+
+      // close() itself, at shutdown
+      st.db.close = () => new Promise(() => {});
+      let closed = false;
+      void (st as unknown as { close(): Promise<void> }).close().then(() => { closed = true; });
+      await vi.advanceTimersByTimeAsync(1_999);
+      for (let i = 0; i < 20; i++) await turn();
+      expect(closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 200 && !closed; i++) await turn();
+      expect(closed).toBe(true);
+      // and a close() that throws, or is quick, is no different from before
+      st.db.close = () => { throw new Error("already closed"); };
+      await (st as unknown as { close(): Promise<void> }).close();
+      st.db.close = async () => undefined;
+      await (st as unknown as { close(): Promise<void> }).close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the first connect ends within 287 seconds, whatever the database does", async () => {
+    // 5 for the handshake, three schema attempts of 30 + 60 with 0.5 and 1.5
+    // between them, and 10 for the diagnostic row when the attempt a unique
+    // index rejects is the last. The daemon answers "still initializing" for
+    // this long at most. Each limit first, then all of them on one path.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const never = () => new Promise<never>(() => {});
@@ -916,6 +1071,24 @@ describe("no tool call is served while the store's first connect is in flight", 
       expect(rc.out).toBe(UNIQUE);
       expect(n).toBe(3);
       expect(c.isStarting()).toBe(false);
+
+      // The slowest path there is: a handshake a millisecond short of its 5
+      // seconds; two schema attempts never answered; a third whose ns/db step
+      // is never answered and whose schema a unique index rejects a
+      // millisecond short of its deadline; a diagnostic row never answered.
+      // 4.999 + 90 + 0.5 + 90 + 1.5 + 30 + 59.999 + 10 = 286.998 seconds.
+      const d = offline() as unknown as Wedged;
+      d.db.connect = () => new Promise<void>((r) => setTimeout(r, 4_999));
+      let m = 0;
+      d.db.query = () => (++m === 6 ? new Promise((_, rej) => setTimeout(() => rej(new Error(UNIQUE)), 59_999)) : never());
+      const rd = start(d);
+      await vi.advanceTimersByTimeAsync(286_997);
+      expect(rd.out).toBeUndefined();
+      expect(d.isStarting()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rd.out).toBe(UNIQUE);
+      expect(m).toBe(7);
+      expect(d.isStarting()).toBe(false);
     } finally {
       vi.useRealTimers();
     }
@@ -1018,6 +1191,44 @@ describe("no tool call is served while the store's first connect is in flight", 
       expect(after.some((r) => r.error.includes("node scripts/predeploy-dedup.mjs --apply") && r.error.includes("x_unique"))).toBe(true);
     } finally {
       await wedge.dispose().catch(() => undefined);
+    }
+  });
+
+  itDb("against a database, through a proxy whose connection goes silent: the store reconnects and the query is answered", async () => {
+    // The real client and a real socket: the proxy keeps the connection open
+    // and passes nothing more in either direction, so the close handshake is
+    // never answered. New connections pass.
+    const [, host, port] = /^wss?:\/\/([^:/]+):(\d+)/.exec(URL)!;
+    const pairs = new Set<{ client: Socket; upstream: Socket; silent: boolean }>();
+    const proxy = createServer((client) => {
+      const upstream = netConnect(Number(port), host);
+      const pair = { client, upstream, silent: false };
+      pairs.add(pair);
+      client.on("data", (chunk) => { if (!pair.silent) upstream.write(chunk); });
+      upstream.on("data", (chunk) => { if (!pair.silent) client.write(chunk); });
+      const end = () => { pairs.delete(pair); client.destroy(); upstream.destroy(); };
+      client.on("close", end);
+      upstream.on("close", end);
+      client.on("error", () => undefined);
+      upstream.on("error", () => undefined);
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+    const via = `ws://127.0.0.1:${(proxy.address() as { port: number }).port}/rpc`;
+    const st = new SurrealStore({ url: via, httpUrl: via.replace("ws://", "http://").replace("/rpc", ""), user: USER, pass: PASS, ns: TEST_NS, db: TEST_DB } as never, { skipSupervisorRegister: true });
+    try {
+      await st.initialize();
+      expect(st.isAvailable()).toBe(true);
+      expect(pairs.size).toBe(1);
+      for (const p of pairs) p.silent = true;
+      (st as unknown as { zombieSuspect: boolean }).zombieSuspect = true; // what a query that passed its deadline sets
+      const t0 = Date.now();
+      expect(await st.queryFirst("RETURN [{ n: 1 }]")).toEqual([{ n: 1 }]);
+      expect(Date.now() - t0).toBeLessThan(10_000);
+      expect(pairs.size).toBe(2); // the silent one, left behind, and a new one
+    } finally {
+      for (const p of pairs) { p.client.destroy(); p.upstream.destroy(); }
+      await new Promise<void>((r) => proxy.close(() => r()));
+      await st.dispose().catch(() => undefined);
     }
   });
 
