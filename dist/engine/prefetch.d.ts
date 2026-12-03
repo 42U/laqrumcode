@@ -22,11 +22,18 @@ export declare function getPrefetchHitRate(): {
 export declare function predictQueries(input: string, intent: IntentCategory): string[];
 export declare function prefetchContext(queries: string[], sessionId: string, embeddings: EmbeddingService, store: SurrealStore, projectId?: string): Promise<void>;
 export interface CachedContext {
+    /** The entry these came from, for dropCachedContext(). */
+    key: string;
     results: VectorSearchResult[];
     skills: Skill[];
     reflections: Reflection[];
 }
 export declare function getCachedContext(queryVec: number[], sessionId: string, projectId?: string): CachedContext | null;
+/** Remove one entry: a row in it is no longer current (graph-context.ts,
+ *  cachedContextStillCurrent). Without this the entry would be found again by
+ *  every similar prompt until it expires, and be checked and refused each
+ *  time. */
+export declare function dropCachedContext(key: string): void;
 export declare function setCachedContext(queryVec: number[], results: VectorSearchResult[], skills: Skill[], reflections: Reflection[], sessionId: string, projectId?: string): void;
 export declare function getPrefetchStats(): {
     entries: number;

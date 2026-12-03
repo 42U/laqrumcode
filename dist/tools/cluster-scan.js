@@ -17,7 +17,12 @@
 import { swallow, safeId, RECORD_ID_RE } from "../engine/errors.js";
 import { clamp } from "../engine/math.js";
 import { stripStructuralTags } from "../engine/sanitize.js";
-async function fetchNeighborConcepts(state, resultIds) {
+/** A concept at the end of an edge, if it is not superseded. Until 0.9.4 a
+ *  superseded concept counted as ground two results share, and could be named
+ *  as an anchor of their cluster. */
+const LIVE_CONCEPT = "(concept WHERE superseded_at IS NONE)";
+/** The concepts each result has an edge to. Exported for its test. */
+export async function fetchNeighborConcepts(state, resultIds) {
     const neighborMap = new Map();
     if (resultIds.length === 0)
         return neighborMap;
@@ -50,12 +55,12 @@ async function fetchNeighborConcepts(state, resultIds) {
             continue;
         try {
             const rows = await state.store.queryFirst(`SELECT array::distinct(array::flatten([
-           ->mentions->concept,
-           ->about_concept->concept,
-           ->artifact_mentions->concept,
-           ->broader->concept,
-           ->narrower->concept,
-           ->related_to->concept
+           ->mentions->${LIVE_CONCEPT},
+           ->about_concept->${LIVE_CONCEPT},
+           ->artifact_mentions->${LIVE_CONCEPT},
+           ->broader->${LIVE_CONCEPT},
+           ->narrower->${LIVE_CONCEPT},
+           ->related_to->${LIVE_CONCEPT}
          ])) AS neighbors FROM ${rid}`).catch(() => []);
             const nbrs = Array.isArray(rows[0]?.neighbors)
                 ? rows[0].neighbors.map(String).filter(Boolean)

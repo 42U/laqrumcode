@@ -297,10 +297,27 @@ export const STORE_CLOSED_NOT_CONNECTED = "SurrealDB store is closed: no connect
 /** WHERE clause for a row reached by walking an edge, whatever its table. It
  *  leaves out a row that is marked as no longer current: a superseded
  *  concept, a memory that is superseded, resolved or archived, a pruned turn,
- *  a skill or reflection that is not active. A table that does not have one
- *  of these fields reads NONE for it and passes. The edge walks that feed
- *  retrieval use it: graphExpand() here and the causal walk (causal.ts). */
+ *  a skill or reflection that is not active. A table that has none of these
+ *  fields reads NONE for each and passes. A table that has a `status` of its
+ *  own passes only while that status is 'active': a task (created with
+ *  'in_progress') and a subagent (running, completed or error) reached by an
+ *  edge are left out, and graphExpand() has left them out since 0.8.0. The
+ *  edge walks that feed retrieval use it: graphExpand() here and the causal
+ *  walk (causal.ts), whose edges run from memory to memory. */
 export const LIVE_NODE_WHERE = "WHERE superseded_at IS NONE AND pruned_at IS NONE AND archived_at IS NONE AND (active = true OR active IS NONE) AND (status IS NONE OR status = 'active')";
+/** The condition a row of a table meets while it is current, table by table:
+ *  the one vectorSearch() and the other retrieval arms read that table with.
+ *  A table that is not listed has no way to mark a row as no longer current.
+ *  notLiveAmong() checks with it the rows a context kept in memory was built
+ *  from. */
+export const LIVE_ROW_CONDITION = new Map([
+    ["memory", "(status = 'active' OR status IS NONE)"],
+    ["concept", "superseded_at IS NONE"],
+    ["turn", "pruned_at IS NONE"],
+    ["skill", "(active = NONE OR active = true)"],
+    ["reflection", "(active = true OR active IS NONE)"],
+    ["identity_chunk", "(active = true OR active IS NONE)"],
+]);
 /** The WebSocket each client made by newClient() is using, so that a client
  *  whose close() does not complete can be let go (releaseClient). */
 const clientSockets = new WeakMap();
@@ -1894,6 +1911,44 @@ export class SurrealStore {
         }
         return out;
     }
+    /**
+     * Which of these rows are no longer current: marked so (LIVE_ROW_CONDITION,
+     * by table), or no longer there. For a context that is kept in memory and
+     * used again later (the prefetch cache): its rows were current when it was
+     * built, and may have been superseded, resolved, forgotten, deactivated,
+     * pruned or deleted since, by this process or by another one.
+     *
+     * An id that is not a plain record id is not looked up and is not reported:
+     * the recent turns a context takes from the previous session carry a made-up
+     * one. One round trip, a statement per table. Throws what the query throws:
+     * the caller decides what a context that could not be checked is worth.
+     */
+    async notLiveAmong(ids) {
+        const byTable = new Map();
+        for (const id of new Set(ids.map((i) => String(i)))) {
+            if (!RECORD_ID_RE.test(id))
+                continue;
+            const table = id.slice(0, id.indexOf(":"));
+            const list = byTable.get(table);
+            if (list)
+                list.push(id);
+            else
+                byTable.set(table, [id]);
+        }
+        if (byTable.size === 0)
+            return [];
+        const groups = [...byTable.entries()];
+        const stmts = groups.map(([table, list]) => {
+            const condition = LIVE_ROW_CONDITION.get(table);
+            return `SELECT <string>id AS id FROM ${list.join(", ")}${condition ? ` WHERE ${condition}` : ""}`;
+        });
+        const results = await this.queryBatch(stmts);
+        const current = new Set();
+        for (const rows of results)
+            for (const r of rows)
+                current.add(String(r.id));
+        return groups.flatMap(([, list]) => list).filter((id) => !current.has(id));
+    }
     async graphExpand(nodeIds, queryVec, hops = 1) {
         if (nodeIds.length === 0)
             return [];
@@ -1909,8 +1964,10 @@ export class SurrealStore {
         // recall back-door — dead knowledge re-entering context). Filter the
         // traversed destinations by a NONE-tolerant UNION of every dead-marker:
         // a node TYPE lacking a marker field reads NONE and PASSES (so live
-        // turns/sessions/tasks/artifacts are unaffected); only a present-and-dead
-        // value filters. Mirrors the per-table live predicates vectorSearch already
+        // turns/sessions/artifacts are unaffected); only a present-and-dead
+        // value filters. Not so for a task or a subagent: each has a status of its
+        // own that is not 'active', and is filtered too (see LIVE_NODE_WHERE).
+        // Mirrors the per-table live predicates vectorSearch already
         // uses (concept superseded_at IS NONE; memory status='active'|NONE; turn
         // pruned_at IS NONE; skill/reflection active=true|NONE; archived_at IS NONE).
         const LIVENESS = LIVE_NODE_WHERE;
@@ -2550,9 +2607,12 @@ export class SurrealStore {
      *  handed repo A's note to whichever repo started next. Legacy notes without
      *  a project_id are therefore never shown again (not deleted).
      *
-     *  Only a note that is still active is shown, as everywhere else memories
-     *  are read for context: one that was archived (forget), superseded or
-     *  resolved is passed over for the newest note that is active. */
+     *  Only a note that is still active is shown: one that was archived
+     *  (forgotten), superseded or resolved is passed over for the newest note
+     *  that is active. Memory consolidation leaves handoff notes alone (see
+     *  consolidateMemories), so the newest note is not archived as a duplicate
+     *  of an older one. A note that an earlier version archived that way is
+     *  passed over like any other archived note. */
     async getLatestHandoff(projectId) {
         if (!projectId)
             return null;
@@ -3401,10 +3461,20 @@ export class SurrealStore {
                 return 0;
             let merged = 0;
             const seen = new Set();
-            // Pass 1: Vector similarity dedup
+            // Pass 1: Vector similarity dedup, among memories that are current.
+            // Until 0.9.4 the row a pass started from could itself be superseded,
+            // resolved or forgotten. When it outranked a current duplicate (by
+            // importance, then access count, then id) that duplicate was archived in
+            // its favour, and neither was left in retrieval.
+            // Handoff notes are left out of both memory passes. They are a dated
+            // record of where a session stopped, read newest first
+            // (getLatestHandoff): archiving the newer of two similar notes would put
+            // the older one in front of the next session.
             const embMemories = await this.queryFirst(`SELECT id, text, importance, category, access_count, embedding, created_at
          FROM memory
          WHERE embedding != NONE AND array::len(embedding) > 0
+           AND (status = 'active' OR status IS NONE)
+           AND category != 'handoff'
          ORDER BY created_at ASC
          LIMIT 50`);
             for (const mem of embMemories) {
@@ -3461,7 +3531,8 @@ export class SurrealStore {
                 }
             }
             // Pass 2: Backfill embeddings for memories missing them
-            const unembedded = await this.queryFirst(`SELECT id, text, importance, category, access_count
+            const unembedded = await this.queryFirst(`SELECT id, text, importance, category, access_count,
+                (status = 'active' OR status IS NONE) AS is_current
          FROM memory
          WHERE embedding IS NONE OR array::len(embedding) = 0
          LIMIT 20`);
@@ -3483,6 +3554,11 @@ export class SurrealStore {
                     if (!emb)
                         continue;
                     await this.queryExec(`UPDATE ${String(mem.id)} SET embedding = $emb`, { emb });
+                    // The embedding is filled in whatever state the row is in. It is
+                    // compared with others only if it is current and not a handoff note
+                    // (see Pass 1).
+                    if (mem.is_current !== true || mem.category === "handoff")
+                        continue;
                     // K19: HNSW KNN over-fetch (memory_vec_idx) — see Pass 1.
                     const dupes = await this.queryFirst(`SELECT id, importance, access_count,
                     vector::similarity::cosine(embedding, $vec) AS score

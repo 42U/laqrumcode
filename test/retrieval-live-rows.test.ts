@@ -12,17 +12,33 @@
  *   - what_is_missing listed a superseded concept as a gap;
  *   - the latest handoff note was read whatever its status.
  *
- * The first block needs no database: it reads the statements that are sent.
- * The second runs against a real SurrealDB (skipped when none is reachable).
+ * The review of that fix found more of the same kind, covered here as well:
+ *
+ *   - a context kept in memory between prompts (the prefetch cache) was used
+ *     again without asking whether its rows were still current;
+ *   - memory consolidation could start from a memory that was no longer
+ *     current and archive a current duplicate in its favour, and could archive
+ *     the newer of two similar handoff notes;
+ *   - cluster_scan counted superseded concepts as neighbours two results share;
+ *   - soul_generate was handed reflections that were no longer active.
+ *
+ * The first two blocks need no database: they read the statements that are
+ * sent, and run the context assembly on a stand-in store. The third runs
+ * against a real SurrealDB (skipped when none is reachable).
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { readFile } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SurrealStore, LIVE_NODE_WHERE } from "../src/engine/surreal.js";
+import { SurrealStore, LIVE_NODE_WHERE, LIVE_ROW_CONDITION, type VectorSearchResult } from "../src/engine/surreal.js";
 import { queryCausalContext } from "../src/engine/causal.js";
+import { graphTransformContext } from "../src/engine/graph-context.js";
+import { clearPrefetchCache, getPrefetchStats } from "../src/engine/prefetch.js";
 import { handleWhatIsMissing } from "../src/tools/what-is-missing.js";
-import type { GlobalPluginState, SessionState } from "../src/engine/state.js";
+import { handleClusterScan, fetchNeighborConcepts } from "../src/tools/cluster-scan.js";
+import { readSoulGenerateInputs } from "../src/tools/pending-work.js";
+import { SessionState, type GlobalPluginState } from "../src/engine/state.js";
+import type { EmbeddingService } from "../src/engine/embeddings.js";
 
 const URL = process.env.SURREAL_URL ?? "ws://127.0.0.1:8000/rpc";
 const USER = process.env.SURREAL_USER ?? "root";
@@ -33,6 +49,7 @@ const SCHEMA = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "src
 
 const MEMORY_LIVE = "(status = 'active' OR status IS NONE)";
 const SKILL_LIVE = "(active = NONE OR active = true)";
+const REFLECTION_LIVE = "(active = true OR active IS NONE)";
 const VEC = Array.from({ length: 1024 }, (_, i) => (i === 0 ? 1 : 0));
 
 type Sent = { sql: string[] };
@@ -50,7 +67,7 @@ const from = (sent: Sent, table: string): string => {
 };
 
 describe("what is asked of the database", () => {
-  it("the keyword search asks every table for live rows only, between the match and the ordering", async () => {
+  it("the keyword search asks each table that can mark a row as not current for live rows only, between the match and the ordering", async () => {
     const { store, sent } = offline();
     await store.fulltextSearch("alpha beta", { concept: 3, turn: 3, memory: 3, artifact: 3, skill: 3 });
     expect(sent.sql).toHaveLength(5);
@@ -59,6 +76,8 @@ describe("what is asked of the database", () => {
     expect(from(sent, "skill")).toContain(`WHERE (description @1@ $t0 OR description @2@ $t1) AND ${SKILL_LIVE} AND forked_from_seed IS NONE ORDER BY score DESC LIMIT 3`);
     expect(from(sent, "concept")).toContain("AND superseded_at IS NONE ORDER BY score DESC LIMIT 3");
     expect(from(sent, "turn")).toContain("AND pruned_at IS NONE ORDER BY score DESC LIMIT 3");
+    // An artifact has no field that marks it as not current: nothing is added.
+    expect(from(sent, "artifact")).toContain("WHERE (description @1@ $t0 OR description @2@ $t1)  ORDER BY score DESC LIMIT 3");
   });
 
   it("the keyword search keeps the live-row predicate when it is scoped to a project", async () => {
@@ -71,10 +90,21 @@ describe("what is asked of the database", () => {
     expect(from(sent, "skill")).toContain(`AND ${SKILL_LIVE} AND forked_from_seed IS NONE ORDER BY`);
   });
 
-  it("the predicate of an edge walk leaves out every kind of row that is no longer current, and no row for a field it does not have", () => {
+  it("the predicate of an edge walk, word for word", () => {
     expect(LIVE_NODE_WHERE).toBe(
       "WHERE superseded_at IS NONE AND pruned_at IS NONE AND archived_at IS NONE AND (active = true OR active IS NONE) AND (status IS NONE OR status = 'active')",
     );
+  });
+
+  it("the condition a row meets while it is current is, table by table, the one the retrieval arms read that table with", () => {
+    expect([...LIVE_ROW_CONDITION]).toEqual([
+      ["memory", MEMORY_LIVE],
+      ["concept", "superseded_at IS NONE"],
+      ["turn", "pruned_at IS NONE"],
+      ["skill", SKILL_LIVE],
+      ["reflection", REFLECTION_LIVE],
+      ["identity_chunk", "(active = true OR active IS NONE)"],
+    ]);
   });
 
   it("the causal walk puts that predicate on every statement: four edges, both directions, before the limit", async () => {
@@ -89,6 +119,42 @@ describe("what is asked of the database", () => {
     for (const edge of ["caused_by", "supports", "contradicts", "describes"]) {
       expect(stmts.filter((s) => s.endsWith(` FROM memory:seed1->${edge}->? ${LIVE_NODE_WHERE} LIMIT 3`)), `out ${edge}`).toHaveLength(1);
       expect(stmts.filter((s) => s.endsWith(` FROM memory:seed1<-${edge}<-? ${LIVE_NODE_WHERE} LIMIT 3`)), `in ${edge}`).toHaveLength(1);
+    }
+  });
+
+  it("the causal walk puts it on the second hop too: what the first hop returned is walked from with the same predicate", async () => {
+    const batches: string[][] = [];
+    const store = {
+      isAvailable: () => true,
+      queryBatch: async (s: string[]) => {
+        batches.push(s);
+        // the first hop finds one neighbour, on its first statement
+        return s.map((_, i) => (batches.length === 1 && i === 0 ? [{ id: "memory:n1", text: "a neighbour", table: "memory", score: 0.9 }] : []));
+      },
+      queryFirst: async () => [],
+    };
+    await queryCausalContext(["memory:seed1"], [0.1, 0.2], 2, 0.4, store as unknown as SurrealStore);
+    expect(batches).toHaveLength(2);
+    expect(batches[1]).toHaveLength(8);
+    for (const s of batches[1]) {
+      expect(s).toMatch(/ FROM memory:n1(->|<-)[a-z_]+(->|<-)\? /);
+      expect(s.endsWith(` ${LIVE_NODE_WHERE} LIMIT 3`), s.slice(-60)).toBe(true);
+    }
+  });
+
+  it("the graph walk puts it on the second hop too", async () => {
+    const { store } = offline();
+    const batches: string[][] = [];
+    (store as unknown as { queryBatch: (s: string[]) => Promise<unknown[][]> }).queryBatch = async (s: string[]) => {
+      batches.push(s);
+      return s.map((_, i) => (batches.length === 1 && i === 0 ? [{ id: "concept:n1", content: "a neighbour", table: "concept", score: 0.9 }] : []));
+    };
+    await store.graphExpand(["concept:seed1"], [0.1, 0.2], 2);
+    expect(batches).toHaveLength(2);
+    expect(batches[1]).toHaveLength(2);
+    for (const s of batches[1]) {
+      expect(s).toMatch(/ FROM concept:n1(->|<-)\(/);
+      expect(s).toMatch(new RegExp(`\\? ${LIVE_NODE_WHERE.replace(/[()]/g, "\\$&")} LIMIT \\d+$`));
     }
   });
 
@@ -109,7 +175,7 @@ describe("what is asked of the database", () => {
     ]);
   });
 
-  it("what_is_missing reads a neighbour only if it is not superseded", async () => {
+  it("what_is_missing takes its seeds among concepts that are not superseded, and reads a neighbour only if it is not", async () => {
     const sql: string[] = [];
     const state = {
       embeddings: { isAvailable: () => true, embed: async () => [0.1, 0.2] },
@@ -125,7 +191,202 @@ describe("what is asked of the database", () => {
     };
     await handleWhatIsMissing(state as unknown as GlobalPluginState, {} as SessionState, { context: "a context that is long enough" });
     expect(sql).toHaveLength(3);
+    expect(sql[0]).toMatch(/FROM concept\s+WHERE embedding != NONE AND array::len\(embedding\) > 0 AND superseded_at IS NONE\s+ORDER BY score DESC/);
     expect(sql[2]).toBe("SELECT id, content FROM concept:n1 WHERE superseded_at IS NONE");
+  });
+
+  it("the check of rows kept in memory asks each table with its own condition, and only about plain record ids", async () => {
+    const { store } = offline();
+    const batches: string[][] = [];
+    (store as unknown as { queryBatch: (s: string[]) => Promise<unknown[][]> }).queryBatch = async (s: string[]) => {
+      batches.push(s);
+      return [[{ id: "memory:a" }], [{ id: "concept:c" }], [], [{ id: "artifact:x" }]];
+    };
+    const gone = await store.notLiveAmong([
+      "memory:a", "memory:b", "concept:c", "skill:s", "artifact:x", "memory:a",
+      "guaranteed:2026-01-01T00:00:00.000Z", "not an id",
+    ]);
+    expect(batches).toEqual([[
+      `SELECT <string>id AS id FROM memory:a, memory:b WHERE ${MEMORY_LIVE}`,
+      "SELECT <string>id AS id FROM concept:c WHERE superseded_at IS NONE",
+      `SELECT <string>id AS id FROM skill:s WHERE ${SKILL_LIVE}`,
+      "SELECT <string>id AS id FROM artifact:x",
+    ]]);
+    expect(gone).toEqual(["memory:b", "skill:s"]);
+    // With nothing it can look up, it asks nothing.
+    batches.length = 0;
+    expect(await store.notLiveAmong(["guaranteed:2026-01-01T00:00:00.000Z", ""])).toEqual([]);
+    expect(batches).toEqual([]);
+  });
+
+  it("a table named like something every object has gets no condition from that", async () => {
+    const { store } = offline();
+    const batches: string[][] = [];
+    (store as unknown as { queryBatch: (s: string[]) => Promise<unknown[][]> }).queryBatch = async (s: string[]) => { batches.push(s); return s.map(() => []); };
+    await store.notLiveAmong(["constructor:a", "toString:b"]);
+    expect(batches).toEqual([["SELECT <string>id AS id FROM constructor:a", "SELECT <string>id AS id FROM toString:b"]]);
+  });
+
+  it("cluster_scan takes as neighbours only concepts that are not superseded, on each of its six edges", async () => {
+    const sql: string[] = [];
+    const state = {
+      embeddings: { isAvailable: () => true, embed: async () => [0.1, 0.2] },
+      store: {
+        isAvailable: () => true,
+        vectorSearch: async () => [{ id: "memory:m1", text: "a result", table: "memory", score: 0.9 }],
+        queryFirst: async (q: string) => { sql.push(q); return [{ neighbors: [] }]; },
+      },
+    };
+    await handleClusterScan(state as unknown as GlobalPluginState, { sessionId: "s" } as SessionState, { query: "anything" });
+    expect(sql).toHaveLength(1);
+    for (const edge of ["mentions", "about_concept", "artifact_mentions", "broader", "narrower", "related_to"]) {
+      expect(sql[0]).toContain(`->${edge}->(concept WHERE superseded_at IS NONE)`);
+    }
+    expect(sql[0]).not.toMatch(/->concept\b/);
+    expect(sql[0].trim().endsWith("AS neighbors FROM memory:m1")).toBe(true);
+  });
+
+  it("soul_generate is given reflections that are still active only", async () => {
+    const sql: string[] = [];
+    await readSoulGenerateInputs({ queryFirst: async (q: string) => { sql.push(q); return []; } } as never);
+    expect(sql).toHaveLength(3);
+    expect(sql[0]).toBe(`SELECT text, category FROM reflection WHERE ${REFLECTION_LIVE} ORDER BY created_at DESC LIMIT 15`);
+  });
+
+  it("memory consolidation starts only from memories that are current, and leaves handoff notes out", async () => {
+    const { store } = offline();
+    const sent: Array<{ q: string; b?: Record<string, unknown> }> = [];
+    const s = store as unknown as {
+      queryFirst: (q: string, b?: Record<string, unknown>) => Promise<unknown[]>;
+      queryExec: (q: string) => Promise<void>;
+    };
+    s.queryExec = async () => {};
+    s.queryFirst = async (q, b) => {
+      sent.push({ q: q.replace(/\s+/g, " ").trim(), b });
+      if (q.includes("count() AS count FROM memory")) return [{ count: 100 }];
+      if (/FROM memory\s+WHERE embedding IS NONE/.test(q)) return [
+        { id: "memory:gone", text: "no longer current", importance: 9, category: "fact", access_count: 0, is_current: false },
+        { id: "memory:note", text: "a handoff note", importance: 8, category: "handoff", access_count: 0, is_current: true },
+        { id: "memory:here", text: "current", importance: 5, category: "fact", access_count: 0, is_current: true },
+      ];
+      return [];
+    };
+    const embedded: string[] = [];
+    await store.consolidateMemories(async (text) => { embedded.push(text); return [1, 0]; });
+    const pass1 = sent.filter((x) => x.q.includes("FROM memory WHERE embedding != NONE"));
+    expect(pass1).toHaveLength(1);
+    expect(pass1[0].q).toContain(
+      `FROM memory WHERE embedding != NONE AND array::len(embedding) > 0 AND ${MEMORY_LIVE} AND category != 'handoff' ORDER BY created_at ASC LIMIT 50`,
+    );
+    const pass2 = sent.filter((x) => x.q.includes("FROM memory WHERE embedding IS NONE"));
+    expect(pass2).toHaveLength(1);
+    expect(pass2[0].q).toContain(`${MEMORY_LIVE} AS is_current FROM memory WHERE embedding IS NONE`);
+    // Each of the three gets its embedding. Only the one that is current and
+    // is not a handoff note is then compared with other memories.
+    expect(embedded).toEqual(["no longer current", "a handoff note", "current"]);
+    const compared = sent.filter((x) => x.q.includes("FROM memory WHERE embedding <|48,96|> $vec"));
+    expect(compared.map((x) => x.b?.mid)).toEqual(["memory:here"]);
+  });
+});
+
+/** A stand-in store for the context assembly: three rows from the vector
+ *  search, one skill and one reflection, nothing from any other arm.
+ *  `notLive` answers the check. */
+function assemblyStore(notLive: (ids: string[]) => Promise<string[]>) {
+  const now = new Date().toISOString();
+  const hot = (i: number): number[] => Array.from({ length: 6 }, (_, k) => (k === i ? 1 : 0));
+  const rows = (): VectorSearchResult[] => [
+    { id: "memory:m0", text: "a memory about the harbour crane schedule", table: "memory" },
+    { id: "concept:c1", text: "a concept about tidal gauge calibration", table: "concept" },
+    { id: "concept:c2", text: "another concept, on ballast water logs", table: "concept" },
+  ].map((r, i) => ({ ...r, score: 0.95, timestamp: now, importance: 5, accessCount: 0, embedding: hot(i) }));
+  const vectorSearch = vi.fn(async () => rows());
+  const asked: string[][] = [];
+  const store = {
+    isAvailable: () => true,
+    getAllCoreMemory: async () => [],
+    vectorSearch,
+    tagBoostedConcepts: async () => [],
+    graphExpand: async () => [],
+    queryBatch: async () => [],
+    fetchAccessDeltas: async () => new Map(),
+    getUtilityCacheEntries: async () => new Map(),
+    getReflectionSessionIds: async () => new Set<string>(),
+    getPreviousSessionTurns: async () => [],
+    getDueMemories: async () => [],
+    bumpAccessCounts: async () => {},
+    queryFirst: async (q: string) => {
+      if (/FROM skill\s/.test(q)) return [{ id: "skill:s1", name: "berth-allocation", description: "how a berth is allocated to a vessel", steps: [], successCount: 1, failureCount: 0, score: 0.9, embedding: hot(3) }];
+      if (/FROM reflection\s/.test(q)) return [{ id: "reflection:r1", text: "check the tide table before the crane plan", category: "efficiency", severity: "minor", importance: 7, score: 0.9, embedding: hot(4) }];
+      return [];
+    },
+    notLiveAmong: async (ids: string[]) => { asked.push(ids); return notLive(ids); },
+  } as unknown as SurrealStore;
+  return { store, vectorSearch, asked };
+}
+const standInEmbeddings = (vec: number[]): EmbeddingService =>
+  ({ isAvailable: () => true, embed: async () => vec, embedBatch: async (xs: string[]) => xs.map(() => vec) }) as unknown as EmbeddingService;
+function assemblySession(id: string): SessionState {
+  const s = new SessionState(id, id);
+  // An intent for which skills are fetched as well.
+  s.currentConfig = { intent: "code-debug", skipRetrieval: false } as unknown as SessionState["currentConfig"];
+  // One turn of an earlier session: the context takes it under a made-up id.
+  s._cachedPrevTurns = [{ role: "user", text: "an earlier question about mooring lines", timestamp: "2026-01-01T00:00:00.000Z" }];
+  return s;
+}
+const prompt = (text: string) =>
+  [{ role: "user", content: [{ type: "text", text }] }] as unknown as Parameters<typeof graphTransformContext>[0]["messages"];
+
+describe("a context kept in memory between prompts", () => {
+  beforeEach(() => clearPrefetchCache());
+  const ask = (st: SurrealStore, session: SessionState) =>
+    graphTransformContext({ messages: prompt("what is planned at the docks"), session, store: st, embeddings: standInEmbeddings([1, 1, 1, 1, 1, 1]), contextWindow: 200_000 });
+
+  it("is used again while every row in it is still current, and every row in it is asked about", async () => {
+    const { store: st, vectorSearch, asked } = assemblyStore(async () => []);
+    const session = assemblySession("kept-current");
+    const first = await ask(st, session);
+    expect(first.stats.mode).toBe("graph");
+    expect(first.stats.prefetchHit).toBe(false);
+    expect(asked).toHaveLength(0); // nothing was kept yet
+    const second = await ask(st, session);
+    expect(second.stats.prefetchHit).toBe(true);
+    expect(vectorSearch).toHaveBeenCalledTimes(1);
+    expect(asked).toHaveLength(1);
+    expect([...asked[0]].filter((id) => !id.startsWith("guaranteed:")).sort()).toEqual(["concept:c1", "concept:c2", "memory:m0", "reflection:r1", "skill:s1"]);
+    for (const t of ["harbour crane schedule", "how a berth is allocated", "check the tide table"]) {
+      expect(JSON.stringify(first.messages), t).toContain(t);
+      expect(JSON.stringify(second.messages), t).toContain(t);
+    }
+  });
+
+  it("is dropped, and the context built again, when one of its rows is no longer current", async () => {
+    let gone: string[] = [];
+    const { store: st, vectorSearch } = assemblyStore(async () => gone);
+    const session = assemblySession("kept-stale");
+    await ask(st, session);
+    expect(getPrefetchStats().entries).toBe(1);
+    gone = ["memory:m0"];
+    const second = await ask(st, session);
+    expect(second.stats.prefetchHit).toBe(false);
+    expect(vectorSearch).toHaveBeenCalledTimes(2);
+    // The entry that held the row is gone; the one just built is kept.
+    expect(getPrefetchStats().entries).toBe(1);
+  });
+
+  it("is not used when the store cannot say, and is still there for a later prompt", async () => {
+    let fail = false;
+    const { store: st, vectorSearch } = assemblyStore(async () => { if (fail) throw new Error("no answer"); return []; });
+    const session = assemblySession("kept-unknown");
+    await ask(st, session);
+    fail = true;
+    const second = await ask(st, session);
+    expect(second.stats.prefetchHit).toBe(false);
+    expect(vectorSearch).toHaveBeenCalledTimes(2);
+    expect(getPrefetchStats().entries).toBe(2);
+    fail = false;
+    expect((await ask(st, session)).stats.prefetchHit).toBe(true);
+    expect(vectorSearch).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -157,15 +418,35 @@ afterAll(async () => {
   try { await store.dispose(); } catch { /* ok */ }
 }, 15_000);
 
-function itDb(name: string, fn: () => Promise<void>) {
-  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(); }, 30_000);
+function itDb(name: string, fn: () => Promise<void>, timeoutMs = 30_000) {
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(); }, timeoutMs);
 }
+/** A database of its own, for a test that must not see the rows of the others. */
+async function withOwnDatabase(fn: (st: SurrealStore) => Promise<void>): Promise<void> {
+  const db = `${TEST_DB}_${word()}`;
+  const st = new SurrealStore({
+    url: URL,
+    get httpUrl() { return URL.replace("ws://", "http://").replace("wss://", "https://").replace("/rpc", ""); },
+    user: USER, pass: PASS, ns: TEST_NS, db,
+  });
+  try {
+    await st.initialize();
+    await st.queryExec(await readFile(SCHEMA, "utf8"));
+    await fn(st);
+  } finally {
+    try { await st.queryExec(`REMOVE DATABASE ${db}`); } catch { /* ok */ }
+    try { await st.dispose(); } catch { /* ok */ }
+  }
+}
+/** A 1024-wide vector with a single 1: two of them are the same or at right angles. */
+const unit = (k: number): number[] => Array.from({ length: 1024 }, (_, i) => (i === k ? 1 : 0));
 /** A word no other row holds: letters only, so the analyzer keeps it whole. */
 const word = (): string => "zq" + Array.from({ length: 12 }, () => String.fromCharCode(97 + Math.floor(Math.random() * 26))).join("");
-async function make(table: string, data: Record<string, unknown>): Promise<string> {
-  const rows = await store!.queryFirst<{ id: unknown }>(`CREATE ${table} CONTENT $data RETURN id`, { data });
+async function makeIn(st: SurrealStore, table: string, data: Record<string, unknown>): Promise<string> {
+  const rows = await st.queryFirst<{ id: unknown }>(`CREATE ${table} CONTENT $data RETURN id`, { data });
   return String(rows[0].id);
 }
+const make = (table: string, data: Record<string, unknown>): Promise<string> => makeIn(store!, table, data);
 const ids = (rows: Array<{ id: unknown }>): string[] => rows.map((r) => String(r.id)).sort();
 const DEAD_MEMORIES: Array<[string, Record<string, unknown>]> = [
   ["superseded", { status: "superseded" }],
@@ -194,13 +475,21 @@ describe("what comes back from a database", () => {
     expect(ids(await store!.fulltextSearch(w, { skill: 8 }))).toEqual([active]);
   });
 
-  itDb("the causal walk returns the live neighbour, not a superseded or archived one in either direction, and nothing reached only through one", async () => {
+  itDb("the causal walk returns the live neighbour, not a superseded or archived one in either direction, and nothing reached only through one; at the second hop the same", async () => {
     const mem = (text: string, extra: Record<string, unknown> = {}) => make("memory", { text, category: "fact", embedding: VEC, ...extra });
     const seed = await mem("the seed");
     const live = await mem("a live cause");
     const superseded = await mem("a superseded support", { status: "superseded" });
     const archived = await mem("an archived contradiction", { status: "archived", archived_at: new Date() });
     const beyond = await mem("live, but only behind the superseded one");
+    const second = await mem("live, at the second hop");
+    const secondGone = await mem("superseded, at the second hop", { status: "superseded" });
+    const secondIn = await mem("live, at the second hop, against the edge");
+    const secondInGone = await mem("superseded, at the second hop, against the edge", { status: "superseded" });
+    await store!.queryExec(`RELATE ${live}->supports->${second}`);
+    await store!.queryExec(`RELATE ${live}->supports->${secondGone}`);
+    await store!.queryExec(`RELATE ${secondIn}->contradicts->${live}`);
+    await store!.queryExec(`RELATE ${secondInGone}->contradicts->${live}`);
     await store!.queryExec(`RELATE ${seed}->caused_by->${live}`);
     await store!.queryExec(`RELATE ${seed}->supports->${superseded}`);
     await store!.queryExec(`RELATE ${archived}->contradicts->${seed}`);
@@ -211,8 +500,33 @@ describe("what comes back from a database", () => {
     );
     expect(ids(raw)).toEqual([live, superseded, archived].sort());
     const hits = await queryCausalContext([seed], VEC, 2, 0.4, store!);
-    expect(ids(hits)).toEqual([live]);
+    expect(ids(hits)).toEqual([live, second, secondIn].sort());
     expect(ids(hits)).not.toContain(beyond);
+    expect(ids(hits)).not.toContain(secondGone);
+    expect(ids(hits)).not.toContain(secondInGone);
+    // One hop only: the second-hop row is not reached.
+    expect(ids(await queryCausalContext([seed], VEC, 1, 0.4, store!))).toEqual([live]);
+  });
+
+  itDb("the graph walk leaves a superseded concept out at the second hop as at the first", async () => {
+    const w = word();
+    const c = (text: string, extra: Record<string, unknown> = {}) => make("concept", { content: `${w} ${text}`, embedding: VEC, ...extra });
+    const seed = await c("the seed");
+    const first = await c("a neighbour that is current");
+    const firstGone = await c("a neighbour that was superseded", { superseded_at: new Date() });
+    const second = await c("current, at the second hop");
+    const secondGone = await c("superseded, at the second hop", { superseded_at: new Date() });
+    await store!.queryExec(`RELATE ${seed}->related_to->${first}`);
+    await store!.queryExec(`RELATE ${seed}->related_to->${firstGone}`);
+    await store!.queryExec(`RELATE ${first}->related_to->${second}`);
+    await store!.queryExec(`RELATE ${first}->related_to->${secondGone}`);
+    // Against the edge at the second hop: the concepts derived from the artifact the seed is derived from.
+    const source = await make("artifact", { path: `/tmp/${w}`, type: "file", description: `${w} what the seed is derived from`, embedding: VEC });
+    const sibling = await c("current, derived from the same artifact");
+    const siblingGone = await c("superseded, derived from the same artifact", { superseded_at: new Date() });
+    for (const from of [seed, sibling, siblingGone]) await store!.queryExec(`RELATE ${from}->derived_from->${source}`);
+    expect(ids(await store!.graphExpand([seed], VEC, 1))).toEqual([first, source].sort());
+    expect(ids(await store!.graphExpand([seed], VEC, 2))).toEqual([first, source, second, sibling].sort());
   });
 
   itDb("the latest handoff note is the newest one that is active: a newer note that was archived, superseded or resolved is passed over", async () => {
@@ -237,12 +551,211 @@ describe("what comes back from a database", () => {
     const seed = await make("concept", { content: `${w} the seed concept`, embedding: VEC });
     const live = await make("concept", { content: `${w} a neighbour that is current` });
     const dead = await make("concept", { content: `${w} a neighbour that was superseded`, superseded_at: new Date() });
+    const deadSeed = await make("concept", { content: `${w} as close as the seed, and superseded`, embedding: VEC, superseded_at: new Date() });
     await store!.queryExec(`RELATE ${seed}->related_to->${live}`);
     await store!.queryExec(`RELATE ${seed}->broader->${dead}`);
     const state = { store: store!, embeddings: { isAvailable: () => true, embed: async () => VEC } };
     const res = await handleWhatIsMissing(state as unknown as GlobalPluginState, {} as SessionState, { context: `what is known about ${w}` });
     const out = JSON.parse(res.content[0].text) as { seeds: Array<{ id: string }>; gaps: Array<{ id: string }> };
     expect(out.seeds.map((s) => s.id)).toContain(seed);
+    expect(out.seeds.map((s) => s.id)).not.toContain(deadSeed);
     expect(out.gaps.map((g) => g.id)).toEqual([live]);
+  });
+
+  itDb("the check of rows kept in memory reports the rows that are no longer current, in every table that can mark one, and those that are not there", async () => {
+    const w = word();
+    const current: string[] = [];
+    const gone: string[] = [];
+    current.push(await make("memory", { text: `${w} current`, category: "fact" }));
+    const noStatus = await make("memory", { text: `${w} without a status`, category: "fact" });
+    await store!.queryExec(`UPDATE ${noStatus} SET status = NONE`);
+    current.push(noStatus);
+    for (const [label, extra] of DEAD_MEMORIES) gone.push(await make("memory", { text: `${w} ${label}`, category: "fact", ...extra }));
+    current.push(await make("concept", { content: `${w} current` }));
+    gone.push(await make("concept", { content: `${w} superseded`, superseded_at: new Date() }));
+    current.push(await make("turn", { session_id: w, role: "user", text: `${w} current` }));
+    gone.push(await make("turn", { session_id: w, role: "user", text: `${w} pruned`, pruned_at: new Date() }));
+    current.push(await make("skill", { name: `${w}-a`, description: `${w} current`, body: "the steps of the current procedure" }));
+    gone.push(await make("skill", { name: `${w}-b`, description: `${w} retired`, body: "the steps of the retired procedure", active: false }));
+    current.push(await make("reflection", { session_id: w, text: `${w} current` }));
+    gone.push(await make("reflection", { session_id: w, text: `${w} retired`, active: false }));
+    current.push(await make("identity_chunk", { agent_id: w, source: "test", chunk_index: 0, text: `${w} current` }));
+    gone.push(await make("identity_chunk", { agent_id: w, source: "test", chunk_index: 1, text: `${w} retired`, active: false }));
+    // A table with nothing that marks a row: the row only has to be there.
+    current.push(await make("artifact", { path: `/tmp/${w}`, type: "file", description: `${w} an artifact` }));
+    gone.push("memory:neverexisted", "artifact:neverexisted");
+    expect(await store!.queryFirst(`SELECT id FROM memory WHERE string::contains(text, $w)`, { w })).toHaveLength(5);
+    const reported = await store!.notLiveAmong([...current, ...gone, "guaranteed:2026-01-01T00:00:00.000Z"]);
+    expect([...reported].sort()).toEqual([...gone].sort());
+    expect(await store!.notLiveAmong(current)).toEqual([]);
+  });
+
+  itDb("a memory superseded or forgotten between two prompts is not served from the context that was kept", async () => {
+    await withOwnDatabase(async (st) => {
+      clearPrefetchCache();
+      const mem = (text: string) => makeIn(st, "memory", { text, category: "fact", importance: 7, embedding: VEC });
+      await mem("quillfeather a note that stays");
+      const superseded = await mem("quillfeather a note that will be superseded");
+      const forgotten = await mem("quillfeather a note that will be forgotten");
+      // No word of the skill is in any prompt below: it is in the context as a skill, found by its
+      // embedding, and not also as a row of the keyword search.
+      const skill = await makeIn(st, "skill", { name: "berth-allocation", description: "berth allocation steps, retired afterwards", body: "moor, then unload", steps: [], embedding: VEC });
+      const reflection = await makeIn(st, "reflection", { session_id: "earlier", text: "a quillfeather lesson that will be retired", embedding: VEC });
+      const session = assemblySession(`live-${word()}`);
+      const ask = async (q: string) => {
+        const r = await graphTransformContext({ messages: prompt(q), session, store: st, embeddings: standInEmbeddings(VEC), contextWindow: 200_000 });
+        return { text: JSON.stringify(r.messages), kept: r.stats.prefetchHit };
+      };
+      let r = await ask("what do we know about quillfeather");
+      expect(r.kept).toBe(false);
+      for (const t of ["note that stays", "will be superseded", "will be forgotten", "mooring lines", "berth allocation steps", "lesson that will be retired"]) expect(r.text, t).toContain(t);
+      // Nothing changed: the context that was kept is used, made-up id of the earlier turn and all.
+      r = await ask("tell me about quillfeather again");
+      expect(r.kept).toBe(true);
+      for (const t of ["note that stays", "will be superseded", "will be forgotten"]) expect(r.text, t).toContain(t);
+      await st.queryExec(`UPDATE ${superseded} SET status = 'superseded', resolved_at = time::now()`);
+      r = await ask("and quillfeather once more");
+      expect(r.kept).toBe(false);
+      expect(r.text).not.toContain("will be superseded");
+      for (const t of ["note that stays", "will be forgotten"]) expect(r.text, t).toContain(t);
+      // The context built after the change is kept in its turn.
+      r = await ask("quillfeather, a fourth time");
+      expect(r.kept).toBe(true);
+      expect(r.text).not.toContain("will be superseded");
+      // Forgotten, as scripts/forget.mjs does it, from outside this process.
+      await st.queryExec(`UPDATE ${forgotten} SET status = 'archived', archived_at = time::now(), archive_reason = 'forget:test'`);
+      r = await ask("quillfeather, a fifth time");
+      expect(r.kept).toBe(false);
+      expect(r.text).not.toContain("will be forgotten");
+      expect(r.text).not.toContain("will be superseded");
+      expect(r.text).toContain("note that stays");
+      // A skill and a reflection of the kept context, each retired in its turn.
+      for (const t of ["berth allocation steps", "lesson that will be retired"]) expect(r.text, t).toContain(t);
+      await st.queryExec(`UPDATE ${skill} SET active = false`);
+      r = await ask("quillfeather, a sixth time");
+      expect(r.kept).toBe(false);
+      expect(r.text).not.toContain("berth allocation steps");
+      expect(r.text).toContain("lesson that will be retired");
+      await st.queryExec(`UPDATE ${reflection} SET active = false`);
+      r = await ask("quillfeather, a seventh time");
+      expect(r.kept).toBe(false);
+      expect(r.text).not.toContain("lesson that will be retired");
+      r = await ask("quillfeather, an eighth time");
+      expect(r.kept).toBe(true);
+      expect(r.text).toContain("note that stays");
+      clearPrefetchCache();
+    });
+  }, 90_000);
+
+  itDb("consolidation keeps a current memory whose duplicate was forgotten, and leaves two similar handoff notes as they are", async () => {
+    await withOwnDatabase(async (st) => {
+      const mem = (data: Record<string, unknown>) => makeIn(st, "memory", data);
+      const row = async (id: string) =>
+        (await st.queryFirst<{ status?: string; archive_reason?: string; superseded_by?: unknown; n?: number }>(
+          `SELECT status, archive_reason, superseded_by, array::len(embedding ?? []) AS n FROM ${id}`,
+        ))[0];
+      // Control: of two current duplicates one is archived. Consolidation ran, and merges.
+      const c1 = await mem({ text: "control one", category: "fact", importance: 9, embedding: unit(1), created_at: new Date("2020-01-01") });
+      const c2 = await mem({ text: "control two", category: "fact", importance: 5, embedding: unit(1), created_at: new Date("2020-01-02") });
+      // A forgotten memory that outranks its current duplicate, and is older: the pass starts from it.
+      const forgotten = await mem({ text: "forgotten", category: "fact", importance: 9, embedding: unit(2), status: "archived", archived_at: new Date(), archive_reason: "forget:test", created_at: new Date("2020-02-01") });
+      const current = await mem({ text: "its current duplicate", category: "fact", importance: 5, embedding: unit(2), created_at: new Date("2020-02-02") });
+      // Two handoff notes of one project that say nearly the same.
+      const pid = `project:${word()}`;
+      const older = await mem({ text: "handoff, the older note", category: "handoff", importance: 8, embedding: unit(3), project_id: pid, created_at: new Date("2020-03-01") });
+      const newer = await mem({ text: "handoff, the newer note", category: "handoff", importance: 8, embedding: unit(3), project_id: pid, created_at: new Date("2020-03-02") });
+      // Second pass (rows without an embedding). Control: a current one archives its current duplicate.
+      const p2 = await mem({ text: "second pass, current, no embedding", category: "preference", importance: 9 });
+      const p2twin = await mem({ text: "second pass, its duplicate", category: "preference", importance: 5, embedding: unit(4) });
+      // A forgotten one without an embedding that outranks a current duplicate.
+      const p2forgotten = await mem({ text: "second pass, forgotten, no embedding", category: "decision", importance: 9, status: "archived", archived_at: new Date(), archive_reason: "forget:test" });
+      const p2current = await mem({ text: "second pass, its current duplicate", category: "decision", importance: 5, embedding: unit(5) });
+      // A handoff note without an embedding next to a similar one that has it.
+      const p2note = await mem({ text: "second pass, a handoff note, no embedding", category: "handoff", importance: 9, project_id: pid, created_at: new Date("2020-03-03") });
+      for (let i = 0; i < 4; i++) await mem({ text: `filler ${i}`, category: "general", embedding: unit(100 + i) });
+
+      const merged = await st.consolidateMemories(async (text) =>
+        text.startsWith("second pass, current") ? unit(4) : text.startsWith("second pass, forgotten") ? unit(5) : text.includes("handoff note") ? unit(3) : unit(900));
+
+      // The two controls, and nothing else.
+      expect(merged).toBe(2);
+      expect((await row(c1)).status).toBe("active");
+      expect(await row(c2)).toMatchObject({ status: "archived", archive_reason: "dedup_consolidate_pass1" });
+      expect((await row(p2)).status).toBe("active");
+      expect(await row(p2twin)).toMatchObject({ status: "archived", archive_reason: "dedup_consolidate_pass2" });
+      // The current duplicate of a forgotten memory is still current, in both passes.
+      expect((await row(current)).status).toBe("active");
+      expect(await row(forgotten)).toMatchObject({ status: "archived", archive_reason: "forget:test" });
+      expect((await row(p2current)).status).toBe("active");
+      // The forgotten row got its embedding all the same.
+      expect((await row(p2forgotten)).n).toBe(1024);
+      // No handoff note was archived, and the newest one is the one shown.
+      for (const id of [older, newer, p2note]) expect((await row(id)).status, id).toBe("active");
+      expect((await row(p2note)).n).toBe(1024);
+      expect((await st.getLatestHandoff(pid))?.text).toBe("second pass, a handoff note, no embedding");
+    });
+  }, 90_000);
+
+  itDb("cluster_scan groups two results by the current concepts they share, and not by superseded ones", async () => {
+    await withOwnDatabase(async (st) => {
+      const mem = (text: string) => makeIn(st, "memory", { text, category: "fact", embedding: VEC });
+      const concept = (content: string, extra: Record<string, unknown> = {}) => makeIn(st, "concept", { content, ...extra });
+      const alpha = [await mem("alpha one"), await mem("alpha two")];
+      const beta = [await mem("beta one"), await mem("beta two")];
+      const live = [await concept("a current concept"), await concept("another current concept")];
+      const gone = [await concept("a superseded concept", { superseded_at: new Date() }), await concept("another superseded concept", { superseded_at: new Date() })];
+      for (const m of alpha) for (const c of live) await st.queryExec(`RELATE ${m}->about_concept->${c}`);
+      for (const m of beta) for (const c of gone) await st.queryExec(`RELATE ${m}->about_concept->${c}`);
+      const state = { store: st, embeddings: { isAvailable: () => true, embed: async () => VEC } };
+      const res = await handleClusterScan(state as unknown as GlobalPluginState, { sessionId: "s" } as SessionState, { query: "anything" });
+      const out = JSON.parse(res.content[0].text) as { clusters: Array<{ label: string; concept_anchors: string[]; members: Array<{ preview: string }> }> };
+      const of = (text: string) => out.clusters.find((c) => c.members.some((m) => m.preview === text));
+      expect(of("alpha one")).toBeDefined();
+      expect(of("alpha one")).toBe(of("alpha two"));
+      expect(of("alpha one")!.label).toBe("2 items sharing 2 concepts");
+      expect([...of("alpha one")!.concept_anchors].sort()).toEqual([...live].sort());
+      // The two that share only superseded concepts are not grouped.
+      expect(of("beta one")!.label).toBe("2 ungrouped");
+      expect(of("beta two")!.label).toBe("2 ungrouped");
+      const anchors = out.clusters.flatMap((c) => c.concept_anchors);
+      for (const g of gone) expect(anchors).not.toContain(g);
+    });
+  }, 90_000);
+
+  itDb("cluster_scan's neighbours of a result leave a superseded concept out on each of the six edges it follows", async () => {
+    const w = word();
+    const concept = (label: string, extra: Record<string, unknown> = {}) => make("concept", { content: `${w} ${label}`, ...extra });
+    // One result of the kind each edge starts from.
+    const sources: Array<[edge: string, from: string]> = [
+      ["mentions", await make("turn", { session_id: w, role: "user", text: `${w} a turn` })],
+      ["about_concept", await make("memory", { text: `${w} a memory`, category: "fact" })],
+      ["artifact_mentions", await make("artifact", { path: `/tmp/${w}-n`, type: "file", description: `${w} an artifact` })],
+      ["broader", await concept("a concept with a broader one")],
+      ["narrower", await concept("a concept with a narrower one")],
+      ["related_to", await concept("a concept with a related one")],
+    ];
+    const expected: Record<string, string[]> = {};
+    for (const [edge, from] of sources) {
+      const live = await concept(`current, by ${edge}`);
+      const gone = await concept(`superseded, by ${edge}`, { superseded_at: new Date() });
+      await store!.queryExec(`RELATE ${from}->${edge}->${live}`);
+      await store!.queryExec(`RELATE ${from}->${edge}->${gone}`);
+      expect(await store!.queryFirst(`SELECT id FROM ${edge} WHERE in = ${from}`), edge).toHaveLength(2);
+      expected[from] = [live];
+    }
+    // A result whose only neighbour is superseded has none.
+    const lone = await make("memory", { text: `${w} a memory with a superseded concept only`, category: "fact" });
+    await store!.queryExec(`RELATE ${lone}->about_concept->${await concept("superseded, the only one", { superseded_at: new Date() })}`);
+    const got = await fetchNeighborConcepts({ store: store! } as unknown as GlobalPluginState, [...sources.map(([, from]) => from), lone]);
+    expect(Object.fromEntries(got)).toEqual(expected);
+  });
+
+  itDb("soul_generate is not given a reflection that is no longer active", async () => {
+    const w = word();
+    await make("reflection", { session_id: w, text: `${w} a reflection that is current` });
+    await make("reflection", { session_id: w, text: `${w} a reflection that was retired`, active: false });
+    expect(await store!.queryFirst(`SELECT id FROM reflection WHERE string::contains(text, $w)`, { w })).toHaveLength(2);
+    const [reflections] = await readSoulGenerateInputs(store!);
+    expect(reflections.map((r) => r.text).filter((t) => t.includes(w))).toEqual([`${w} a reflection that is current`]);
   });
 });

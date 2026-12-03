@@ -34,7 +34,13 @@ interface Cluster {
   members: ResultItem[];
 }
 
-async function fetchNeighborConcepts(
+/** A concept at the end of an edge, if it is not superseded. Until 0.9.4 a
+ *  superseded concept counted as ground two results share, and could be named
+ *  as an anchor of their cluster. */
+const LIVE_CONCEPT = "(concept WHERE superseded_at IS NONE)";
+
+/** The concepts each result has an edge to. Exported for its test. */
+export async function fetchNeighborConcepts(
   state: GlobalPluginState,
   resultIds: string[],
 ): Promise<Map<string, string[]>> {
@@ -70,12 +76,12 @@ async function fetchNeighborConcepts(
     try {
       const rows = await state.store.queryFirst<{ neighbors: string[] }>(
         `SELECT array::distinct(array::flatten([
-           ->mentions->concept,
-           ->about_concept->concept,
-           ->artifact_mentions->concept,
-           ->broader->concept,
-           ->narrower->concept,
-           ->related_to->concept
+           ->mentions->${LIVE_CONCEPT},
+           ->about_concept->${LIVE_CONCEPT},
+           ->artifact_mentions->${LIVE_CONCEPT},
+           ->broader->${LIVE_CONCEPT},
+           ->narrower->${LIVE_CONCEPT},
+           ->related_to->${LIVE_CONCEPT}
          ])) AS neighbors FROM ${rid}`,
       ).catch(() => []);
       const nbrs = Array.isArray(rows[0]?.neighbors)

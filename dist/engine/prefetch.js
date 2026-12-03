@@ -188,12 +188,20 @@ export function getCachedContext(queryVec, sessionId, projectId) {
         // delta into the SAME objects, compounding accessCount quadratically
         // within the TTL and skewing WMR + ACAN features.
         return {
+            key: bestKey,
             results: bestMatch.results.map(r => ({ ...r })),
             skills: bestMatch.skills,
             reflections: bestMatch.reflections,
         };
     }
     return null;
+}
+/** Remove one entry: a row in it is no longer current (graph-context.ts,
+ *  cachedContextStillCurrent). Without this the entry would be found again by
+ *  every similar prompt until it expires, and be checked and refused each
+ *  time. */
+export function dropCachedContext(key) {
+    warmCache.delete(key);
 }
 export function setCachedContext(queryVec, results, skills, reflections, sessionId, projectId) {
     evictStale();

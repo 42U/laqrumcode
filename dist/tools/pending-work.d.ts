@@ -140,6 +140,24 @@ export declare function handleCommitWorkResults(state: GlobalPluginState, sessio
         text: string;
     }>;
 }>;
+/** What soul_generate is given to write from: the newest reflections, causal
+ *  chains and monologue traces. Only reflections that are still active, as in
+ *  soul_evolve and in retrieveReflections(): until 0.9.4 this read had no such
+ *  condition, and a reflection that had been deactivated was handed over as
+ *  material for the self-description. Exported for its test. */
+export declare function readSoulGenerateInputs(store: Pick<SurrealStore, "queryFirst">): Promise<[
+    Array<{
+        text: string;
+        category: string;
+    }>,
+    Array<{
+        description: string;
+        chain_type: string;
+    }>,
+    Array<{
+        content: string;
+    }>
+]>;
 export declare function isJunkExtractionText(s: unknown): boolean;
 export declare function handleCreateKnowledgeGems(state: GlobalPluginState, session: SessionState, args: Record<string, unknown>): Promise<{
     content: Array<{

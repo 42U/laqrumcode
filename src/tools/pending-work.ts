@@ -1342,11 +1342,7 @@ async function buildWorkPayload(
         await markTerminal(state, item.id, item.session_id, item.work_type, "completed");
         return { work_id: item.id, work_type: "soul_generate", empty: true, message: "Not ready for graduation yet. Already marked complete." };
       }
-      const [reflections, causalChains, monologues] = await Promise.all([
-        store.queryFirst<{ text: string; category: string }>(`SELECT text, category FROM reflection ORDER BY created_at DESC LIMIT 15`).catch(() => []),
-        store.queryFirst<{ description: string; chain_type: string }>(`SELECT description, chain_type FROM causal_chain ORDER BY created_at DESC LIMIT 10`).catch(() => []),
-        store.queryFirst<{ content: string }>(`SELECT content FROM monologue ORDER BY timestamp DESC LIMIT 10`).catch(() => []),
-      ]);
+      const [reflections, causalChains, monologues] = await readSoulGenerateInputs(store);
       const quality = await getQualitySignals(store);
       const data = {
         reflections: (reflections as any[]).map(r => `[${r.category}] ${capSoulInput(r.text)}`),
@@ -1911,6 +1907,23 @@ function computeCurationScore(transcript: string, turnToolNames: string[] = []):
   if (recallInText || recallInTools) score += 0.3;
   if (saveInText || saveInTools) score += 0.3;
   return Math.min(1, score);
+}
+
+/** What soul_generate is given to write from: the newest reflections, causal
+ *  chains and monologue traces. Only reflections that are still active, as in
+ *  soul_evolve and in retrieveReflections(): until 0.9.4 this read had no such
+ *  condition, and a reflection that had been deactivated was handed over as
+ *  material for the self-description. Exported for its test. */
+export async function readSoulGenerateInputs(store: Pick<SurrealStore, "queryFirst">): Promise<[
+  Array<{ text: string; category: string }>,
+  Array<{ description: string; chain_type: string }>,
+  Array<{ content: string }>,
+]> {
+  return Promise.all([
+    store.queryFirst<{ text: string; category: string }>(`SELECT text, category FROM reflection WHERE (active = true OR active IS NONE) ORDER BY created_at DESC LIMIT 15`).catch(() => []),
+    store.queryFirst<{ description: string; chain_type: string }>(`SELECT description, chain_type FROM causal_chain ORDER BY created_at DESC LIMIT 10`).catch(() => []),
+    store.queryFirst<{ content: string }>(`SELECT content FROM monologue ORDER BY timestamp DESC LIMIT 10`).catch(() => []),
+  ]);
 }
 
 /** Store the extractor's handoff note as a project-scoped `handoff` memory.

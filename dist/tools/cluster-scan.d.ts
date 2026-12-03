@@ -15,6 +15,8 @@
  * re-shapes the output.
  */
 import type { GlobalPluginState, SessionState } from "../engine/state.js";
+/** The concepts each result has an edge to. Exported for its test. */
+export declare function fetchNeighborConcepts(state: GlobalPluginState, resultIds: string[]): Promise<Map<string, string[]>>;
 export declare function handleClusterScan(state: GlobalPluginState, session: SessionState, args: Record<string, unknown>): Promise<{
     content: Array<{
         type: "text";

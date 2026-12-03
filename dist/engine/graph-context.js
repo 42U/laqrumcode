@@ -8,7 +8,7 @@ import { getPendingDirectives, clearPendingDirectives, getSessionContinuity, get
 import { queryCausalContext } from "./causal.js";
 import { findRelevantSkills, formatSkillContext } from "./skills.js";
 import { retrieveReflections, formatReflectionContext } from "./reflection.js";
-import { getCachedContext, setCachedContext, recordPrefetchHit, recordPrefetchMiss } from "./prefetch.js";
+import { getCachedContext, setCachedContext, dropCachedContext, recordPrefetchHit, recordPrefetchMiss } from "./prefetch.js";
 import { stageRetrieval, stageSkills, getHistoricalUtilityBatch, getLastTurnGroundingTrace } from "./retrieval-quality.js";
 import { isACANActive, scoreWithACAN } from "./acan.js";
 import { swallow } from "./errors.js";
@@ -679,6 +679,33 @@ function acanAuxVector(r, neighborIds, utilityMap, reflectedSessions) {
         utilityMap.get(r.id) ?? 0,
         r.sessionId ? (reflectedSessions.has(r.sessionId) ? 1.0 : 0) : 0,
     ];
+}
+/** Whether a context kept in the prefetch cache may be used again: every row,
+ *  skill and reflection in it is still current in the database
+ *  (SurrealStore.notLiveAmong). The cache keeps a context for five minutes and
+ *  hands it to a later prompt that is close enough to the one it was built
+ *  for. Until 0.9.4 it did so without looking: a memory that had been
+ *  superseded, resolved or forgotten in the meantime, by this process or by
+ *  another one, was put in front of the model again. An entry with a row that
+ *  is no longer current is dropped. If the store cannot say, the entry stays
+ *  and is not used for this prompt. Either way the context is then built
+ *  again from the database. */
+async function cachedContextStillCurrent(store, cached) {
+    try {
+        const gone = await store.notLiveAmong([
+            ...cached.results.map((r) => String(r.id)),
+            ...cached.skills.map((s) => String(s.id)),
+            ...cached.reflections.map((r) => String(r.id)),
+        ]);
+        if (gone.length === 0)
+            return true;
+        dropCachedContext(cached.key);
+        return false;
+    }
+    catch (e) {
+        swallow.warn("graph-context:cachedContextStillCurrent", e);
+        return false;
+    }
 }
 /** 0.7.121: fold un-synced access_stats deltas into candidates' accessCount
  *  before WMR scoring. Rows carry week-stale counts since bumps moved to the
@@ -1942,7 +1969,9 @@ rerankDeadlineAt) {
         // Prefetch cache check — scope to (sessionId, projectId) so session B
         // never receives session A's project-filtered hits.
         const cached = getCachedContext(queryVec, session.sessionId, session.projectId || undefined);
-        if (cached && cached.results.length > 0) {
+        // Used only while every row in it is still current; otherwise the context
+        // is built again below (cachedContextStillCurrent).
+        if (cached && cached.results.length > 0 && await cachedContextStillCurrent(store, cached)) {
             recordPrefetchHit();
             const suppressed = getSuppressedNodeIds(session);
             const filteredCached = cached.results.filter(r => !suppressed.has(r.id));

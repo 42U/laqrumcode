@@ -169,10 +169,20 @@ export declare const STORE_CLOSED_NOT_CONNECTED = "SurrealDB store is closed: no
 /** WHERE clause for a row reached by walking an edge, whatever its table. It
  *  leaves out a row that is marked as no longer current: a superseded
  *  concept, a memory that is superseded, resolved or archived, a pruned turn,
- *  a skill or reflection that is not active. A table that does not have one
- *  of these fields reads NONE for it and passes. The edge walks that feed
- *  retrieval use it: graphExpand() here and the causal walk (causal.ts). */
+ *  a skill or reflection that is not active. A table that has none of these
+ *  fields reads NONE for each and passes. A table that has a `status` of its
+ *  own passes only while that status is 'active': a task (created with
+ *  'in_progress') and a subagent (running, completed or error) reached by an
+ *  edge are left out, and graphExpand() has left them out since 0.8.0. The
+ *  edge walks that feed retrieval use it: graphExpand() here and the causal
+ *  walk (causal.ts), whose edges run from memory to memory. */
 export declare const LIVE_NODE_WHERE = "WHERE superseded_at IS NONE AND pruned_at IS NONE AND archived_at IS NONE AND (active = true OR active IS NONE) AND (status IS NONE OR status = 'active')";
+/** The condition a row of a table meets while it is current, table by table:
+ *  the one vectorSearch() and the other retrieval arms read that table with.
+ *  A table that is not listed has no way to mark a row as no longer current.
+ *  notLiveAmong() checks with it the rows a context kept in memory was built
+ *  from. */
+export declare const LIVE_ROW_CONDITION: ReadonlyMap<string, string>;
 /** Errors worth one reconnect+retry (0.7.118 widened from connection-drop
  *  only). A query ended because its client was replaced is one more
  *  (CONNECTION_REPLACED). Three production-observed classes on 2026-06-10:
@@ -643,6 +653,19 @@ export declare class SurrealStore {
      *  rows without a project, and (for knowledge tables) scope='global' rows.
      *  Omit for the legacy cross-project search. Skills stay global. */
     projectId?: string): Promise<VectorSearchResult[]>;
+    /**
+     * Which of these rows are no longer current: marked so (LIVE_ROW_CONDITION,
+     * by table), or no longer there. For a context that is kept in memory and
+     * used again later (the prefetch cache): its rows were current when it was
+     * built, and may have been superseded, resolved, forgotten, deactivated,
+     * pruned or deleted since, by this process or by another one.
+     *
+     * An id that is not a plain record id is not looked up and is not reported:
+     * the recent turns a context takes from the previous session carry a made-up
+     * one. One round trip, a statement per table. Throws what the query throws:
+     * the caller decides what a context that could not be checked is worth.
+     */
+    notLiveAmong(ids: Array<string | unknown>): Promise<string[]>;
     graphExpand(nodeIds: string[], queryVec: number[], hops?: number): Promise<VectorSearchResult[]>;
     /** 0.7.121 — counter side-table. The old per-retrieval
      *  `UPDATE <row> SET access_count += 1` rewrote the ENTIRE row (embedding
@@ -715,9 +738,12 @@ export declare class SurrealStore {
      *  handed repo A's note to whichever repo started next. Legacy notes without
      *  a project_id are therefore never shown again (not deleted).
      *
-     *  Only a note that is still active is shown, as everywhere else memories
-     *  are read for context: one that was archived (forget), superseded or
-     *  resolved is passed over for the newest note that is active. */
+     *  Only a note that is still active is shown: one that was archived
+     *  (forgotten), superseded or resolved is passed over for the newest note
+     *  that is active. Memory consolidation leaves handoff notes alone (see
+     *  consolidateMemories), so the newest note is not archived as a duplicate
+     *  of an older one. A note that an earlier version archived that way is
+     *  passed over like any other archived note. */
     getLatestHandoff(projectId?: string): Promise<{
         text: string;
         created_at: string;

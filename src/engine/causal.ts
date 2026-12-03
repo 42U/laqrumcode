@@ -148,7 +148,7 @@ export async function linkCausalEdges(
 
 /**
  * Given seed memory IDs from vector search, traverse causal edges
- * (caused_by, supports, contradicts) up to `hops` deep.
+ * (caused_by, supports, contradicts, describes) up to `hops` deep.
  * Computes cosine similarity server-side so results compete fairly in scoring.
  *
  * A row that is no longer current (LIVE_NODE_WHERE: a memory that is
