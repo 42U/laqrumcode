@@ -743,7 +743,9 @@ export declare class SurrealStore {
      *  that is active. Memory consolidation leaves handoff notes alone (see
      *  consolidateMemories), so the newest note is not archived as a duplicate
      *  of an older one. A note that an earlier version archived that way is
-     *  passed over like any other archived note. */
+     *  passed over like any other archived note. A note written again in the
+     *  words of an older one is a new row (see createMemory), so the newest row
+     *  is the note written last. */
     getLatestHandoff(projectId?: string): Promise<{
         text: string;
         created_at: string;

@@ -797,7 +797,10 @@ function acanAuxVector(
 async function cachedContextStillCurrent(store: SurrealStore, cached: CachedContext): Promise<boolean> {
   try {
     const gone = await store.notLiveAmong([
-      ...cached.results.map((r) => String(r.id)),
+      // Not the made-up ids of ensureRecentTurns(): no row has one. One that
+      // happened to read like a record id would be looked for in a table that
+      // does not exist, which the database refuses, and the whole check with it.
+      ...cached.results.map((r) => String(r.id)).filter((id) => !id.startsWith(GUARANTEED_ID_PREFIX)),
       ...cached.skills.map((s) => String(s.id)),
       ...cached.reflections.map((r) => String(r.id)),
     ]);
@@ -1407,6 +1410,10 @@ export async function buildSelfKnowledgeSection(
 
 // ── Guaranteed recent turns from previous sessions ─────────────────────────────
 
+/** What the id of such a turn starts with in a context. The id is made up
+ *  (the prefix and the turn's timestamp): no row has it. */
+const GUARANTEED_ID_PREFIX = "guaranteed:";
+
 async function ensureRecentTurns(
   contextNodes: ScoredResult[],
   session: SessionState,
@@ -1426,7 +1433,7 @@ async function ensureRecentTurns(
     const guaranteed: ScoredResult[] = recentTurns
       .filter(t => !existingTexts.has((t.text ?? "").slice(0, 100)))
       .map(t => ({
-        id: `guaranteed:${t.timestamp}`,
+        id: `${GUARANTEED_ID_PREFIX}${t.timestamp}`,
         // The speaker travels as a field; the "[past_<role>]" label is added
         // at render time (renderRecalledText) after the stored text has been
         // neutralized, so text inside a turn cannot forge a label.

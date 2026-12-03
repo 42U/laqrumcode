@@ -37,11 +37,14 @@ const surrealSrc = readFileSync(new URL("../src/engine/surreal.ts", import.meta.
 const commitSrc = readFileSync(new URL("../src/engine/commit.ts", import.meta.url), "utf8");
 const schemaSrc = readFileSync(new URL("../src/engine/schema.surql", import.meta.url), "utf8");
 
-/** Slice out a named async function body (generous window; these are small). */
+/** Slice out a named async function body (generous window; these are small).
+ *  A method of the store is read to where the next method begins instead:
+ *  createMemory writes its row past character 4000 since 0.9.4. */
 function fnBody(s: string, decl: string): string {
   const start = s.indexOf(decl);
   expect(start, `${decl} not found`).toBeGreaterThan(-1);
-  return s.slice(start, start + 4000);
+  const nextMethod = decl.startsWith("async function") ? -1 : s.indexOf("\n  async ", start + 10);
+  return s.slice(start, nextMethod > -1 ? nextMethod : start + 4000);
 }
 
 describe("K51: memory backfill heals with the persisted embed target, not full text", () => {

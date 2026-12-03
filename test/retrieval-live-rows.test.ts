@@ -22,6 +22,14 @@
  *   - cluster_scan counted superseded concepts as neighbours two results share;
  *   - soul_generate was handed reflections that were no longer active.
  *
+ * And the review of that follow-up:
+ *
+ *   - the made-up ids a context carries for the turns of an earlier session
+ *     are not asked about;
+ *   - a handoff note written again in the words of an older one was not
+ *     written (the older row was handed back), so it did not become the
+ *     latest note.
+ *
  * The first two blocks need no database: they read the statements that are
  * sent, and run the context assembly on a stand-in store. The third runs
  * against a real SurrealDB (skipped when none is reachable).
@@ -173,6 +181,51 @@ describe("what is asked of the database", () => {
     expect(sent.sql).toEqual([
       `SELECT text, created_at FROM memory WHERE category = "handoff" AND project_id = $pid AND ${MEMORY_LIVE} ORDER BY created_at DESC LIMIT 1`,
     ]);
+  });
+
+  /** A store that is not connected: its reads answer with `newest`, and what it is asked is recorded. */
+  function writing(newest: Record<string, unknown>[]) {
+    const { store } = offline();
+    const sent: { sql: string; binds?: Record<string, unknown> }[] = [];
+    const flat = (sql: string) => sql.replace(/\s+/g, " ").trim();
+    const s = store as unknown as {
+      queryFirst: (sql: string, binds?: Record<string, unknown>) => Promise<unknown[]>;
+      queryExec: (sql: string, binds?: Record<string, unknown>) => Promise<void>;
+      bumpAccessCounts: (ids: string[]) => Promise<void>;
+    };
+    s.queryFirst = async (sql, binds) => { sent.push({ sql: flat(sql), binds }); return flat(sql).startsWith("CREATE memory ") ? [{ id: "memory:written" }] : newest; };
+    s.queryExec = async (sql, binds) => { sent.push({ sql: flat(sql), binds }); };
+    s.bumpAccessCounts = async () => {};
+    return { store, sent };
+  }
+  const NEWEST_NOTE = `SELECT id, importance, text, created_at FROM memory WHERE category = "handoff" AND project_id = $pid AND ${MEMORY_LIVE} ORDER BY created_at DESC LIMIT 1`;
+  const handoff = (store: SurrealStore, text: string, project?: string) => store.createMemory(text, null, 8, "handoff", "s1", project);
+
+  it("a handoff note is compared with the one row the handoff read takes, and written as a new row unless that row says the same", async () => {
+    for (const newest of [[], [{ id: "memory:m1", importance: 8, text: "Stopped at step B" }], [{ id: "memory:m1", importance: 8 }], [{ id: "memory:m1", importance: 8, text: 7 }]]) {
+      const { store, sent } = writing(newest);
+      expect(await handoff(store, "Stopped at step A", "project:p1"), JSON.stringify(newest)).toBe("memory:written");
+      // One read, the handoff read's own row, and the write. No search for the same words among older notes or unscoped ones.
+      expect(sent.map((x) => x.sql)).toEqual([NEWEST_NOTE, "CREATE memory CONTENT $record RETURN id"]);
+      expect(sent[0].binds).toEqual({ pid: "project:p1" });
+    }
+  });
+
+  it("a handoff note in the words of the row the handoff read takes, whatever their case, is that row again", async () => {
+    const { store, sent } = writing([{ id: "memory:m1", importance: 8, text: "stopped at STEP a" }]);
+    expect(await handoff(store, "Stopped at step A", "project:p1")).toBe("memory:m1");
+    expect(sent.map((x) => x.sql)).toEqual([NEWEST_NOTE, "UPDATE memory:m1 SET importance = $imp WHERE importance IS NONE OR importance < $imp"]);
+  });
+
+  it("only a project's handoff note is compared that way: any other memory, and a note without a project, by its words as before", async () => {
+    const byWords = (scope: string) => `SELECT id, importance FROM memory WHERE string::lowercase(text) = string::lowercase($text) AND category = $cat AND ${MEMORY_LIVE} AND ${scope} LIMIT 1`;
+    const ofProject = byWords("<string>project_id = $pid"), unscoped = byWords("(project_id IS NONE OR project_id IS NULL OR project_id = '')");
+    const fact = writing([]);
+    await fact.store.createMemory("the quay crane is out of service", null, 5, "fact", "s1", "project:p1");
+    expect(fact.sent.map((x) => x.sql)).toEqual([ofProject, unscoped, "CREATE memory CONTENT $record RETURN id"]);
+    const note = writing([]);
+    await handoff(note.store, "Stopped at step A");
+    expect(note.sent.map((x) => x.sql)).toEqual([unscoped, "CREATE memory CONTENT $record RETURN id"]);
   });
 
   it("what_is_missing takes its seeds among concepts that are not superseded, and reads a neighbour only if it is not", async () => {
@@ -330,8 +383,9 @@ function assemblySession(id: string): SessionState {
   const s = new SessionState(id, id);
   // An intent for which skills are fetched as well.
   s.currentConfig = { intent: "code-debug", skipRetrieval: false } as unknown as SessionState["currentConfig"];
-  // One turn of an earlier session: the context takes it under a made-up id.
-  s._cachedPrevTurns = [{ role: "user", text: "an earlier question about mooring lines", timestamp: "2026-01-01T00:00:00.000Z" }];
+  // One turn of an earlier session: the context takes it under a made-up id. Its timestamp is
+  // written so that the made-up id reads like a record id, of a table that does not exist.
+  s._cachedPrevTurns = [{ role: "user", text: "an earlier question about mooring lines", timestamp: "20260101T000000Z" }];
   return s;
 }
 const prompt = (text: string) =>
@@ -353,7 +407,9 @@ describe("a context kept in memory between prompts", () => {
     expect(second.stats.prefetchHit).toBe(true);
     expect(vectorSearch).toHaveBeenCalledTimes(1);
     expect(asked).toHaveLength(1);
-    expect([...asked[0]].filter((id) => !id.startsWith("guaranteed:")).sort()).toEqual(["concept:c1", "concept:c2", "memory:m0", "reflection:r1", "skill:s1"]);
+    // Every row, skill and reflection, and not the made-up id of the earlier turn, which is in the context all the same.
+    expect([...asked[0]].sort()).toEqual(["concept:c1", "concept:c2", "memory:m0", "reflection:r1", "skill:s1"]);
+    expect(JSON.stringify(first.messages)).toContain("mooring lines");
     for (const t of ["harbour crane schedule", "how a berth is allocated", "check the tide table"]) {
       expect(JSON.stringify(first.messages), t).toContain(t);
       expect(JSON.stringify(second.messages), t).toContain(t);
@@ -544,6 +600,49 @@ describe("what comes back from a database", () => {
     }
     await note("the newest note", "2026-07-01T00:00:00Z");
     expect((await store!.getLatestHandoff(pid))?.text).toBe("the newest note");
+  });
+
+  itDb("a handoff note written again in the words of an older one is a new row and the latest note; in the words of the latest it is that row", async () => {
+    const pid = `project:${word()}`;
+    const write = (text: string) => store!.createMemory(text, null, 8, "handoff", `s_${word()}`, pid);
+    const rows = async () => (await store!.queryFirst<{ n: number }>(`SELECT count() AS n FROM memory WHERE category = "handoff" AND project_id = $pid GROUP ALL`, { pid }))[0]?.n ?? 0;
+    const latest = async () => (await store!.getLatestHandoff(pid))?.text;
+    const A = `Stopped at step A ${word()}`, B = `Stopped at step B ${word()}`;
+    // A note in the same words that belongs to no project, as versions before the project guard wrote them.
+    const unscoped = await make("memory", { text: A, category: "handoff" });
+    const a1 = await write(A);
+    expect(a1).not.toBe(unscoped);
+    expect(await latest()).toBe(A);
+    // The same words while that note is the latest: the same row, whatever the case.
+    expect(await write(A.toUpperCase())).toBe(a1);
+    expect(await rows()).toBe(1);
+    const b = await write(B);
+    expect(await latest()).toBe(B);
+    // The words of the older note again: a new row, and the latest note.
+    const a2 = await write(A);
+    expect([a1, b, unscoped]).not.toContain(a2);
+    expect(await rows()).toBe(3);
+    expect(await latest()).toBe(A);
+    // That note forgotten: the handoff read is back at B, and the same words are a new row, not the archived one.
+    await store!.queryExec(`UPDATE ${a2} SET status = 'archived', archived_at = time::now(), archive_reason = 'forget:test'`);
+    expect(await latest()).toBe(B);
+    const a3 = await write(A);
+    expect([a1, a2, b, unscoped]).not.toContain(a3);
+    expect(await rows()).toBe(4);
+    expect(await latest()).toBe(A);
+    // A note without a project (no caller writes one) is compared by its words, as before: the unscoped row again.
+    expect(await store!.createMemory(A, null, 8, "handoff", "s9")).toBe(unscoped);
+    // Another project's first note in the same words is its own row, and its latest note.
+    const other = `project:${word()}`;
+    const first = await store!.createMemory(A, null, 8, "handoff", "s9", other);
+    expect([a1, a2, a3, b, unscoped]).not.toContain(first);
+    expect((await store!.getLatestHandoff(other))?.text).toBe(A);
+    expect(await rows()).toBe(4);
+    // Any other memory is as before: the same words in the same project are one row, wherever it stands.
+    const fact = `the quay crane is out of service ${word()}`;
+    const f1 = await store!.createMemory(fact, null, 5, "fact", "s1", pid);
+    await store!.createMemory(`something else ${word()}`, null, 5, "fact", "s1", pid);
+    expect(await store!.createMemory(fact, null, 5, "fact", "s2", pid)).toBe(f1);
   });
 
   itDb("what_is_missing lists the live neighbour of a seed as a gap and not the superseded one", async () => {

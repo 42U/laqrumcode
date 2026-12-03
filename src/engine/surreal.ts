@@ -401,6 +401,12 @@ export const LIVE_ROW_CONDITION: ReadonlyMap<string, string> = new Map([
   ["identity_chunk", "(active = true OR active IS NONE)"],
 ]);
 
+/** The one row a project's handoff read takes: the newest of its handoff
+ *  notes that are current. getLatestHandoff() reads it, and createMemory()
+ *  compares a handoff note it is given with that same row. */
+const NEWEST_HANDOFF_OF_PROJECT =
+  `FROM memory WHERE category = "handoff" AND project_id = $pid AND (status = 'active' OR status IS NONE) ORDER BY created_at DESC LIMIT 1`;
+
 /** The WebSocket each client made by newClient() is using, so that a client
  *  whose close() does not complete can be let go (releaseClient). */
 const clientSockets = new WeakMap<Surreal, { current?: EventTarget }>();
@@ -2750,9 +2756,24 @@ export class SurrealStore {
          LIMIT 1`,
         { text, cat: source, ...binds },
       );
-      let exact = projectId ? await findExact("<string>project_id = $pid", { pid: String(projectId) }) : [];
-      // "No project" is stored as an absent field, and by older writers as NULL or "".
-      if (exact.length === 0) exact = await findExact("(project_id IS NONE OR project_id IS NULL OR project_id = '')", {});
+      let exact: { id: string; importance: number }[];
+      if (source === "handoff" && projectId) {
+        // A project's handoff note is read as the newest of its current notes
+        // (getLatestHandoff). Handing back an older row for a note written
+        // again in the same words would leave another, older note as the
+        // newest, and an unscoped row is never shown by that read at all. So
+        // a note is a re-save only of the row that read returns now; in every
+        // other case it is written as a new row.
+        const newest = await this.queryFirst<{ id: string; importance: number; text?: unknown }>(
+          `SELECT id, importance, text, created_at ${NEWEST_HANDOFF_OF_PROJECT}`,
+          { pid: String(projectId) },
+        );
+        exact = newest.filter((row) => typeof row.text === "string" && row.text.toLowerCase() === text.toLowerCase());
+      } else {
+        exact = projectId ? await findExact("<string>project_id = $pid", { pid: String(projectId) }) : [];
+        // "No project" is stored as an absent field, and by older writers as NULL or "".
+        if (exact.length === 0) exact = await findExact("(project_id IS NONE OR project_id IS NULL OR project_id = '')", {});
+      }
       if (exact.length > 0) {
         const existingId = String(exact[0]!.id);
         assertRecordId(existingId);
@@ -2948,12 +2969,14 @@ export class SurrealStore {
    *  that is active. Memory consolidation leaves handoff notes alone (see
    *  consolidateMemories), so the newest note is not archived as a duplicate
    *  of an older one. A note that an earlier version archived that way is
-   *  passed over like any other archived note. */
+   *  passed over like any other archived note. A note written again in the
+   *  words of an older one is a new row (see createMemory), so the newest row
+   *  is the note written last. */
   async getLatestHandoff(projectId?: string): Promise<{ text: string; created_at: string } | null> {
     if (!projectId) return null;
     try {
       const rows = await this.queryFirst<{ text: string; created_at: string }>(
-        `SELECT text, created_at FROM memory WHERE category = "handoff" AND project_id = $pid AND (status = 'active' OR status IS NONE) ORDER BY created_at DESC LIMIT 1`,
+        `SELECT text, created_at ${NEWEST_HANDOFF_OF_PROJECT}`,
         { pid: projectId },
       );
       return rows[0] ?? null;
