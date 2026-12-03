@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { CONNECTION_REPLACED, QUERY_DEADLINE_MS, STORE_CLOSED, SurrealStore, isRetryableSurrealError } from "../src/engine/surreal.js";
+import { CONNECTION_REPLACED, QUERY_DEADLINE_MS, STORE_CLOSED, STORE_CLOSED_NOT_SENT, SurrealStore, isRetryableSurrealError } from "../src/engine/surreal.js";
 import { adoptHookCwd, ensureSessionProject, resolveProjectRoot, restoreSessionCwd, SHARED_SESSION_IDS, UNAVAILABLE_LOOKUP_MS, __resetProjectIdentityForTest } from "../src/engine/project-identity.js";
 import { isIgnoredProject, _resetPrivacyCache, type PrivacyConfig } from "../src/engine/redact.js";
 import { GlobalPluginState, SessionState as RealSessionState } from "../src/engine/state.js";
@@ -1188,7 +1188,11 @@ describe("no tool call is served while the store's first connect is in flight", 
 
   // The order of a reconnect's steps. The queries of the old connection are
   // ended after its close is over or given up, and before the new connect.
-  it("an answer that still arrives while the old connection closes is kept: its query is not ended before the close is over, and is not sent again", async () => {
+  // The stand-in here answers a query while its close is still pending. The
+  // real client cannot: Node's WebSocket delivers no message once its close()
+  // has been called. With it the order decides only when those queries are
+  // ended, never whether an answer is lost.
+  it("a reconnect does not end the old connection's queries before its close is over: one the stand-in answers in that wait keeps its answer and is not sent again", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const { st, seen } = wedged("ok");
@@ -1280,10 +1284,22 @@ describe("no tool call is served while the store's first connect is in flight", 
       void st.queryFirst("RETURN 1").then(() => { out = "answered"; }, (e: Error) => { out = e.message; });
       await vi.advanceTimersByTimeAsync(1_000);
       void (st as unknown as Closable).close();
+      for (let i = 0; i < 20; i++) await turn();
+      expect(out).toBeUndefined(); // waiting on the reconnect, which is waiting for the close
+      // A query made now is not given to the client that is still closing.
+      // The real one takes such a call and never answers it; the stand-in
+      // would answer.
+      const before = seen.queries.length;
+      let late: string | undefined;
+      void st.queryFirst("RETURN 2").then(() => { late = "answered"; }, (e: Error) => { late = e.message; });
+      for (let i = 0; i < 20; i++) await turn();
+      expect(late).toBe(STORE_CLOSED_NOT_SENT);
       await vi.advanceTimersByTimeAsync(10_000);
       for (let i = 0; i < 100 && out === undefined; i++) await turn();
       expect(seen.connects).toBe(1);
-      expect(out).toBe("answered"); // by the stand-in; what matters is that it is not left waiting
+      expect(out).toBe(STORE_CLOSED_NOT_SENT); // the one that waited on the reconnect is not sent either
+      expect(seen.queries.length).toBe(before);
+      expect(vi.getTimerCount()).toBe(0);
 
       // overtaken between two attempts
       const again = wedged("ok");
@@ -1300,7 +1316,7 @@ describe("no tool call is served while the store's first connect is in flight", 
       await vi.advanceTimersByTimeAsync(10_000);
       for (let i = 0; i < 100 && failed === undefined; i++) await turn();
       expect(attempts).toBe(1);
-      expect(failed).toBeDefined();
+      expect(failed).toBe(STORE_CLOSED_NOT_SENT); // refused when the reconnect it waited on returned
 
       // overtaken while it connects: the connection it opened is closed again
       const b = wedged("ok");
@@ -1346,6 +1362,7 @@ describe("no tool call is served while the store's first connect is in flight", 
       let out: string | undefined;
       void st.queryFirst("RETURN 1").then(() => { out = "answered"; }, (e: Error) => { out = e.message; });
       for (let i = 0; i < 100 && out === undefined; i++) await turn();
+      expect(out).toBe(STORE_CLOSED_NOT_SENT); // and it is not given to the client that is closing
       expect(closes).toBe(1); // a reconnect begins by closing the client
       expect(seen.connects).toBe(1);
       await vi.advanceTimersByTimeAsync(10_000);
@@ -1361,7 +1378,9 @@ describe("no tool call is served while the store's first connect is in flight", 
   // a reconnect. A query in flight when the store was closed waited out its
   // own deadline, up to QUERY_DEADLINE_MS after close() had returned, and its
   // timer kept the process from ending. Found in review, with the real store.
-  it("close() ends the queries still in flight once the connection is closed, with a reason that is not retried; an answer that comes while it closes is kept", async () => {
+  // As in the reconnect's test above, only a stand-in can answer while its
+  // close is pending: with the real client the order decides when they end.
+  it("close() ends the queries still in flight when its wait for the connection to close is over, with a reason that is not retried; one the stand-in answers in that wait keeps its answer", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const { st, seen } = wedged("ok");
@@ -1412,6 +1431,66 @@ describe("no tool call is served while the store's first connect is in flight", 
       expect(isRetryableSurrealError(new Error(STORE_CLOSED))).toBe(false);
       expect(isRetryableSurrealError(new Error(CONNECTION_REPLACED))).toBe(true);
       expect(STORE_CLOSED.includes(CONNECTION_REPLACED) || CONNECTION_REPLACED.includes(STORE_CLOSED)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("close() ends a single query in flight too, and it has failed by the time close() returns", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      const sent: string[] = [];
+      st.db.query = (sql: string) => { sent.push(sql); return new Promise(() => {}); };
+      let out: string | undefined;
+      void st.queryFirst("RETURN 'only'").then(() => { out = "answered"; }, (e: Error) => { out = e.message; });
+      for (let i = 0; i < 20; i++) await turn();
+      expect(sent.length).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+      await (st as unknown as { close(): Promise<void> }).close();
+      // Promise jobs only from here, no turn of the event loop: a query that
+      // has failed now was ended before close() returned.
+      for (let i = 0; i < 200; i++) await Promise.resolve();
+      expect(out).toBe(STORE_CLOSED);
+      expect(vi.getTimerCount()).toBe(0);
+      expect((st as unknown as { inFlight: Set<unknown> }).inFlight.size).toBe(0);
+      expect(sent.length).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // A query made on a closed store went to its client all the same. Closed,
+  // the client refuses it. Still closing, it takes the call and never answers
+  // it, and the query waited out its deadline. Found in review, with the real
+  // store: close() while a reconnect waited for the old connection to close.
+  it("a closed store sends nothing: a query made after close() fails at once with a reason that is not retried, and leaves no timer", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      // a client that takes a call and never answers it, as the real one does while it closes
+      const sent: string[] = [];
+      st.db.query = (sql: string) => { sent.push(sql); return new Promise(() => {}); };
+      const store = st as unknown as { close(): Promise<void>; queryExec(sql: string): Promise<void>; ping(): Promise<boolean> };
+      await store.close();
+      const out: Record<string, string> = {};
+      void st.queryFirst("RETURN 'late'").then(() => { out.first = "answered"; }, (e: Error) => { out.first = e.message; });
+      void store.queryExec("RETURN 'late'").then(() => { out.exec = "answered"; }, (e: Error) => { out.exec = e.message; });
+      void store.ping().then((ok) => { out.ping = String(ok); });
+      for (let i = 0; i < 20; i++) await turn();
+      expect(out).toEqual({ first: STORE_CLOSED_NOT_SENT, exec: STORE_CLOSED_NOT_SENT, ping: "false" });
+      expect(sent.length).toBe(0);
+      expect(seen.connects).toBe(1);
+      expect(vi.getTimerCount()).toBe(0); // no deadline, and no wait before another try
+      expect((st as unknown as { inFlight: Set<unknown> }).inFlight.size).toBe(0);
+      expect(isRetryableSurrealError(new Error(STORE_CLOSED_NOT_SENT))).toBe(false);
+      for (const other of [STORE_CLOSED, CONNECTION_REPLACED]) {
+        expect(STORE_CLOSED_NOT_SENT.includes(other) || other.includes(STORE_CLOSED_NOT_SENT)).toBe(false);
+      }
     } finally {
       vi.useRealTimers();
     }
@@ -1848,6 +1927,57 @@ describe("no tool call is served while the store's first connect is in flight", 
       expect((st as unknown as { inFlight: Set<unknown> }).inFlight.size).toBe(0);
       expect(client.isConnected).toBe(false);
       expect(opened).toBe(1); // no connection was opened to send it again on
+    } finally {
+      Store.CLOSE_TIMEOUT_MS = limit;
+      for (const p of pairs) { p.client.destroy(); p.upstream.destroy(); }
+      await new Promise<void>((r) => proxy.close(() => r()));
+      await st.dispose().catch(() => undefined);
+    }
+  }, 15_000);
+
+  itDb("against a database: a query made after close() has overtaken a reconnect's wait for the old connection fails at once, not at its deadline", async () => {
+    const [, host, port] = /^wss?:\/\/([^:/]+):(\d+)/.exec(URL)!;
+    const pairs = new Set<{ client: Socket; upstream: Socket; silent: boolean }>();
+    let opened = 0;
+    const proxy = createServer((client) => {
+      opened++;
+      const upstream = netConnect(Number(port), host);
+      const pair = { client, upstream, silent: false };
+      pairs.add(pair);
+      client.on("data", (chunk) => { if (!pair.silent) upstream.write(chunk); });
+      upstream.on("data", (chunk) => { if (!pair.silent) client.write(chunk); });
+      const end = () => { pairs.delete(pair); client.destroy(); upstream.destroy(); };
+      client.on("close", end);
+      upstream.on("close", end);
+      client.on("error", () => undefined);
+      upstream.on("error", () => undefined);
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+    const via = `ws://127.0.0.1:${(proxy.address() as { port: number }).port}/rpc`;
+    const st = new SurrealStore({ url: via, httpUrl: via.replace("ws://", "http://").replace("/rpc", ""), user: USER, pass: PASS, ns: TEST_NS, db: TEST_DB } as never, { skipSupervisorRegister: true });
+    const Store = SurrealStore as unknown as { CLOSE_TIMEOUT_MS: number };
+    const limit = Store.CLOSE_TIMEOUT_MS;
+    Store.CLOSE_TIMEOUT_MS = 1_500;
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    try {
+      await st.initialize();
+      expect(opened).toBe(1);
+      for (const p of pairs) p.silent = true;
+      // A query's deadline has flagged the connection. The next query begins
+      // a reconnect, which waits 1.5 seconds here for the old one to close.
+      (st as unknown as { zombieSuspect: boolean }).zombieSuspect = true;
+      const waiting = st.queryFirst("RETURN 1").then(() => "answered", (e: Error) => e.message);
+      await sleep(100);
+      const t0 = Date.now();
+      await st.close();
+      expect(Date.now() - t0).toBeLessThan(1_000); // the client is closing already: its close() returns at once
+      // The client would still take a call here, and never answer it.
+      const late = st.queryFirst("RETURN 2").then(() => "answered", (e: Error) => e.message);
+      expect(await Promise.race([late, sleep(1_000).then(() => "STILL WAITING")])).toBe(STORE_CLOSED_NOT_SENT);
+      // The one that began the reconnect fails when the reconnect returns.
+      expect(await Promise.race([waiting, sleep(3_000).then(() => "STILL WAITING")])).toBe(STORE_CLOSED_NOT_SENT);
+      expect((st as unknown as { inFlight: Set<unknown> }).inFlight.size).toBe(0);
+      expect(opened).toBe(1);
     } finally {
       Store.CLOSE_TIMEOUT_MS = limit;
       for (const p of pairs) { p.client.destroy(); p.upstream.destroy(); }

@@ -284,6 +284,10 @@ export const CONNECTION_REPLACED = "SurrealDB connection replaced while the quer
  *  (SurrealStore.close). Not retryable: a closed store opens no connection,
  *  so there is nothing to run the query again on. */
 export const STORE_CLOSED = "SurrealDB store closed while the query was in flight";
+/** What a query is rejected with when it is made on a store that has been
+ *  closed: it is not sent (SurrealStore.deadlineQuery). Not retryable, for
+ *  the same reason. */
+export const STORE_CLOSED_NOT_SENT = "SurrealDB store is closed: the query was not sent";
 /** The WebSocket each client made by newClient() is using, so that a client
  *  whose close() does not complete can be let go (releaseClient). */
 const clientSockets = new WeakMap();
@@ -734,7 +738,8 @@ export class SurrealStore {
      *  query. A query adds its own on the way in and takes it out when it
      *  settles (deadlineQuery). No query is sent while a reconnect is replacing
      *  the client, so at that moment these are the old client's (retireInFlight).
-     *  close() ends whatever is left when the store shuts down. */
+     *  close() ends whatever is left when the store shuts down, and none is
+     *  added after that. */
     inFlight = new Set();
     /**
      * End every query in flight on the client a reconnect is replacing.
@@ -911,15 +916,23 @@ export class SurrealStore {
     /**
      * Shut the store down and close its connection.
      *
-     * Queries still in flight are ended with STORE_CLOSED once the client is
-     * closed or given up, as a reconnect ends those of the client it replaces.
-     * The client's close() settles none of them, so each waited out its own
+     * Queries still in flight have been ended with STORE_CLOSED by the time
+     * this returns, as a reconnect ends those of the client it replaces. The
+     * client's close() settles none of them, so each waited out its own
      * deadline, up to QUERY_DEADLINE_MS after close() had returned, and its
      * timer kept the process from ending for that long (seen with the real
      * store and a proxy that goes silent: close() back after 2 seconds, the
      * query failing 3 seconds later, at its 5-second deadline). They are ended
-     * after the close, not before it: an answer that still arrives while the
-     * connection closes is kept. The reason is not retried (see STORE_CLOSED).
+     * when this call's wait for the client to close is over: after
+     * CLOSE_TIMEOUT_MS at most, and at once when a reconnect or another close()
+     * had already begun closing that client. Waiting that long saves no answer
+     * and ending them sooner would lose none: Node's WebSocket delivers no
+     * message once its close() has been called. From the call on, the store
+     * sends nothing more (deadlineQuery). Neither reason is retried.
+     *
+     * Not ended: a first connect or a reconnect that is under way. It runs to
+     * the end of the step it is at, within that step's own limit, and a query
+     * waiting on a reconnect fails when that reconnect ends.
      */
     async close() {
         this.markShutdown();
@@ -1022,6 +1035,14 @@ export class SurrealStore {
      *  daemon self-heals on the next traffic instead of wedging forever. */
     async deadlineQuery(fullSql, bindings, ms = QUERY_DEADLINE_MS, opts = {}) {
         const { flagZombie = true } = opts;
+        // A closed store sends nothing. Its client is closed or is closing, and a
+        // client that is closing takes a call and never answers it, so the query
+        // waited out its deadline (seen with the real store and a proxy that goes
+        // silent: close() while a reconnect waited for the old connection to
+        // close, then a query, which failed 8 seconds later, at its 8-second
+        // deadline).
+        if (this.shutdownFlag)
+            throw new Error(STORE_CLOSED_NOT_SENT);
         // The query belongs to the client it is sent on. If a reconnect replaces
         // that client before the answer comes, retireInFlight() ends the query
         // through `end`; the client itself would leave it pending for good.
