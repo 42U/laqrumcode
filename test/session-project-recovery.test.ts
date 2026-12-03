@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { CONNECTION_REPLACED, QUERY_DEADLINE_MS, STORE_CLOSED, STORE_CLOSED_NOT_SENT, SurrealStore, isRetryableSurrealError } from "../src/engine/surreal.js";
+import { CONNECTION_REPLACED, QUERY_DEADLINE_MS, STORE_CLOSED, STORE_CLOSED_NOT_CONNECTED, STORE_CLOSED_NOT_SENT, SurrealStore, isRetryableSurrealError } from "../src/engine/surreal.js";
 import { adoptHookCwd, ensureSessionProject, resolveProjectRoot, restoreSessionCwd, SHARED_SESSION_IDS, UNAVAILABLE_LOOKUP_MS, __resetProjectIdentityForTest } from "../src/engine/project-identity.js";
 import { isIgnoredProject, _resetPrivacyCache, type PrivacyConfig } from "../src/engine/redact.js";
 import { GlobalPluginState, SessionState as RealSessionState } from "../src/engine/state.js";
@@ -1003,6 +1003,7 @@ describe("no tool call is served while the store's first connect is in flight", 
     await st.initialize().catch(() => undefined); // degraded: connected, no schema
     expect(st.isAvailable()).toBe(false);
     expect(st.isConnected()).toBe(true);
+    expect((st as unknown as { getInfo(): { connected: boolean } }).getInfo().connected).toBe(true); // connected, which is not the same as available
     st.runSchema = async () => { seen.schema++; throw new Error(UNIQUE); };
     // A query hits its deadline: the store reconnects, the schema is rejected
     // again, and the row is tried again because no write of it has succeeded.
@@ -1544,8 +1545,11 @@ describe("no tool call is served while the store's first connect is in flight", 
         expect(refuse).toBeDefined();
         expect(vi.getTimerCount()).toBe(0); // connecting: no pause is running
         // close() closes the client that is connecting. Nothing else would
-        // once this attempt has failed, and the real client goes on trying to
-        // connect by itself.
+        // once this attempt has failed. Left open, the real client stays in
+        // its connecting state for good when the connection was refused or
+        // dropped (its connect() never settles), and connects again by itself,
+        // on a new socket, when the upgrade had completed and the connection
+        // is closed later (both seen with the client itself on Node 22).
         const connecting = st.db;
         let closedByClose = 0;
         connecting.close = async () => { closedByClose++; };
@@ -1568,6 +1572,204 @@ describe("no tool call is served while the store's first connect is in flight", 
       errors.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  // close() in the pause between two attempts of a reconnect. The next
+  // attempt was begun all the same: it announced itself and closed the client
+  // once more, and only then found the store closed. Found in review.
+  it("a reconnect closed in the pause between two attempts does not begin the next one, and does not announce it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const lines: string[] = [];
+    const note = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+    const warns = vi.spyOn(console, "warn").mockImplementation(note);
+    const errors = vi.spyOn(console, "error").mockImplementation(note);
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      st.zombieSuspect = true;
+      let attempts = 0;
+      st.connectWithTimeout = () => { attempts++; return Promise.reject(new Error("connection refused")); };
+      let out: string | undefined;
+      void st.queryFirst("RETURN 1").then(() => { out = "answered"; }, (e: Error) => { out = e.message; });
+      for (let i = 0; i < 40; i++) await turn();
+      expect(attempts).toBe(1);
+      expect(vi.getTimerCount()).toBe(1); // the half-second pause before the second attempt
+      // the first attempt announced itself: these lines are seen here
+      expect(lines.filter((line) => line.includes("reconnecting (attempt"))).toHaveLength(1);
+      let closes = 0;
+      st.db.close = async () => { closes++; };
+      lines.length = 0;
+      await (st as unknown as { close(): Promise<void> }).close();
+      expect(closes).toBe(1);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(out).toBeUndefined(); // the pause is waited out
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 200 && out === undefined; i++) await turn();
+      expect(out).toBe(STORE_CLOSED_NOT_SENT);
+      expect(attempts).toBe(1);
+      expect(closes).toBe(1);    // a second attempt would have closed the client once more
+      expect(lines).toEqual([]); // and would have announced itself
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      warns.mockRestore();
+      errors.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  // close() while a reconnect is applying the schema (a store whose schema
+  // had never applied). The statement in flight was waited out, and then the
+  // step went on as if the store were open: two more schema attempts with
+  // their pauses, an error for a re-apply that had failed and a line for a
+  // reconnect that had succeeded. Found in review; seen with the real store
+  // and a proxy that goes silent.
+  it("a reconnect closed while it applies the schema ends with the statement it is at: nothing more is sent, no further attempt is made, and neither a failure nor a success is logged", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const lines: string[] = [];
+    const note = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+    const warns = vi.spyOn(console, "warn").mockImplementation(note);
+    const errors = vi.spyOn(console, "error").mockImplementation(note);
+    try {
+      const cases = [
+        "the ns/db step",
+        "the schema",
+        // An answer that was already on its way when close() was called. The
+        // real client delivers none once it is closed; the store must not
+        // depend on that.
+        "the schema, answered all the same",
+        "the schema, rejected by a unique index all the same",
+      ] as const;
+      for (const at of cases) {
+        const st = offline() as unknown as Wedged;
+        const sent: Array<{ sql: string; answer: (v: unknown) => void; reject: (e: Error) => void }> = [];
+        let closes = 0;
+        st.db.close = async () => undefined; // the client the reconnect replaces
+        st.connectWithTimeout = async () => {
+          Object.defineProperty(st.db, "isConnected", { configurable: true, get: () => true });
+          st.db.close = async () => { closes++; };
+          st.db.query = (sql: string) => new Promise((answer, reject) => { sent.push({ sql, answer, reject }); });
+        };
+        st.zombieSuspect = true; // as on a store that started degraded: the next query reconnects, and no schema has applied
+        let out: string | undefined;
+        void st.queryFirst("RETURN 1").then(() => { out = "answered"; }, (e: Error) => { out = e.message; });
+        for (let i = 0; i < 40; i++) await turn();
+        expect(sent.length).toBe(1);
+        expect(sent[0].sql).toContain("DEFINE NAMESPACE IF NOT EXISTS");
+        if (at !== "the ns/db step") {
+          sent[0].answer([]);
+          for (let i = 0; i < 40; i++) await turn();
+          expect(sent.length).toBe(2); // the schema itself
+        }
+        const sentBeforeClose = sent.length;
+        expect(lines.filter((line) => line.includes("reconnecting (attempt 1/3)"))).toHaveLength(1); // these lines are seen here
+        lines.length = 0;
+        await (st as unknown as { close(): Promise<void> }).close();
+        expect(closes).toBe(1);
+        expect(out).toBeUndefined(); // waiting on the reconnect, which is at its statement
+        if (at === "the schema, answered all the same") sent[1].answer([]);
+        else if (at === "the schema, rejected by a unique index all the same") sent[1].reject(new Error(UNIQUE));
+        else {
+          const limit = at === "the ns/db step" ? 30_000 : 60_000;
+          await vi.advanceTimersByTimeAsync(limit - 1);
+          expect(out).toBeUndefined(); // the statement in flight is waited out
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        for (let i = 0; i < 200 && out === undefined; i++) await turn();
+        expect(out).toBe(STORE_CLOSED_NOT_SENT);
+        expect(sent.length).toBe(sentBeforeClose); // nothing was sent after the close
+        expect(vi.getTimerCount()).toBe(0);        // no pause before a further attempt
+        await vi.advanceTimersByTimeAsync(300_000);
+        for (let i = 0; i < 20; i++) await turn();
+        expect(sent.length).toBe(sentBeforeClose);
+        expect(closes).toBe(1);
+        expect(lines).toEqual([]); // no failed re-apply, no diagnostic, no reconnect that succeeded
+      }
+    } finally {
+      warns.mockRestore();
+      errors.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("a first connect closed while it applies the schema ends the same way, and one closed in the pause between two schema attempts sends nothing when the pause is over", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const lines: string[] = [];
+    const note = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+    const warns = vi.spyOn(console, "warn").mockImplementation(note);
+    const errors = vi.spyOn(console, "error").mockImplementation(note);
+    try {
+      const start = (st: Wedged) => { const box: { out?: string } = {}; void st.initialize().then(() => { box.out = "connected"; }, (e: Error) => { box.out = e.message; }); return box; };
+      const close = (st: Wedged) => (st as unknown as { close(): Promise<void> }).close();
+
+      // closed at the ns/db step, which is never answered
+      const a = offline() as unknown as Wedged;
+      let sentA = 0;
+      a.db.connect = async () => undefined;
+      a.db.close = async () => undefined;
+      a.db.query = () => { sentA++; return new Promise<never>(() => {}); };
+      const ra = start(a);
+      for (let i = 0; i < 40; i++) await turn();
+      expect(sentA).toBe(1);
+      await close(a);
+      expect(a.isStarting()).toBe(true);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(ra.out).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 200 && ra.out === undefined; i++) await turn();
+      expect(ra.out).toBe(STORE_CLOSED_NOT_SENT);
+      expect(a.isStarting()).toBe(false);
+      expect(sentA).toBe(1);               // the schema itself was not sent
+      expect(vi.getTimerCount()).toBe(0);  // no pause before a second attempt
+      expect(lines).toEqual([]);           // and nothing said of going on to the schema, or of a failed apply
+
+      // closed in the pause after a schema attempt that failed
+      const b = offline() as unknown as Wedged;
+      let sentB = 0;
+      b.db.connect = async () => undefined;
+      b.db.close = async () => undefined;
+      b.db.query = () => (++sentB === 1 ? Promise.resolve([]) : Promise.reject(new Error("the schema was refused")));
+      const rb = start(b);
+      for (let i = 0; i < 40; i++) await turn();
+      expect(sentB).toBe(2);
+      expect(vi.getTimerCount()).toBe(1); // the half-second pause before the second attempt
+      expect(lines.filter((line) => line.includes("schema apply failed (attempt 1/3)"))).toHaveLength(1); // these lines are seen here
+      lines.length = 0;
+      await close(b);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(rb.out).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 200 && rb.out === undefined; i++) await turn();
+      expect(rb.out).toBe(STORE_CLOSED_NOT_SENT);
+      expect(b.isStarting()).toBe(false);
+      expect(sentB).toBe(2);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(lines).toEqual([]);
+    } finally {
+      warns.mockRestore();
+      errors.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  // A closed store opens no connection: nothing would close it.
+  it("a store closed before it was initialized opens no connection when initialize() is called, and one closed after is still not connected again", async () => {
+    const st = offline() as unknown as Wedged;
+    let connects = 0;
+    st.connectWithTimeout = async () => { connects++; };
+    st.db.close = async () => undefined;
+    await (st as unknown as { close(): Promise<void> }).close();
+    expect(await st.initialize().then(() => "connected", (e: Error) => e.message)).toBe(STORE_CLOSED_NOT_CONNECTED);
+    expect(connects).toBe(0);
+    expect(st.isStarting()).toBe(false);
+    expect(isRetryableSurrealError(new Error(STORE_CLOSED_NOT_CONNECTED))).toBe(false);
+
+    const { st: was, seen } = wedged("ok");
+    was.runSchema = async () => { seen.schema++; };
+    expect(await was.initialize()).toBe(true);
+    await (was as unknown as { close(): Promise<void> }).close();
+    expect(await was.initialize()).toBe(false); // already initialized, as before
+    expect(seen.connects).toBe(1);
   });
 
   // The real client and a real socket, no database: a server that completes

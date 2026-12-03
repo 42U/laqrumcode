@@ -157,9 +157,13 @@ export declare const CONNECTION_REPLACED = "SurrealDB connection replaced while 
  *  so there is nothing to run the query again on. */
 export declare const STORE_CLOSED = "SurrealDB store closed while the query was in flight";
 /** What a query is rejected with when it is made on a store that has been
- *  closed: it is not sent (SurrealStore.deadlineQuery). Not retryable, for
- *  the same reason. */
+ *  closed: it is not sent (SurrealStore.deadlineQuery). A schema statement
+ *  that was about to be sent on such a store ends the same way
+ *  (SurrealStore.runSchema). Not retryable, for the same reason. */
 export declare const STORE_CLOSED_NOT_SENT = "SurrealDB store is closed: the query was not sent";
+/** What initialize() is rejected with on a store that was closed before it
+ *  was initialized: no connection is opened, since nothing would close it. */
+export declare const STORE_CLOSED_NOT_CONNECTED = "SurrealDB store is closed: no connection was opened";
 /** Errors worth one reconnect+retry (0.7.118 widened from connection-drop
  *  only). A query ended because its client was replaced is one more
  *  (CONNECTION_REPLACED). Three production-observed classes on 2026-06-10:
@@ -206,7 +210,8 @@ export declare class SurrealStore {
      *  timer on every exit path, so a fast connect leaks no pending Timeout that
      *  would keep the process alive). Used by initialize() and ensureConnected(). */
     private connectWithTimeout;
-    /** Connect and run schema. Returns true if a new connection was made, false if already initialized. */
+    /** Connect and run schema. Returns true if a new connection was made, false if already initialized.
+     *  On a store that was closed before it was initialized, rejects with STORE_CLOSED_NOT_CONNECTED. */
     initialize(): Promise<boolean>;
     /**
      * True while initialize() is in flight: from the moment the first connect
@@ -351,14 +356,19 @@ export declare class SurrealStore {
      * had already begun closing that client. Waiting that long saves no answer
      * and ending them sooner would lose none: Node's WebSocket delivers no
      * message once its close() has been called. From the call on, the store
-     * sends nothing more (deadlineQuery) and says it is neither connected nor
+     * sends nothing more (deadlineQuery, runSchema), opens no connection
+     * (initialize, ensureConnected) and says it is neither connected nor
      * available. Neither reason is retried.
      *
      * Not ended: a first connect or a reconnect that is under way. It runs to
-     * the end of the step it is at, within that step's own limit (the pause
-     * between two attempts is such a step), and makes no further attempt. A
-     * query waiting on a reconnect is refused with STORE_CLOSED_NOT_SENT when
-     * that reconnect returns, at whichever attempt the close came.
+     * the end of the one step it is at, within that step's own limit, and goes
+     * no further: the wait for the old client to close (2 seconds), the
+     * connect (5), the pause between two attempts (1.5 at most), a statement
+     * of the schema apply (30 for the ns/db step, 60 for the schema), the
+     * pause between two schema attempts (1.5 at most), the diagnostic row
+     * (10). A query waiting on a reconnect is refused with
+     * STORE_CLOSED_NOT_SENT when that reconnect returns, at whichever step the
+     * close came.
      */
     close(): Promise<void>;
     /** 0.7.118: a zombie WS (queries never settle, no error event, isConnected

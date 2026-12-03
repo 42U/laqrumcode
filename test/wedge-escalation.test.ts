@@ -156,8 +156,12 @@ describe("SurrealStore wedge wiring", () => {
     (store as any).db = { query: () => new Promise(() => {}) };
     const handler = vi.fn();
     store.setIrrecoverableWedgeHandler(handler);
+    // Sent before the store is shut down, and past its deadline after. A
+    // query made after that is refused unsent (0.9.4), before any deadline
+    // can pass, so made in that order this test checked nothing.
+    const inFlight = (store as any).deadlineQuery("RETURN 1", undefined, 10);
     store.markShutdown();
-    await expect((store as any).deadlineQuery("RETURN 1", undefined, 10)).rejects.toThrow();
+    await expect(inFlight).rejects.toThrow("deadline exceeded");
     expect(handler).not.toHaveBeenCalled();
   });
 
