@@ -16,7 +16,7 @@ import { isIgnoredProject, loadPrivacyConfig, redactSecrets } from "../engine/re
 import { hasSoul, checkStageTransition } from "../engine/soul.js";
 import { ensureSoulConsolidationQueued } from "../engine/soul-v2.js";
 import { writeHandoffFileSync } from "../engine/handoff-file.js";
-import { swallow } from "../engine/errors.js";
+import { settledLater, swallow } from "../engine/errors.js";
 import { log } from "../engine/log.js";
 import { triggerDrainCheck } from "../daemon/auto-drain.js";
 import { DRAIN_MAX_DAILY_DEFAULT } from "../engine/work-queue.js";
@@ -80,9 +80,16 @@ export async function handleSessionEnd(state, payload) {
     // releaseSessionClaim() so the next boot retries.
     // Queue cognitive work for subagent processing on next session
     const queueOps = [];
+    // Each write is read at the allSettled below, after reads that take time.
+    // settledLater keeps one that is refused in the meantime (the unique index
+    // refuses a second pending item of a kind for one conversation) from being
+    // reported as an unhandled rejection.
+    const queue = (write) => {
+        queueOps.push(settledLater(write));
+    };
     // Coalesced extraction — combines extraction + handoff + reflection + skills
     if (session.userTurnCount >= 2) {
-        queueOps.push(store.queryExec(`CREATE pending_work CONTENT $data`, {
+        queue(store.queryExec(`CREATE pending_work CONTENT $data`, {
             data: {
                 work_type: "coalesced_extraction",
                 session_id: session.sessionId,
@@ -117,7 +124,7 @@ export async function handleSessionEnd(state, payload) {
     // an eligibility gate would always miss and starve graduation. The builders
     // re-check eligibility at drain time and self-complete if there's nothing.
     if (!(await store.hasPendingWorkOfType("causal_graduate"))) {
-        queueOps.push(store.queryExec(`CREATE pending_work CONTENT $data`, {
+        queue(store.queryExec(`CREATE pending_work CONTENT $data`, {
             data: {
                 work_type: "causal_graduate",
                 session_id: session.sessionId,
@@ -133,7 +140,7 @@ export async function handleSessionEnd(state, payload) {
     const soulExists = await hasSoul(store).catch(() => false);
     const soulWorkType = soulExists ? "soul_evolve" : "soul_generate";
     if (!(await store.hasPendingWorkOfType(soulWorkType))) {
-        queueOps.push(store.queryExec(`CREATE pending_work CONTENT $data`, {
+        queue(store.queryExec(`CREATE pending_work CONTENT $data`, {
             data: {
                 work_type: soulWorkType,
                 session_id: session.sessionId,

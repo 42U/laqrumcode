@@ -16,7 +16,7 @@
 import type { SurrealStore } from "./surreal.js";
 import { hasSoul } from "./soul.js";
 import { ensureSoulConsolidationQueued } from "./soul-v2.js";
-import { swallow } from "./errors.js";
+import { settledLater, swallow } from "./errors.js";
 import { log } from "./log.js";
 
 const ORPHAN_LIMIT = 20;
@@ -77,9 +77,13 @@ export async function runDeferredCleanup(
       const rowProject = orphanProject(session.project_id);
 
       const ops: Promise<unknown>[] = [];
+      // Each write is read at the allSettled below, after reads that take
+      // time. settledLater keeps one that is refused in the meantime (the
+      // unique index refuses a second pending item of a kind for one
+      // conversation) from being reported as an unhandled rejection.
       const queue = (data: Record<string, unknown>) => {
         ops.push(
-          store.queryExec(`CREATE pending_work CONTENT $data`, { data }),
+          settledLater(store.queryExec(`CREATE pending_work CONTENT $data`, { data })),
         );
       };
 

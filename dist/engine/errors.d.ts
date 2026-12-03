@@ -56,6 +56,18 @@ declare namespace swallow {
 }
 export { swallow };
 /**
+ * For a promise that is read later, together with others: a
+ * Promise.allSettled that other awaits come before. Returns the same promise.
+ *
+ * Node reports a promise that rejects while nothing is attached to it as an
+ * unhandled rejection, even when a later allSettled is going to read it. The
+ * daemon logs that report and goes on; a process with no handler for it, as
+ * the single-process server is, exits. The empty handler attached here takes
+ * nothing from whoever waits for the promise afterwards: they still get the
+ * rejection.
+ */
+export declare function settledLater<T>(p: Promise<T>): Promise<T>;
+/**
  * Coerce a possibly-undefined/null value into a string id safely.
  *
  * R7 (hotfix): the R7 tightening "only strings in, strings out" silently

@@ -1,6 +1,6 @@
 import { hasSoul } from "./soul.js";
 import { ensureSoulConsolidationQueued } from "./soul-v2.js";
-import { swallow } from "./errors.js";
+import { settledLater, swallow } from "./errors.js";
 import { log } from "./log.js";
 const ORPHAN_LIMIT = 20;
 /** A session row's project_id as a project record id string, or "" when the
@@ -54,8 +54,12 @@ export async function runDeferredCleanup(store) {
             // empty, when the row has none or the value is not a project id.
             const rowProject = orphanProject(session.project_id);
             const ops = [];
+            // Each write is read at the allSettled below, after reads that take
+            // time. settledLater keeps one that is refused in the meantime (the
+            // unique index refuses a second pending item of a kind for one
+            // conversation) from being reported as an unhandled rejection.
             const queue = (data) => {
-                ops.push(store.queryExec(`CREATE pending_work CONTENT $data`, { data }));
+                ops.push(settledLater(store.queryExec(`CREATE pending_work CONTENT $data`, { data })));
             };
             // Coalesced extraction — mirrors SessionEnd's coalesced approach.
             // If we don't have a kc_session_id (older row), skip to unconditional pair.
