@@ -14,7 +14,9 @@
  * lazily whenever a session reaches UserPromptSubmit or a tool call with no
  * project yet, and at Stop for a session that had lost its cwd. A session
  * that reaches a tool call with no cwd (its in-memory state was lost) gets
- * the project its own session row records instead.
+ * the project its own session row records instead. Through a store that is
+ * connected but not available nothing is created: a session with a cwd gets
+ * the project that already exists for that directory, or none.
  */
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -162,18 +164,24 @@ export async function ensureProjectForCwd(store, cwd) {
  * back from there (recoverSessionProject). The working directory itself comes
  * back with the session's next Stop hook (restoreSessionCwd) or prompt.
  *
- * The row is also what a session with a cwd gets while the store is connected
- * but not available — its schema apply failed, or has not finished. Resolving
- * from the cwd can create the project row, so it is left to a store whose
- * schema is in place; but the tools and hooks that do not ask isAvailable()
- * run against such a store all the same, and until 0.9.4 they ran, and wrote,
- * without a project for as long as it stayed that way.
+ * A store can be connected and not available: its schema apply failed, or
+ * has not finished. The tools and hooks that do not ask isAvailable() run
+ * against such a store all the same, and until 0.9.4 they ran, and wrote,
+ * without a project for as long as it stayed that way. Resolving from the cwd
+ * can create or claim the project row, which is left to a store whose schema
+ * is in place; so through such a store a session with a cwd gets the project
+ * that already exists for the directory (existingProjectForCwd), and one
+ * without a cwd gets its row's project as above. The row is not used for a
+ * session that has a cwd: a conversation that has moved to another project's
+ * directory would get, and keep, the project it started in.
  */
 export async function ensureSessionProject(store, session) {
     if (session.projectId)
         return session.projectId;
-    if (!session.cwd || !store.isAvailable())
+    if (!session.cwd)
         return recoverSessionProject(store, session);
+    if (!store.isAvailable())
+        return existingProjectForCwd(store, session, session.cwd);
     try {
         const { projectId, root } = await ensureProjectForCwd(store, session.cwd);
         if (!projectId || session.projectId)
@@ -195,25 +203,42 @@ export async function ensureSessionProject(store, session) {
  *  wrapper, the single-process server). They name no one session, so a
  *  session row carrying one says nothing about who is calling. */
 export const SHARED_SESSION_IDS = new Set(["default", "daemon-default", "mcp-default"]);
+/** How long a lookup may take through a store that is not available. Such a
+ *  store can be reconnecting, and trying its schema again, on every query; a
+ *  lookup then gives up for this call, with nothing remembered, so that it
+ *  holds a tool call or the Stop hook for this long at most. */
+export const UNAVAILABLE_LOOKUP_MS = 3_000;
+/** `p`, or a rejection after `ms`. The timer is cleared either way, and `p`
+ *  keeps its handlers, so a late rejection is not an unhandled one. */
+function withinMs(p, ms, what) {
+    return new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`${what} gave no answer within ${ms}ms`)), ms);
+        p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+    });
+}
 /**
- * The project this session's own row records, for a session that has no
- * project and either no cwd or a store that is not available. A definite
- * "none" (no row for this id, no project on it, or a project that is gone) is
- * remembered on the session object so a session that really has no project
- * costs one lookup, not one per call; a failed lookup is not remembered and
- * is tried again. Never looked up for a shared fallback id. Never throws.
+ * The project this session's own row records, for a session that has neither
+ * a project nor a cwd. A definite "none" (no row for this id, no project on
+ * it, or a project that is gone) is remembered on the session object so a
+ * session that really has no project costs one lookup, not one per call; a
+ * failed lookup is not remembered and is tried again. Never looked up for a
+ * shared fallback id. Never throws.
  *
- * The lookup is two reads. It needs a connection, not an applied schema, so
- * it is made whenever the store is connected; without a connection nothing
- * is looked up, and nothing is remembered.
+ * The lookup is two reads and is made whenever the store is connected: this
+ * process need not have applied the schema, though the tables have to exist
+ * in the database. Without a connection nothing is looked up and nothing is
+ * remembered. Through a store that is not available it waits
+ * UNAVAILABLE_LOOKUP_MS at most.
  */
 async function recoverSessionProject(store, session) {
     if (session.projectRecoveryMissed || !session.sessionId || SHARED_SESSION_IDS.has(session.sessionId))
         return "";
     try {
-        if (!store.isAvailable() && !store.isConnected())
+        const available = store.isAvailable();
+        if (!available && !store.isConnected())
             return "";
-        const projectId = await store.projectOfSession(session.sessionId);
+        const lookup = store.projectOfSession(session.sessionId);
+        const projectId = await (available ? lookup : withinMs(lookup, UNAVAILABLE_LOOKUP_MS, "the session's project lookup"));
         if (session.projectId)
             return session.projectId; // a hook resolved it meanwhile
         if (!projectId) {
@@ -221,11 +246,38 @@ async function recoverSessionProject(store, session) {
             return "";
         }
         session.projectId = projectId;
-        log.info(`[project] session ${session.sessionId}: project ${projectId} restored from its session row (${session.cwd ? "the store is connected but not available" : "no cwd yet: state lost in a restart or reap"})`);
+        log.info(`[project] session ${session.sessionId} has no cwd yet (state lost in a restart or reap); project ${projectId} restored from its session row`);
         return projectId;
     }
     catch (e) {
         swallow.warn("project:recoverSessionProject", e);
+        return "";
+    }
+}
+/**
+ * The project that already exists for this session's cwd, read through a
+ * store that is connected but not available. It is the first step of the cwd
+ * route (the oldest project row carrying the directory's root key), so it
+ * never names a project that route would not. Nothing is written: no project
+ * row is created or claimed and the session row is not stamped. A directory
+ * with no such row resolves to nothing, is asked for again on the next call,
+ * and is resolved by the cwd route once the store is available. Waits
+ * UNAVAILABLE_LOOKUP_MS at most. Never throws.
+ */
+async function existingProjectForCwd(store, session, cwd) {
+    try {
+        if (!store.isConnected())
+            return "";
+        const root = await resolveProjectRoot(cwd);
+        const projectId = await withinMs(store.findProjectByRoot(root.rootKey), UNAVAILABLE_LOOKUP_MS, "the directory's project lookup");
+        if (!projectId || session.projectId)
+            return session.projectId || "";
+        session.projectId = projectId;
+        log.info(`[project] session ${session.sessionId} resolved to ${projectId} (${root.name}), which exists for its directory; the store is connected but not available`);
+        return projectId;
+    }
+    catch (e) {
+        swallow.warn("project:existingProjectForCwd", e);
         return "";
     }
 }

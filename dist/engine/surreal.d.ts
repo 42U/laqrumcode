@@ -206,6 +206,10 @@ export declare class SurrealStore {
      * connection of its own and replaces the one being connected. Once it is
      * up, and while the schema is still being applied, isAvailable() says false
      * and yet a query is answered. Not true during a later reconnect.
+     *
+     * It always ends: the connect, each schema attempt and the wedge record are
+     * each raced against a deadline, and nothing in initialize() goes through
+     * ensureConnected().
      */
     isStarting(): boolean;
     /** S1: run runSchema() with a small bounded retry, owning the schemaApplied
@@ -227,9 +231,23 @@ export declare class SurrealStore {
      *  polling memory_health) gets an unambiguous, copy-pasteable remediation
      *  rather than a silent degraded daemon. Best-effort: the write itself is
      *  guarded so a failure to record never masks the original schema error.
-     *  Uses queryExec directly (not recordMaintenanceRun) because the schema has
-     *  NOT applied — but maintenance_runs is plain SCHEMALESS-compatible CONTENT,
-     *  and queryExec routes through ensureConnected/withRetry like every write. */
+     *  Not recordMaintenanceRun: the schema has NOT applied — but
+     *  maintenance_runs is plain SCHEMALESS-compatible CONTENT.
+     *
+     *  The row is written with one direct, deadlined query on the connection the
+     *  schema apply just used, NOT through queryExec. This runs inside
+     *  initialize() and inside a reconnect, and queryExec's ensureConnected()
+     *  and withRetry() start or wait for a reconnect from there: when this write
+     *  hit its deadline during the first connect it started a reconnect whose own
+     *  schema apply came back here and waited for that same reconnect, so
+     *  neither settled; inside a reconnect it waited for the reconnect it was
+     *  running in. The first connect then never finished (the daemon never
+     *  served a hook), and on a store already running every later query hung.
+     *
+     *  One row per store: a store flagged zombie whose schema never applied
+     *  tries the apply again on every query, and each rejection comes here. */
+    private static readonly WEDGE_RECORD_TIMEOUT_MS;
+    private wedgeRecorded;
     private recordSchemaWedgeRecovery;
     markShutdown(): void;
     private ensureConnected;
@@ -327,6 +345,12 @@ export declare class SurrealStore {
      *  decay-once) read the boolean; void-style callers are unaffected. */
     relate(fromId: string, edge: string, toId: string): Promise<boolean>;
     ensureAgent(name: string, model?: string): Promise<string>;
+    /**
+     * The project row that already carries this root key (the oldest one), or
+     * "". One read, nothing written: the first step of ensureProjectByRoot, and
+     * all that is asked of a store that is connected but not available.
+     */
+    findProjectByRoot(rootKey: string): Promise<string>;
     /**
      * Resolve a project by its root identity (engine/project-identity.ts):
      * `root_key` = sha256 of the normalised real path of the repo root, so two

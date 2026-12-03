@@ -493,6 +493,10 @@ export class SurrealStore {
      * connection of its own and replaces the one being connected. Once it is
      * up, and while the schema is still being applied, isAvailable() says false
      * and yet a query is answered. Not true during a later reconnect.
+     *
+     * It always ends: the connect, each schema attempt and the wedge record are
+     * each raced against a deadline, and nothing in initialize() goes through
+     * ensureConnected().
      */
     isStarting() {
         return this.starting;
@@ -564,9 +568,23 @@ export class SurrealStore {
      *  polling memory_health) gets an unambiguous, copy-pasteable remediation
      *  rather than a silent degraded daemon. Best-effort: the write itself is
      *  guarded so a failure to record never masks the original schema error.
-     *  Uses queryExec directly (not recordMaintenanceRun) because the schema has
-     *  NOT applied — but maintenance_runs is plain SCHEMALESS-compatible CONTENT,
-     *  and queryExec routes through ensureConnected/withRetry like every write. */
+     *  Not recordMaintenanceRun: the schema has NOT applied — but
+     *  maintenance_runs is plain SCHEMALESS-compatible CONTENT.
+     *
+     *  The row is written with one direct, deadlined query on the connection the
+     *  schema apply just used, NOT through queryExec. This runs inside
+     *  initialize() and inside a reconnect, and queryExec's ensureConnected()
+     *  and withRetry() start or wait for a reconnect from there: when this write
+     *  hit its deadline during the first connect it started a reconnect whose own
+     *  schema apply came back here and waited for that same reconnect, so
+     *  neither settled; inside a reconnect it waited for the reconnect it was
+     *  running in. The first connect then never finished (the daemon never
+     *  served a hook), and on a store already running every later query hung.
+     *
+     *  One row per store: a store flagged zombie whose schema never applied
+     *  tries the apply again on every query, and each rejection comes here. */
+    static WEDGE_RECORD_TIMEOUT_MS = 10_000;
+    wedgeRecorded = false;
     async recordSchemaWedgeRecovery(e) {
         const msg = String(e?.message ?? e).slice(0, 300);
         const recoveryCmd = "node scripts/predeploy-dedup.mjs --apply";
@@ -574,8 +592,10 @@ export class SurrealStore {
             `pre-existing duplicate rows. The daemon stays DEGRADED until the duplicates ` +
             `are removed (data-preserving, keep-oldest). RUN: \`${recoveryCmd}\` then ` +
             `restart the daemon. Underlying error: ${msg}`);
+        if (this.wedgeRecorded)
+            return;
         try {
-            await this.queryExec(`CREATE maintenance_runs CONTENT $data`, {
+            await raceWithDeadline(this.db.query(`USE NS ${this.config.ns} DB ${this.config.db}; CREATE maintenance_runs CONTENT $data`, {
                 data: {
                     job: "schema_apply_wedge",
                     status: "error",
@@ -585,7 +605,8 @@ export class SurrealStore {
                         `RECOVERY (data-preserving, keep-oldest): ${recoveryCmd} — then restart the daemon. ` +
                         `Detail: ${msg}`,
                 },
-            });
+            }), SurrealStore.WEDGE_RECORD_TIMEOUT_MS, "SurrealDB schema-wedge record");
+            this.wedgeRecorded = true;
         }
         catch (writeErr) {
             // Never let the diagnostic write mask the real failure. The log.error above
@@ -1147,6 +1168,15 @@ export class SurrealStore {
         return String(created[0]?.id ?? "");
     }
     /**
+     * The project row that already carries this root key (the oldest one), or
+     * "". One read, nothing written: the first step of ensureProjectByRoot, and
+     * all that is asked of a store that is connected but not available.
+     */
+    async findProjectByRoot(rootKey) {
+        const rows = await this.queryFirst(`SELECT id, created_at FROM project WHERE root_key = $rk ORDER BY created_at ASC LIMIT 1`, { rk: rootKey });
+        return rows[0]?.id ? String(rows[0].id) : "";
+    }
+    /**
      * Resolve a project by its root identity (engine/project-identity.ts):
      * `root_key` = sha256 of the normalised real path of the repo root, so two
      * repos with the same directory name are different projects and a renamed
@@ -1163,10 +1193,7 @@ export class SurrealStore {
      * take the oldest row, so a lost race cannot split a project.
      */
     async ensureProjectByRoot(rootKey, rootPath, name) {
-        const findByKey = async () => {
-            const rows = await this.queryFirst(`SELECT id, created_at FROM project WHERE root_key = $rk ORDER BY created_at ASC LIMIT 1`, { rk: rootKey });
-            return rows[0]?.id ? String(rows[0].id) : "";
-        };
+        const findByKey = () => this.findProjectByRoot(rootKey);
         const existing = await findByKey();
         if (existing)
             return existing;

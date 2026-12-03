@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SurrealStore } from "../src/engine/surreal.js";
-import { adoptHookCwd, ensureSessionProject, restoreSessionCwd, SHARED_SESSION_IDS, __resetProjectIdentityForTest } from "../src/engine/project-identity.js";
+import { adoptHookCwd, ensureSessionProject, resolveProjectRoot, restoreSessionCwd, SHARED_SESSION_IDS, UNAVAILABLE_LOOKUP_MS, __resetProjectIdentityForTest } from "../src/engine/project-identity.js";
 import { isIgnoredProject, _resetPrivacyCache, type PrivacyConfig } from "../src/engine/redact.js";
 import { GlobalPluginState, SessionState as RealSessionState } from "../src/engine/state.js";
 import { handleStop } from "../src/hook-handlers/stop.js";
@@ -246,35 +246,109 @@ describe("recovery bookkeeping", () => {
     expect(fn.mock.calls).toEqual([["claude-session-5"]]);
   });
 
-  it("a store that is connected but not available is still asked: the lookup is two reads and needs no schema", async () => {
+  it("a store that is connected but not available is still asked for a session that has no directory", async () => {
     const fn = vi.fn(async () => "project:mine");
-    const ensureProjectByRoot = vi.fn(async () => "project:from_cwd");
-    const degraded = { isAvailable: () => false, isConnected: () => true, projectOfSession: fn, ensureProjectByRoot, stampSessionProject: vi.fn(async () => undefined) } as never;
+    const findProjectByRoot = vi.fn(async () => "project:of_dir");
+    const degraded = { isAvailable: () => false, isConnected: () => true, projectOfSession: fn, findProjectByRoot } as never;
     const lost = fresh("claude-session-6");
     expect(await ensureSessionProject(degraded, lost)).toBe("project:mine");
     expect(lost.projectId).toBe("project:mine");
-    // A session that has a directory uses its row too. Resolving from the
-    // directory can create the project row: that is left to an available store.
-    const withCwd = fresh("claude-session-7", { cwd: dir("spr-deg-") });
-    expect(await ensureSessionProject(degraded, withCwd)).toBe("project:mine");
-    expect(withCwd.projectId).toBe("project:mine");
-    expect(fn.mock.calls).toEqual([["claude-session-6"], ["claude-session-7"]]);
-    expect(ensureProjectByRoot).not.toHaveBeenCalled();
+    expect(fn.mock.calls).toEqual([["claude-session-6"]]);
+    expect(findProjectByRoot).not.toHaveBeenCalled();
   });
 
-  it("a session with a directory and no project on its row gets one from the directory once the store is available", async () => {
-    const fn = vi.fn(async () => "");
+  it("through such a store a session with a directory gets the project that exists for the directory: read-only, and never its row's", async () => {
+    const where = dir("spr-deg-");
+    const { rootKey } = await resolveProjectRoot(where);
+    const row = vi.fn(async () => "project:the_row_says");
+    const findProjectByRoot = vi.fn(async () => "project:of_dir");
+    const ensureProjectByRoot = vi.fn(async () => "project:created");
+    const stampSessionProject = vi.fn(async () => undefined);
+    const degraded = { isAvailable: () => false, isConnected: () => true, projectOfSession: row, findProjectByRoot, ensureProjectByRoot, stampSessionProject } as never;
+    const s = fresh("claude-session-7", { cwd: where, surrealSessionId: "session:abc" });
+    expect(await ensureSessionProject(degraded, s)).toBe("project:of_dir");
+    expect(s.projectId).toBe("project:of_dir");
+    expect(findProjectByRoot.mock.calls).toEqual([[rootKey]]);
+    // nothing is created, claimed or stamped, and the row is not consulted
+    expect(ensureProjectByRoot).not.toHaveBeenCalled();
+    expect(stampSessionProject).not.toHaveBeenCalled();
+    expect(row).not.toHaveBeenCalled();
+  });
+
+  it("a directory with no project yet resolves to nothing there (not to the row's project), is asked for again, and gets its project once the store is available", async () => {
+    const row = vi.fn(async () => "project:the_row_says");
+    const findProjectByRoot = vi.fn(async () => "");
     const ensureProjectByRoot = vi.fn(async () => "project:from_cwd");
     let available = false;
-    const st = { isAvailable: () => available, isConnected: () => true, projectOfSession: fn, ensureProjectByRoot, stampSessionProject: vi.fn(async () => undefined) } as never;
+    const st = { isAvailable: () => available, isConnected: () => true, projectOfSession: row, findProjectByRoot, ensureProjectByRoot, stampSessionProject: vi.fn(async () => undefined) } as never;
     const s = fresh("claude-session-8", { cwd: dir("spr-deg2-") });
     for (let i = 0; i < 3; i++) expect(await ensureSessionProject(st, s)).toBe("");
-    expect(fn).toHaveBeenCalledTimes(1); // the definite miss is remembered
+    expect(findProjectByRoot).toHaveBeenCalledTimes(3); // no miss is remembered
+    expect(s.projectRecoveryMissed).toBeFalsy();
+    expect(s.projectId).toBe("");
+    expect(row).not.toHaveBeenCalled();
     expect(ensureProjectByRoot).not.toHaveBeenCalled();
     available = true;
     expect(await ensureSessionProject(st, s)).toBe("project:from_cwd");
     expect(ensureProjectByRoot).toHaveBeenCalledTimes(1);
-    expect(fn).toHaveBeenCalledTimes(1); // and the row is not asked again
+  });
+
+  it("without a connection a session with a directory is not looked up either, and a project a hook set meanwhile is kept", async () => {
+    const findProjectByRoot = vi.fn(async () => "project:of_dir");
+    const s = fresh("claude-session-9", { cwd: dir("spr-deg3-") });
+    expect(await ensureSessionProject({ isAvailable: () => false, isConnected: () => false, findProjectByRoot } as never, s)).toBe("");
+    expect(findProjectByRoot).not.toHaveBeenCalled();
+    const racing = { isAvailable: () => false, isConnected: () => true, findProjectByRoot: async () => { s.projectId = "project:from_hook"; return "project:of_dir"; } } as never;
+    expect(await ensureSessionProject(racing, s)).toBe("project:from_hook");
+    expect(s.projectId).toBe("project:from_hook");
+  });
+
+  it("never throws, whatever the store lacks or does", async () => {
+    // a stand-in with no isConnected at all, and lookups that throw
+    const bare = { isAvailable: () => false } as never;
+    await expect(ensureSessionProject(bare, fresh("claude-session-10"))).resolves.toBe("");
+    await expect(ensureSessionProject(bare, fresh("claude-session-11", { cwd: dir("spr-deg4-") }))).resolves.toBe("");
+    const boom = { isAvailable: () => false, isConnected: () => true, projectOfSession: async () => { throw new Error("db away"); }, findProjectByRoot: async () => { throw new Error("db away"); } } as never;
+    const a = fresh("claude-session-12"), b = fresh("claude-session-13", { cwd: dir("spr-deg5-") });
+    await expect(ensureSessionProject(boom, a)).resolves.toBe("");
+    await expect(ensureSessionProject(boom, b)).resolves.toBe("");
+    expect(a.projectRecoveryMissed).toBeFalsy();
+  });
+
+  it("through a store that is not available a lookup waits UNAVAILABLE_LOOKUP_MS at most and remembers nothing; an available store is not cut short", async () => {
+    expect(UNAVAILABLE_LOOKUP_MS).toBe(3_000);
+    // Only the timers the cap uses are faked: git (which names the directory's
+    // root) runs for real, and is waited for with setImmediate.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const never = () => new Promise<string>(() => {});
+      const row = vi.fn(never), byRoot = vi.fn(never);
+      const degraded = { isAvailable: () => false, isConnected: () => true, projectOfSession: row, findProjectByRoot: byRoot } as never;
+      for (const [label, s, fn] of [["the row", fresh("claude-session-14"), row], ["the directory", fresh("claude-session-15", { cwd: dir("spr-deg6-") }), byRoot]] as const) {
+        let out: string | undefined;
+        void ensureSessionProject(degraded, s).then((v) => { out = v; });
+        for (let i = 0; i < 200_000 && fn.mock.calls.length === 0; i++) await new Promise<void>((r) => setImmediate(r));
+        expect(fn, label).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(UNAVAILABLE_LOOKUP_MS - 1);
+        expect(out, label).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(out, label).toBe("");
+        expect(s.projectId, label).toBe("");
+        expect(s.projectRecoveryMissed, label).toBeFalsy();
+      }
+      // the same lookup through an available store is waited for
+      let late: string | undefined;
+      let answer!: (v: string) => void;
+      const available = { isAvailable: () => true, projectOfSession: () => new Promise<string>((r) => { answer = r; }) } as never;
+      void ensureSessionProject(available, fresh("claude-session-16")).then((v) => { late = v; });
+      await vi.advanceTimersByTimeAsync(UNAVAILABLE_LOOKUP_MS * 10);
+      expect(late).toBeUndefined();
+      answer("project:slow");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(late).toBe("project:slow");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -326,7 +400,7 @@ function fakeStore(opts: {
   queryFirst?: (sql: string, b?: Record<string, unknown>) => unknown[] | Promise<unknown[]>;
   queryBatch?: (stmts: string[], b?: Record<string, unknown>) => unknown[][] | Promise<unknown[][]>;
 } = {}) {
-  const real = new SurrealStore({ url: "ws://127.0.0.1:0/rpc", ns: "t", db: "t", user: "u", pass: "p" } as never);
+  const real = new SurrealStore({ url: "ws://127.0.0.1:0/rpc", ns: "t", db: "t", user: "u", pass: "p" } as never, { skipSupervisorRegister: true });
   const queryFirst = vi.fn(async (sql: string, b?: Record<string, unknown>) => (opts.queryFirst ? await opts.queryFirst(sql, b) : []));
   const queryBatch = vi.fn(async (stmts: string[], b?: Record<string, unknown>) => (opts.queryBatch ? await opts.queryBatch(stmts, b) : stmts.map(() => [])));
   const s = real as unknown as Record<string, unknown>;
@@ -380,6 +454,21 @@ describe("projectOfSession: what it asks the database and what it accepts", () =
       await expect(st.projectOfSession("s")).resolves.toBe("");
       expect(queryFirst).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("findProjectByRoot is one read: the oldest project row that carries the root key", async () => {
+    const { store: st, queryFirst } = fakeStore({ queryFirst: () => [{ id: "project:abc", created_at: "2026-01-01T00:00:00Z" }] });
+    expect(await st.findProjectByRoot("k1")).toBe("project:abc");
+    expect(queryFirst.mock.calls.length).toBe(1);
+    expect(flat(queryFirst.mock.calls[0][0])).toBe("SELECT id, created_at FROM project WHERE root_key = $rk ORDER BY created_at ASC LIMIT 1");
+    expect(queryFirst.mock.calls[0][1]).toEqual({ rk: "k1" });
+    const none = fakeStore({ queryFirst: () => [] });
+    expect(await none.store.findProjectByRoot("k2")).toBe("");
+    // and it is the first thing the creating route asks, with the same statement
+    const creating = fakeStore({ queryFirst: () => [{ id: "project:abc", created_at: "x" }] });
+    expect(await creating.store.ensureProjectByRoot("k3", "/somewhere", "somewhere")).toBe("project:abc");
+    expect(creating.queryFirst.mock.calls.length).toBe(1);
+    expect(flat(creating.queryFirst.mock.calls[0][0])).toBe("SELECT id, created_at FROM project WHERE root_key = $rk ORDER BY created_at ASC LIMIT 1");
   });
 
   it("asks nothing for an empty session id", async () => {
@@ -637,14 +726,17 @@ describe("the dispatchers call it", () => {
 
 // ── The store's first connect ────────────────────────────────────────────
 // The store reports itself available only once its schema has been applied.
-// Until then (and for good, when the schema apply fails) a connected store
-// still answers queries, and the tools that do not ask run and write. The
-// project lookup did ask, and was skipped: found by the live check of the fix
-// above (the tool call that followed the daemon restart still had no project)
-// and, for the store whose schema apply failed, in review. Two changes: the
-// lookup needs only a connection, and the daemon runs no tool while the
-// store's first connect is in flight (before the connection is up there is
-// nothing to look the project up with).
+// Until then (and until its next reconnect, when the schema apply fails) a
+// connected store still answers queries, and the tools that do not ask run
+// and write. The project lookup did ask, and was skipped: found by the live
+// check of the fix above (the tool call that followed the daemon restart
+// still had no project) and, for the store whose schema apply failed, in
+// review. Three changes. Through a connected store that is not available a
+// session is still given its project, read-only: its row's when it has no
+// directory, the one that exists for its directory when it has. The daemon
+// runs no tool while the store's first connect is in flight (before the
+// connection is up there is nothing to look the project up with). And that
+// first connect always ends.
 
 describe("no tool call is served while the store's first connect is in flight", () => {
   const offline = () => new SurrealStore({ url: "ws://127.0.0.1:0/rpc", ns: "t", db: "t", user: "u", pass: "p" } as never, { skipSupervisorRegister: true }) as unknown as {
@@ -706,6 +798,129 @@ describe("no tool call is served while the store's first connect is in flight", 
     expect(st2.isStarting()).toBe(false);
   });
 
+  // A schema apply that a UNIQUE index rejects writes a diagnostic row. That
+  // write went through queryExec: when it hit its deadline during the first
+  // connect it started a reconnect, whose own schema apply came back to the
+  // same write and waited for that reconnect. Neither settled. The store said
+  // "starting" for good (the daemon then runs no tool, and never starts the
+  // API its hooks come through), and on a running store every later query
+  // hung. Found in review of the gate above.
+  type Wedged = ReturnType<typeof offline> & {
+    db: { query: unknown; close: unknown; connect: unknown };
+    runSchema: () => Promise<void>;
+    zombieSuspect: boolean;
+    queryFirst(sql: string): Promise<unknown[]>;
+  };
+  const UNIQUE = "Database index `x_unique` already contains 'a', with record `t:1`";
+  const wedged = (write: "deadline" | "ok") => {
+    const st = offline() as unknown as Wedged;
+    const seen = { connects: 0, schema: 0, queries: [] as Array<{ sql: string; data?: Record<string, unknown> }> };
+    st.connectWithTimeout = async () => {
+      seen.connects++;
+      Object.defineProperty(st.db, "isConnected", { configurable: true, get: () => true });
+      st.db.close = async () => undefined;
+      st.db.query = (sql: string, b?: { data?: Record<string, unknown> }) => {
+        seen.queries.push({ sql, data: b?.data });
+        return write === "ok" ? Promise.resolve([[]]) : Promise.reject(new Error("SurrealDB query deadline exceeded after 60000ms"));
+      };
+    };
+    st.runSchema = async () => { seen.schema++; throw new Error(UNIQUE); };
+    const records = () => seen.queries.filter((q) => q.sql.includes("maintenance_runs"));
+    return { st, seen, records };
+  };
+  const settled = (p: Promise<unknown>, ms = 8_000) => Promise.race([
+    p.then(() => "resolved", (e: Error) => `rejected: ${e.message}`),
+    new Promise<string>((r) => setTimeout(() => r("NEVER SETTLED"), ms)),
+  ]);
+
+  it("the first connect ends when a unique index rejects the schema and the diagnostic row cannot be written", async () => {
+    const { st, seen, records } = wedged("deadline");
+    expect(await settled(st.initialize())).toBe(`rejected: ${UNIQUE}`);
+    expect(st.isStarting()).toBe(false);
+    // one connect: nothing inside the first connect starts a reconnect
+    expect(seen.connects).toBe(1);
+    expect(seen.schema).toBe(1);
+    expect(seen.queries.length).toBe(1);
+    expect(records()[0].sql).toBe("USE NS t DB t; CREATE maintenance_runs CONTENT $data");
+    expect(records()[0].data).toMatchObject({ job: "schema_apply_wedge", status: "error" });
+    expect(String(records()[0].data?.error)).toContain("node scripts/predeploy-dedup.mjs --apply");
+  });
+
+  it("so does a reconnect of a store whose schema never applied, and the queries behind it", async () => {
+    const { st, seen, records } = wedged("deadline");
+    st.runSchema = async () => { seen.schema++; throw new Error("schema deadline"); };
+    await st.initialize().catch(() => undefined); // degraded: connected, no schema
+    expect(st.isAvailable()).toBe(false);
+    expect(st.isConnected()).toBe(true);
+    st.runSchema = async () => { seen.schema++; throw new Error(UNIQUE); };
+    // A query hits its deadline: the store reconnects, the schema is rejected
+    // again, and the row is tried again because no write of it has succeeded.
+    expect(await settled(st.queryFirst("RETURN 1"))).toMatch(/^rejected: SurrealDB query deadline exceeded/);
+    expect(await settled(st.queryFirst("RETURN 2"))).toMatch(/^rejected: SurrealDB query deadline exceeded/);
+    expect(seen.connects).toBeGreaterThan(1);
+    expect(records().length).toBeGreaterThan(1);
+  }, 30_000);
+
+  it("the diagnostic row is written once per store, however often the schema is rejected", async () => {
+    const { st, seen, records } = wedged("ok");
+    expect(await settled(st.initialize())).toBe(`rejected: ${UNIQUE}`);
+    expect(records().length).toBe(1);
+    for (let i = 0; i < 3; i++) {
+      st.zombieSuspect = true; // as after a query deadline: the next query reconnects and tries the schema again
+      expect(await settled(st.queryFirst("RETURN 1"))).toBe("resolved");
+    }
+    expect(seen.schema).toBe(4);
+    expect(records().length).toBe(1);
+  });
+
+  it("whatever the database does, the first connect ends within 277 seconds", async () => {
+    // 5 for the handshake, then three schema attempts of 30 + 60 with 0.5 and
+    // 1.5 between them. The daemon answers "still initializing" for this long
+    // at most.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const never = () => new Promise<never>(() => {});
+      const start = (st: Wedged) => { const box: { out?: string } = {}; void st.initialize().then(() => { box.out = "connected"; }, (e: Error) => { box.out = e.message; }); return box; };
+
+      // a handshake that never completes is given up after 5 seconds
+      const a = offline() as unknown as Wedged;
+      a.db.connect = never;
+      const ra = start(a);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(ra.out).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ra.out).toBe("SurrealDB connect deadline exceeded after 5000ms");
+      expect(a.isStarting()).toBe(false);
+
+      // connected, and no query is ever answered
+      const b = offline() as unknown as Wedged;
+      b.db.connect = async () => undefined;
+      b.db.query = never;
+      const rb = start(b);
+      await vi.advanceTimersByTimeAsync(271_999);
+      expect(rb.out).toBeUndefined();
+      expect(b.isStarting()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rb.out).toBe("SurrealDB schema apply deadline exceeded after 60000ms");
+      expect(b.isStarting()).toBe(false);
+
+      // a unique index rejects the schema, and the diagnostic row is never answered: 10 seconds, no retry
+      const c = offline() as unknown as Wedged;
+      c.db.connect = async () => undefined;
+      let n = 0;
+      c.db.query = () => (++n === 1 ? Promise.resolve([]) : n === 2 ? Promise.reject(new Error(UNIQUE)) : never());
+      const rc = start(c);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(rc.out).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rc.out).toBe(UNIQUE);
+      expect(n).toBe(3);
+      expect(c.isStarting()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   const sameDatabase = () => new SurrealStore({
     url: URL,
     get httpUrl() { return URL.replace("ws://", "http://").replace("wss://", "https://").replace("/rpc", ""); },
@@ -752,9 +967,11 @@ describe("no tool call is served while the store's first connect is in flight", 
   });
 
   itDb("a store whose schema apply failed still gives a session its project, and a finding written there is stored under it", async () => {
-    // Connected, never available: the state lasts until the connection drops.
-    // Until 0.9.4 every session, with or without a directory, had no project
-    // in it, and record_finding stored its rows with none.
+    // Connected, never available: the state lasts until the store next
+    // reconnects. Until 0.9.4 every session, with or without a directory, had
+    // no project in it, and record_finding stored its rows with none. Now the
+    // one without a directory gets its row's project, and the one with a
+    // directory the project that exists for it.
     const cwd = dir("spr-g-");
     const project = await liveSession("spr-degraded", cwd);
     const degraded = sameDatabase();
@@ -782,6 +999,54 @@ describe("no tool call is served while the store's first connect is in flight", 
         const row = (await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM ${res.memory_id}`))[0];
         expect(String(row.project_id), label).toBe(project);
       }
+    } finally {
+      await degraded.dispose().catch(() => undefined);
+    }
+  });
+
+  itDb("against a database the diagnostic row is really written, by the one direct query", async () => {
+    const wedge = sameDatabase();
+    (wedge as unknown as { runSchema: () => Promise<void> }).runSchema = async () => { throw new Error(UNIQUE); };
+    const rows = () => store!.queryFirst<{ job: string; status: string; error: string }>(`SELECT job, status, error FROM maintenance_runs WHERE job = 'schema_apply_wedge'`);
+    const before = (await rows()).length;
+    try {
+      await expect(wedge.initialize()).rejects.toThrow(UNIQUE);
+      expect(wedge.isStarting()).toBe(false);
+      const after = await rows();
+      expect(after.length).toBe(before + 1);
+      for (const r of after) expect(r).toMatchObject({ job: "schema_apply_wedge", status: "error" });
+      expect(after.some((r) => r.error.includes("node scripts/predeploy-dedup.mjs --apply") && r.error.includes("x_unique"))).toBe(true);
+    } finally {
+      await wedge.dispose().catch(() => undefined);
+    }
+  });
+
+  itDb("in that state the directory decides, not the row, and nothing is created through the store", async () => {
+    const dirA = dir("spr-h-"), dirB = dir("spr-i-"), dirNew = dir("spr-j-");
+    const projectA = await liveSession("spr-moved", dirA);
+    const projectB = await liveSession("spr-elsewhere", dirB);
+    expect(projectB).not.toBe(projectA);
+    const degraded = sameDatabase();
+    (degraded as unknown as { runSchema: () => Promise<void> }).runSchema = async () => { throw new Error("schema deadline (forced)"); };
+    try {
+      await expect(degraded.initialize()).rejects.toThrow("schema deadline (forced)");
+      expect(degraded.isAvailable()).toBe(false);
+      expect(degraded.isConnected()).toBe(true);
+      const projects = async () => (await store!.queryFirst<{ n: number }>(`SELECT count() AS n FROM project GROUP ALL`))[0]?.n ?? 0;
+      const before = await projects();
+      // The conversation began in A, as its row says, and is in B now.
+      const moved = Object.assign(new RealSessionState("spr-moved", "spr-moved"), { cwd: dirB });
+      expect(await ensureSessionProject(degraded, moved)).toBe(projectB);
+      // A directory no project exists for: none, and none is created.
+      const unseen = Object.assign(new RealSessionState("spr-moved", "spr-moved"), { cwd: dirNew });
+      expect(await ensureSessionProject(degraded, unseen)).toBe("");
+      expect(unseen.projectId).toBe("");
+      expect(await projects()).toBe(before);
+      // Through an available store the same session gets one for it.
+      const created = await ensureSessionProject(store!, unseen);
+      expect(created).toMatch(/^project:/);
+      expect([projectA, projectB]).not.toContain(created);
+      expect(await projects()).toBe(before + 1);
     } finally {
       await degraded.dispose().catch(() => undefined);
     }

@@ -1162,7 +1162,7 @@ async function main(): Promise<void> {
       // from the start of boot, and a client sends as soon as it does. Until
       // the connection is up the session's project cannot be looked up, so
       // the tool would run without one, and its first query would open a
-      // second connection alongside the one being made. (Once connected, the
+      // second connection in place of the one being made. (Once connected, the
       // project is found even before the schema is in place: see
       // ensureSessionProject.) Hooks need no such check: the HTTP API that
       // serves them starts only after this step.

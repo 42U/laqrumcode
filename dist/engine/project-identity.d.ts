@@ -14,7 +14,9 @@
  * lazily whenever a session reaches UserPromptSubmit or a tool call with no
  * project yet, and at Stop for a session that had lost its cwd. A session
  * that reaches a tool call with no cwd (its in-memory state was lost) gets
- * the project its own session row records instead.
+ * the project its own session row records instead. Through a store that is
+ * connected but not available nothing is created: a session with a cwd gets
+ * the project that already exists for that directory, or none.
  */
 import type { SurrealStore } from "./surreal.js";
 import type { SessionState } from "./state.js";
@@ -64,18 +66,27 @@ export declare function ensureProjectForCwd(store: SurrealStore, cwd: string): P
  * back from there (recoverSessionProject). The working directory itself comes
  * back with the session's next Stop hook (restoreSessionCwd) or prompt.
  *
- * The row is also what a session with a cwd gets while the store is connected
- * but not available — its schema apply failed, or has not finished. Resolving
- * from the cwd can create the project row, so it is left to a store whose
- * schema is in place; but the tools and hooks that do not ask isAvailable()
- * run against such a store all the same, and until 0.9.4 they ran, and wrote,
- * without a project for as long as it stayed that way.
+ * A store can be connected and not available: its schema apply failed, or
+ * has not finished. The tools and hooks that do not ask isAvailable() run
+ * against such a store all the same, and until 0.9.4 they ran, and wrote,
+ * without a project for as long as it stayed that way. Resolving from the cwd
+ * can create or claim the project row, which is left to a store whose schema
+ * is in place; so through such a store a session with a cwd gets the project
+ * that already exists for the directory (existingProjectForCwd), and one
+ * without a cwd gets its row's project as above. The row is not used for a
+ * session that has a cwd: a conversation that has moved to another project's
+ * directory would get, and keep, the project it started in.
  */
 export declare function ensureSessionProject(store: SurrealStore, session: SessionState): Promise<string>;
 /** Ids used when a caller sends no session id (hooks, the daemon's tool
  *  wrapper, the single-process server). They name no one session, so a
  *  session row carrying one says nothing about who is calling. */
 export declare const SHARED_SESSION_IDS: ReadonlySet<string>;
+/** How long a lookup may take through a store that is not available. Such a
+ *  store can be reconnecting, and trying its schema again, on every query; a
+ *  lookup then gives up for this call, with nothing remembered, so that it
+ *  holds a tool call or the Stop hook for this long at most. */
+export declare const UNAVAILABLE_LOOKUP_MS = 3000;
 /**
  * Give a session the working directory its hook payload reports, when it has
  * none. Returns true when it set one.
