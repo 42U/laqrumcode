@@ -30,6 +30,7 @@ import { assertRecordId } from "../engine/surreal.js";
 import { getDrainBinding, isRegisteredDrainSession, isRetiredDrainSession, boundDrainItem, drainSessionUsesModel, UNREGISTERED_DRAIN_REFUSAL, } from "../engine/drain-registry.js";
 import { parseSegmentArg, segmentErrorResult, planFetchPayload, renderSegment, outOfRangeError, logSegmented, resolveFetchSegmentMaxChars, rememberSessionSegments, sessionSegmentPlan, forgetSessionSegments, } from "./fetch-segments.js";
 import { MAX_WORK_ATTEMPTS, MAX_DRAIN_REFUNDS, PARKED_WORK_JOB } from "../engine/work-queue.js";
+import { orphanProject } from "../engine/deferred-cleanup.js";
 export { MAX_WORK_ATTEMPTS, MAX_DRAIN_REFUNDS, PARKED_WORK_JOB };
 const MAINTENANCE_ERROR = "error";
 const QUEUE_DONE = { empty: true, message: "No pending work items. You are done." };
@@ -1737,6 +1738,30 @@ export async function readSoulGenerateInputs(store) {
         store.queryFirst(`SELECT content FROM monologue ORDER BY timestamp DESC LIMIT 10`).catch(() => []),
     ]);
 }
+/** An extraction item that carries no project takes the one its session row
+ *  records, as an item queued now does (deferred-cleanup.ts). Items queued at
+ *  session start by a version before 0.9.4 carry none, and the queue's unique
+ *  index keeps a later item, with its project, from being queued beside one
+ *  that is still waiting. Without this, an item still waiting when an install
+ *  is upgraded is extracted without a project and its handoff note is not
+ *  written. An item that names no session row, a row without a project, a
+ *  lookup that fails: the item stays as it is. */
+export async function adoptSessionRowProject(item, store) {
+    if (item.project_id)
+        return;
+    const row = String(item.surreal_session_id ?? "");
+    if (!/^session:[a-zA-Z0-9_]+$/.test(row))
+        return;
+    try {
+        const rows = await store.queryFirst(`SELECT project_id FROM ${row}`);
+        const project = orphanProject(rows[0]?.project_id);
+        if (project)
+            item.project_id = project;
+    }
+    catch (e) {
+        swallow.warn("pending-work:adoptSessionRowProject", e);
+    }
+}
 /** Store the extractor's handoff note as a project-scoped `handoff` memory.
  *
  *  Bounded and inert by design: the note is model-written from transcript text,
@@ -1864,6 +1889,9 @@ async function commitResults(item, results, state) {
             if (quoteCheck.dropped > 0) {
                 log.warn(`[pending_work] dropped ${quoteCheck.dropped} correction/preference entr(y/ies) whose user_quote is not in a user turn, for ${item.session_id}`);
             }
+            // Before anything is written with the item's project: an item queued
+            // without one takes its session row's (see adoptSessionRowProject).
+            await adoptSessionRowProject(item, store);
             const prior = { conceptNames: [], artifactPaths: [], skillNames: [] };
             const counts = await writeExtractionResults(extractionData, item.session_id, store, embeddings, prior, item.task_id, item.project_id);
             if (item.work_type === "coalesced_extraction") {

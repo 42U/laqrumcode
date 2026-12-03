@@ -158,6 +158,18 @@ export declare function readSoulGenerateInputs(store: Pick<SurrealStore, "queryF
         content: string;
     }>
 ]>;
+/** An extraction item that carries no project takes the one its session row
+ *  records, as an item queued now does (deferred-cleanup.ts). Items queued at
+ *  session start by a version before 0.9.4 carry none, and the queue's unique
+ *  index keeps a later item, with its project, from being queued beside one
+ *  that is still waiting. Without this, an item still waiting when an install
+ *  is upgraded is extracted without a project and its handoff note is not
+ *  written. An item that names no session row, a row without a project, a
+ *  lookup that fails: the item stays as it is. */
+export declare function adoptSessionRowProject(item: {
+    project_id?: string;
+    surreal_session_id?: string;
+}, store: Pick<SurrealStore, "queryFirst">): Promise<void>;
 export declare function isJunkExtractionText(s: unknown): boolean;
 export declare function handleCreateKnowledgeGems(state: GlobalPluginState, session: SessionState, args: Record<string, unknown>): Promise<{
     content: Array<{

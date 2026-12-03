@@ -54,6 +54,7 @@ import {
 } from "./fetch-segments.js";
 
 import { MAX_WORK_ATTEMPTS, MAX_DRAIN_REFUNDS, PARKED_WORK_JOB } from "../engine/work-queue.js";
+import { orphanProject } from "../engine/deferred-cleanup.js";
 export { MAX_WORK_ATTEMPTS, MAX_DRAIN_REFUNDS, PARKED_WORK_JOB };
 const MAINTENANCE_ERROR = "error";
 
@@ -1926,6 +1927,30 @@ export async function readSoulGenerateInputs(store: Pick<SurrealStore, "queryFir
   ]);
 }
 
+/** An extraction item that carries no project takes the one its session row
+ *  records, as an item queued now does (deferred-cleanup.ts). Items queued at
+ *  session start by a version before 0.9.4 carry none, and the queue's unique
+ *  index keeps a later item, with its project, from being queued beside one
+ *  that is still waiting. Without this, an item still waiting when an install
+ *  is upgraded is extracted without a project and its handoff note is not
+ *  written. An item that names no session row, a row without a project, a
+ *  lookup that fails: the item stays as it is. */
+export async function adoptSessionRowProject(
+  item: { project_id?: string; surreal_session_id?: string },
+  store: Pick<SurrealStore, "queryFirst">,
+): Promise<void> {
+  if (item.project_id) return;
+  const row = String(item.surreal_session_id ?? "");
+  if (!/^session:[a-zA-Z0-9_]+$/.test(row)) return;
+  try {
+    const rows = await store.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM ${row}`);
+    const project = orphanProject(rows[0]?.project_id);
+    if (project) item.project_id = project;
+  } catch (e) {
+    swallow.warn("pending-work:adoptSessionRowProject", e);
+  }
+}
+
 /** Store the extractor's handoff note as a project-scoped `handoff` memory.
  *
  *  Bounded and inert by design: the note is model-written from transcript text,
@@ -2063,6 +2088,9 @@ async function commitResults(
       if (quoteCheck.dropped > 0) {
         log.warn(`[pending_work] dropped ${quoteCheck.dropped} correction/preference entr(y/ies) whose user_quote is not in a user turn, for ${item.session_id}`);
       }
+      // Before anything is written with the item's project: an item queued
+      // without one takes its session row's (see adoptSessionRowProject).
+      await adoptSessionRowProject(item, store);
       const prior: PriorExtractions = { conceptNames: [], artifactPaths: [], skillNames: [] };
       const counts = await writeExtractionResults(
         extractionData as Record<string, any>,

@@ -33,6 +33,7 @@ import { handleStop } from "../src/hook-handlers/stop.js";
 import { handlePreCompact } from "../src/hook-handlers/pre-compact.js";
 import { registerHookHandler, startHttpApi, stopHttpApi } from "../src/http-api.js";
 import { orphanProject, runDeferredCleanup } from "../src/engine/deferred-cleanup.js";
+import { adoptSessionRowProject, handleFetchPendingWork, handleCommitWorkResults } from "../src/tools/pending-work.js";
 import { backfillSessionScopedProjectIds, recoverProjectIdRows } from "../src/engine/recovery.js";
 import { handleRestoreSuperseded, resetRestoreBudgets, NOT_FOUND_HERE } from "../src/tools/restore-superseded.js";
 import { handleRecordFinding } from "../src/tools/record-finding.js";
@@ -2911,6 +2912,117 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     expect(Object.keys(bySession).sort()).toEqual(["spr-orphan-with", "spr-orphan-without"]);
     expect(bySession["spr-orphan-with"]).toBe(project);
     expect(bySession["spr-orphan-without"] ?? null).toBeNull();
+  });
+
+  // An item that was already waiting when the install was upgraded carries no
+  // project, and the queue's unique index refuses a second pending item of
+  // its kind for the conversation: the corrected item is never queued beside
+  // it. Such an item takes its session row's project when it is committed.
+
+  type QueuedItem = { project_id?: string; surreal_session_id?: string };
+  const rowStore = (answer: unknown[] | Error) => {
+    const queryFirst = vi.fn(async (_sql: string) => { if (answer instanceof Error) throw answer; return answer; });
+    return { st: { queryFirst } as never, queryFirst };
+  };
+
+  it("an item without a project takes the one its session row records", async () => {
+    for (const stored of ["project:abc123", { tb: "project", id: "abc123", toString: () => "project:abc123" }]) {
+      for (const none of [{}, { project_id: undefined }, { project_id: "" }, { project_id: null as unknown as string }]) {
+        const item: QueuedItem = { surreal_session_id: "session:abc", ...none };
+        const { st, queryFirst } = rowStore([{ project_id: stored }]);
+        await adoptSessionRowProject(item, st);
+        expect(item.project_id).toBe("project:abc123");
+        expect(queryFirst.mock.calls).toEqual([["SELECT project_id FROM session:abc"]]);
+      }
+    }
+    // The row may be named by a record link as well as by its text.
+    const linked = { surreal_session_id: { toString: () => "session:abc" } } as unknown as QueuedItem;
+    await adoptSessionRowProject(linked, rowStore([{ project_id: "project:abc123" }]).st);
+    expect(linked.project_id).toBe("project:abc123");
+  });
+
+  it("an item that carries a project keeps it, and its session row is not read", async () => {
+    const item: QueuedItem = { surreal_session_id: "session:abc", project_id: "project:own" };
+    const { st, queryFirst } = rowStore([{ project_id: "project:other" }]);
+    await adoptSessionRowProject(item, st);
+    expect(item.project_id).toBe("project:own");
+    expect(queryFirst).not.toHaveBeenCalled();
+  });
+
+  it("an item that names no session row, or something that is not one, is left as it is and nothing is read", async () => {
+    for (const named of [undefined, null, "", "session", "session:", "session:a b", "session:a-b", "session:abc\n", " session:abc", "memory:abc", "session:abc; UPDATE x", 42, {}]) {
+      const item = { surreal_session_id: named } as unknown as QueuedItem;
+      const { st, queryFirst } = rowStore([{ project_id: "project:abc123" }]);
+      await adoptSessionRowProject(item, st);
+      expect("project_id" in item, JSON.stringify(named)).toBe(false);
+      expect(queryFirst, JSON.stringify(named)).not.toHaveBeenCalled();
+    }
+  });
+
+  it("a session row without a project, with something else in that column, or that is not there, leaves the item without one", async () => {
+    for (const answer of [[], [{}], [{ project_id: null }], [{ project_id: "" }], [{ project_id: "memory:abc" }], [{ project_id: "project:" }], [{ project_id: "project:abc; UPDATE x" }], [{ project_id: 42 }]]) {
+      const item: QueuedItem = { surreal_session_id: "session:abc" };
+      await adoptSessionRowProject(item, rowStore(answer).st);
+      expect("project_id" in item, JSON.stringify(answer)).toBe(false);
+    }
+  });
+
+  it("a lookup that fails leaves the item as it is and does not fail the commit", async () => {
+    const item: QueuedItem = { surreal_session_id: "session:abc" };
+    await expect(adoptSessionRowProject(item, rowStore(new Error("the database did not answer")).st)).resolves.toBeUndefined();
+    expect("project_id" in item).toBe(false);
+  });
+
+  it("the commit of an extraction takes the session row's project before it writes anything under the item's project", () => {
+    const src = readFileSync(join(REPO, "src", "tools", "pending-work.ts"), "utf8");
+    const at = (text: string) => { expect(src.split(text).length - 1, text).toBe(1); return src.indexOf(text); };
+    // One call, a statement of its own.
+    const adopt = at("\n      await adoptSessionRowProject(item, store);\n");
+    // It is in the extraction branch of the commit.
+    const branch = src.lastIndexOf('\n    case "', adopt);
+    expect(src.slice(branch, branch + 40)).toContain('case "coalesced_extraction": {');
+    // Everything that branch writes under a project comes after it, in the same branch: the extracted rows, the handoff note, the reflection.
+    const writes = ["const counts = await writeExtractionResults(", "await commitHandoffNote(parsed.handoff_note, item, state);", "await commitReflection(parsed.reflection.slice(0, REFLECTION_MAX), item, state);"].map(at);
+    for (const w of writes) expect(w).toBeGreaterThan(adopt);
+    expect(src.slice(adopt, Math.max(...writes))).not.toContain('\n    case "');
+  });
+
+  itDb("end to end against a database: an item queued without a project is committed under its session row's project, handoff note included", async () => {
+    const project = await liveSession("spr-adopt-seed", dir("spr-m-"));
+    const commit = async (kc: string, row: string, rowProject: string | null) => {
+      await store!.queryExec(`CREATE ${row} SET agent_id = 'agent:test', kc_session_id = $kc, started_at = time::now() - 10m, cleanup_completed = true${rowProject ? ", project_id = $p" : ""}`, { kc, p: rowProject });
+      const turns = ["We agreed the mooring plan for berth four.", "Noted: bow lines first, then the springs.", "Next is the crane schedule.", "I will draft it tomorrow."];
+      for (let i = 0; i < turns.length; i++) {
+        await store!.queryExec(`CREATE turn SET session_id = $kc, role = $role, text = $text, timestamp = time::now() - <duration>$ago`, { kc, role: i % 2 ? "assistant" : "user", text: turns[i], ago: `${(turns.length - i) * 60}s` });
+      }
+      // As a version before 0.9.4 queued it at session start: no project. First in the queue.
+      await store!.queryExec(`CREATE pending_work SET work_type = 'coalesced_extraction', session_id = $kc, surreal_session_id = $row, status = 'pending', priority = -1, payload = { turn_count: 4, include_handoff: true, source: 'deferred_cleanup' }`, { kc, row });
+      const mine = String((await store!.queryFirst<{ id: string }>(`SELECT id FROM pending_work WHERE session_id = $kc AND work_type = 'coalesced_extraction'`, { kc }))[0].id);
+      const state = { store: store!, embeddings: { isAvailable: () => false } } as unknown as GlobalPluginState;
+      const fetched = JSON.parse((await handleFetchPendingWork(state, {} as SessionState, {})).content[0].text);
+      expect(fetched.work_type).toBe("coalesced_extraction");
+      expect((await store!.queryFirst<{ status: string }>(`SELECT status FROM ${mine}`))[0].status).toBe("processing");
+      const note = `Stopped after the mooring plan for berth four was agreed (${kc}); the crane schedule is next.`;
+      const out = JSON.parse((await handleCommitWorkResults(state, {} as SessionState, {
+        work_id: mine,
+        results: { concepts: [{ name: `mooring plan ${kc}`, content: `Berth four takes bow lines first, then the springs (${kc}).` }], handoff_note: note },
+      })).content[0].text);
+      expect(out.success, JSON.stringify(out)).toBe(true);
+      const notes = await store!.queryFirst<{ text: string; project_id?: unknown }>(`SELECT text, project_id FROM memory WHERE session_id = $kc AND category = 'handoff'`, { kc });
+      const concepts = await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM concept WHERE string::contains(content, $kc)`, { kc });
+      return { note, notes, concepts };
+    };
+    // The session row records a project: the note is written, under it, and is that project's latest; so is what was extracted.
+    const withRow = await commit("spr-adopt-with", "session:spr_adopt_with", project);
+    expect(withRow.notes.map((n) => [n.text, String(n.project_id)])).toEqual([[withRow.note, project]]);
+    expect((await store!.getLatestHandoff(project))?.text).toBe(withRow.note);
+    expect(withRow.concepts.length).toBeGreaterThan(0);
+    for (const c of withRow.concepts) expect(String(c.project_id)).toBe(project);
+    // The session row records none: as before, no note, and what was extracted has no project.
+    const without = await commit("spr-adopt-without", "session:spr_adopt_without", null);
+    expect(without.notes).toEqual([]);
+    expect(without.concepts.length).toBeGreaterThan(0);
+    for (const c of without.concepts) expect(c.project_id ?? null).toBeNull();
   });
 });
 
