@@ -1158,7 +1158,15 @@ async function main(): Promise<void> {
     handlerName: string,
   ) => {
     return async (params: unknown) => {
-      if (!globalState) {
+      // Not before the store's first connect has settled. The socket answers
+      // from the start of boot, and a client sends as soon as it does, so a
+      // call can arrive while the connection is up but the schema is still
+      // being applied: the store then reports itself unavailable, the
+      // session's project is not resolved, and the tool runs (its queries
+      // are answered) without one: a call made right after a daemon restart
+      // wrote unscoped rows. Hooks need no such check: the HTTP API that
+      // serves them starts only after this step.
+      if (!globalState || globalState.store.isStarting()) {
         const elapsed = Math.round((Date.now() - startedAt) / 1000);
         return {
           content: [{
@@ -1235,9 +1243,13 @@ async function main(): Promise<void> {
     handler: (state: GlobalPluginState, payload: Record<string, unknown>) => Promise<HookResponse>,
   ) => {
     return async (params: unknown) => {
-      if (!globalState) {
+      if (!globalState || globalState.store.isStarting()) {
         // Hooks fail-open: return an empty hookSpecificOutput so Claude Code's
-        // pipeline isn't blocked by a still-initializing daemon.
+        // pipeline isn't blocked by a still-initializing daemon. That includes
+        // the store's first connect, for the reason given in wrapToolHandler.
+        // Claude Code's hooks do not come this way (the hook script posts to
+        // the HTTP API, which starts after that step); scripts/live-fire.mjs
+        // does.
         return {};
       }
       const payload = (params ?? {}) as Record<string, unknown>;
@@ -1321,7 +1333,8 @@ async function main(): Promise<void> {
   // Server is up and serving meta.* immediately. Stack initialization runs
   // async — clients that connect during this window see bootstrapPhase
   // progressing through the real lifecycle (npm-install → ... → ready).
-  // Tool handlers return "still initializing" until globalState is set.
+  // Tool handlers return "still initializing" until globalState is set and
+  // the store's first connect has settled (connected, or failed).
   initializeStack(() => server.getStats().activeClients).catch((err) => {
     log.error("[daemon] initializeStack rejected:", err);
     setBootstrapPhase("failed", err instanceof Error ? err : new Error(String(err)));

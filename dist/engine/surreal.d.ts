@@ -169,6 +169,9 @@ export declare class SurrealStore {
     private reconnecting;
     private shutdownFlag;
     private initialized;
+    /** True while initialize() — the first connect and schema apply — is in
+     *  flight. See isStarting(). */
+    private starting;
     /** S1: true ONLY after runSchema() has resolved against the live connection.
      *  isAvailable() gates on this so a connect-OK-but-schema-FAILED store reports
      *  unavailable (degraded mode) instead of serving writes ungated for the
@@ -192,6 +195,20 @@ export declare class SurrealStore {
     private connectWithTimeout;
     /** Connect and run schema. Returns true if a new connection was made, false if already initialized. */
     initialize(): Promise<boolean>;
+    /**
+     * True while initialize() is in flight: from the moment the first connect
+     * starts until it has settled either way (connected with the schema
+     * applied, or failed).
+     *
+     * For most of that time the connection is already up while the schema is
+     * still being applied, so isAvailable() says false and yet a query is
+     * answered. A caller that skips its own store work on isAvailable() and
+     * then hands over to code that queries anyway gets the two out of step: the
+     * daemon resolved no project for a tool call (store "unavailable") and the
+     * tool then ran, and wrote, without one. The daemon therefore serves no
+     * tool call while this is true. Not true during a later reconnect.
+     */
+    isStarting(): boolean;
     /** S1: run runSchema() with a small bounded retry, owning the schemaApplied
      *  flag. On success sets schemaApplied=true (MONOTONIC — T1: never reset to
      *  false, since the schema is idempotent and persists in the DB once applied);

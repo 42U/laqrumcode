@@ -467,6 +467,58 @@ describe("the dispatchers call it", () => {
     expect(daemon).toContain('server.register("hook.stop", wrapHookHandler(handleStop));');
   });
 
+  it("the daemon answers 'still initializing' instead of running a tool while the store is starting", () => {
+    const wrap = between(daemon, "const wrapToolHandler = (", "// All tool handlers wired through");
+    const gate = wrap.indexOf("if (!globalState || globalState.store.isStarting()) {");
+    const answer = wrap.indexOf("text: `laqrumcode daemon is still initializing (phase=${bootstrapPhase}, ${elapsed}s elapsed). Try again shortly.`,");
+    const got = wrap.indexOf("const session = globalState.getOrCreateSession(sessionId, sessionId);");
+    expect(gate).toBeGreaterThan(-1);
+    expect(answer).toBeGreaterThan(gate);
+    expect(got).toBeGreaterThan(answer);
+    // it is the wrapper's only test of globalState, and it comes first
+    expect(wrap.split("if (!globalState").length - 1).toBe(1);
+    expect(wrap.slice(wrap.indexOf("return async (params: unknown) => {"), gate).replace(/^\s*\/\/.*$/gm, "").trim()).toBe("return async (params: unknown) => {");
+  });
+
+  it("the JSON-RPC hook route answers nothing while the store is starting, as before the daemon has its state", () => {
+    const wrap = between(daemon, "const wrapHookHandler = (", 'server.register("hook.sessionStart"');
+    const gate = wrap.indexOf("if (!globalState || globalState.store.isStarting()) {");
+    const empty = wrap.indexOf("return {};");
+    const run = wrap.indexOf("return await handler(globalState, payload);");
+    expect(gate).toBeGreaterThan(-1);
+    expect(empty).toBeGreaterThan(gate);
+    expect(run).toBeGreaterThan(empty);
+    expect(wrap.split("if (!globalState").length - 1).toBe(1);
+    expect(wrap.split("return {};").length - 1).toBe(1);
+    // one wrapper, and every registered hook method goes through it
+    const registered = daemon.match(/server\.register\("hook\.[A-Za-z]+",[^\n]*/g) ?? [];
+    expect(registered.length).toBeGreaterThan(8);
+    for (const line of registered) expect(line).toMatch(/^server\.register\("hook\.[A-Za-z]+", wrapHookHandler\(/);
+  });
+
+  it("the store's first connect is the first thing the daemon waits for once it can serve a tool, and hooks are served only after it", () => {
+    // isStarting() covers the window only if nothing can run between the
+    // daemon creating its state (from when the wrapper lets a call through)
+    // and calling initialize(): no await in between.
+    const gap = between(daemon, "globalState = new GlobalPluginState(config, store, embeddings);", "await store.initialize();");
+    const code = gap.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).map((l) => l.replace(/\/\/.*$/, ""));
+    expect(code.length).toBeGreaterThan(20);
+    expect(code.filter((l) => /\bawait\b/.test(l))).toEqual([]);
+    // one first connect of the main store, and the hook API starts after it
+    expect(daemon.split("await store.initialize();").length - 1).toBe(1);
+    expect(daemon.indexOf("await startHttpApi(")).toBeGreaterThan(daemon.indexOf("await store.initialize();"));
+    expect(daemon.split("await startHttpApi(").length - 1).toBe(1);
+  });
+
+  it("the single-process server runs no tool before its whole boot is done", () => {
+    const call = between(legacy, "async function handleToolCall(", "\n}\n");
+    const gate = call.indexOf('if (!globalState || bootstrapPhase !== "ready") {');
+    expect(gate).toBeGreaterThan(-1);
+    expect(call.indexOf("const session = getSession();")).toBeGreaterThan(gate);
+    expect(legacy.indexOf('setBootstrapPhase("ready");')).toBeGreaterThan(legacy.indexOf("await store.initialize();"));
+    expect(legacy.split('setBootstrapPhase("ready");').length - 1).toBe(1);
+  });
+
   it("the conversation's last texts are set only after the session has its directory", () => {
     // PreCompact flushes session.lastUserText and session.lastAssistantText and
     // takes no directory of its own. That is safe only while every place that
@@ -535,6 +587,115 @@ describe("the dispatchers call it", () => {
     const setsCwd = prompt.indexOf('if (typeof payload.cwd === "string" && payload.cwd) session.cwd = payload.cwd;');
     expect(setsCwd).toBeGreaterThan(0);
     expect(setsCwd).toBeLessThan(prompt.indexOf("session.lastUserText = userPrompt"));
+  });
+});
+
+// ── The store's first connect ────────────────────────────────────────────
+// The daemon's socket answers from the start of boot and a client sends as
+// soon as it does. For most of the store's first connect the connection is
+// up while the schema is still being applied: isAvailable() says false, so
+// the tool wrapper resolved no project, and the tool's own queries are
+// answered, so it ran without one. Found by the live check of the fix above:
+// the tool call that followed the daemon restart still had no project.
+
+describe("no tool call is served while the store's first connect is in flight", () => {
+  const offline = () => new SurrealStore({ url: "ws://127.0.0.1:0/rpc", ns: "t", db: "t", user: "u", pass: "p" } as never) as unknown as {
+    isStarting(): boolean; isAvailable(): boolean; initialize(): Promise<boolean>;
+    connectWithTimeout: () => Promise<void>; applySchemaWithRetry: () => Promise<void>;
+  };
+  const turn = () => new Promise<void>((r) => setImmediate(r));
+
+  it("the store is starting from the call to initialize() until the connect fails", async () => {
+    const st = offline();
+    expect(st.isStarting()).toBe(false);
+    let fail!: (e: Error) => void;
+    st.connectWithTimeout = () => new Promise<void>((_, reject) => { fail = reject; });
+    const init = st.initialize().then(() => "connected", (e: Error) => e.message);
+    expect(st.isStarting()).toBe(true);
+    await turn();
+    expect(st.isStarting()).toBe(true);
+    expect(st.isAvailable()).toBe(false);
+    fail(new Error("connection refused"));
+    expect(await init).toBe("connection refused");
+    expect(st.isStarting()).toBe(false);
+    expect(st.isAvailable()).toBe(false);
+  });
+
+  it("or until the schema has been applied, not merely until it is connected", async () => {
+    const st = offline();
+    let applied!: () => void;
+    let failSchema!: (e: Error) => void;
+    st.connectWithTimeout = async () => undefined;
+    st.applySchemaWithRetry = () => new Promise<void>((res, rej) => { applied = res; failSchema = rej; });
+    const init = st.initialize();
+    await turn();                       // connected; the schema apply is in flight
+    expect(st.isStarting()).toBe(true);
+    applied();
+    expect(await init).toBe(true);
+    expect(st.isStarting()).toBe(false);
+    // already initialized: a later call connects nothing and is not a start
+    const again = st.initialize();
+    expect(st.isStarting()).toBe(false);
+    expect(await again).toBe(false);
+
+    // a schema apply that fails ends the start too (degraded mode)
+    const st2 = offline();
+    st2.connectWithTimeout = async () => undefined;
+    st2.applySchemaWithRetry = () => new Promise<void>((res, rej) => { applied = res; failSchema = rej; });
+    const init2 = st2.initialize().then(() => "applied", (e: Error) => e.message);
+    await turn();
+    expect(st2.isStarting()).toBe(true);
+    failSchema(new Error("schema deadline"));
+    expect(await init2).toBe("schema deadline");
+    expect(st2.isStarting()).toBe(false);
+  });
+
+  itDb("what the gate prevents: connected with the schema still being applied, the tool runs without the session's project", async () => {
+    const project = await liveSession("spr-boot-window", dir("spr-w-"));
+    await store!.queryExec(`CREATE memory:spr_boot_own SET text = 'a note this session wrote', status = 'active', project_id = $p`, { p: project });
+
+    // A second store on the same database, as a freshly started daemon has
+    // it: initialize() in flight, with the schema apply held open.
+    const booting = new SurrealStore({
+      url: URL,
+      get httpUrl() { return URL.replace("ws://", "http://").replace("wss://", "https://").replace("/rpc", ""); },
+      user: USER, pass: PASS, ns: TEST_NS, db: TEST_DB,
+    });
+    const inner = booting as unknown as { runSchema: () => Promise<void>; db?: { isConnected?: boolean } };
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    const realRunSchema = inner.runSchema.bind(booting);
+    inner.runSchema = async () => { await held; return realRunSchema(); };
+    const init = booting.initialize();
+    try {
+      for (let i = 0; i < 250 && !inner.db?.isConnected; i++) await new Promise((r) => setTimeout(r, 20));
+      expect(inner.db?.isConnected).toBe(true);
+      expect(booting.isStarting()).toBe(true);
+      expect(booting.isAvailable()).toBe(false);
+
+      // The wrapper's step resolves nothing (and remembers no miss) …
+      const session = new RealSessionState("spr-boot-window", "spr-boot-window");
+      expect(await ensureSessionProject(booting, session)).toBe("");
+      expect(session.projectId).toBeFalsy();
+      expect(session.projectRecoveryMissed).toBe(false);
+      // … yet the store answers, so the tool runs, and refuses the session's own row.
+      expect((await booting.queryFirst(`SELECT id FROM session WHERE kc_session_id = 'spr-boot-window'`)).length).toBe(1);
+      const state = { store: booting } as unknown as GlobalPluginState;
+      const call = async () => JSON.parse((await handleRestoreSuperseded(state, session, { id: "memory:spr_boot_own" })).content[0].text);
+      expect((await call()).skipped[0].reason).toContain("this session has no project");
+
+      // Once the first connect has settled the same call is the session's own.
+      release();
+      expect(await init).toBe(true);
+      expect(booting.isStarting()).toBe(false);
+      expect(booting.isAvailable()).toBe(true);
+      expect(await ensureSessionProject(booting, session)).toBe(project);
+      expect((await call()).skipped[0].reason).toBe("not_superseded");
+    } finally {
+      release();
+      await init.catch(() => undefined);
+      await booting.dispose().catch(() => undefined);
+    }
   });
 });
 

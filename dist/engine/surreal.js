@@ -413,6 +413,9 @@ export class SurrealStore {
     reconnecting = null;
     shutdownFlag = false;
     initialized = false;
+    /** True while initialize() — the first connect and schema apply — is in
+     *  flight. See isStarting(). */
+    starting = false;
     /** S1: true ONLY after runSchema() has resolved against the live connection.
      *  isAvailable() gates on this so a connect-OK-but-schema-FAILED store reports
      *  unavailable (degraded mode) instead of serving writes ungated for the
@@ -458,20 +461,42 @@ export class SurrealStore {
         // Don't check isConnected — ensureConnected() handles reconnection.
         if (this.initialized)
             return false;
-        // K32: deadline the FIRST connect too (was a bare await that could hang the
-        // daemon in connecting-store forever). On timeout this rejects, the caller's
-        // boot path catches it and the daemon enters degraded mode (store
-        // unavailable) instead of wedging — and a later ensureConnected() retries.
-        await this.connectWithTimeout();
-        // S1: bounded retry of the schema apply. A transient server hiccup
-        // (consolidate/HNSW build blowing the deadline once) shouldn't drop the
-        // whole daemon into degraded-mode for its lifetime when one retry would
-        // heal it. applySchemaWithRetry() sets schemaApplied on success and rethrows
-        // after the last attempt; the rethrow still propagates to the boot catch
-        // (degraded mode), and a later ensureConnected() re-attempts the apply.
-        await this.applySchemaWithRetry();
-        this.initialized = true;
-        return true;
+        this.starting = true;
+        try {
+            // K32: deadline the FIRST connect too (was a bare await that could hang the
+            // daemon in connecting-store forever). On timeout this rejects, the caller's
+            // boot path catches it and the daemon enters degraded mode (store
+            // unavailable) instead of wedging — and a later ensureConnected() retries.
+            await this.connectWithTimeout();
+            // S1: bounded retry of the schema apply. A transient server hiccup
+            // (consolidate/HNSW build blowing the deadline once) shouldn't drop the
+            // whole daemon into degraded-mode for its lifetime when one retry would
+            // heal it. applySchemaWithRetry() sets schemaApplied on success and rethrows
+            // after the last attempt; the rethrow still propagates to the boot catch
+            // (degraded mode), and a later ensureConnected() re-attempts the apply.
+            await this.applySchemaWithRetry();
+            this.initialized = true;
+            return true;
+        }
+        finally {
+            this.starting = false;
+        }
+    }
+    /**
+     * True while initialize() is in flight: from the moment the first connect
+     * starts until it has settled either way (connected with the schema
+     * applied, or failed).
+     *
+     * For most of that time the connection is already up while the schema is
+     * still being applied, so isAvailable() says false and yet a query is
+     * answered. A caller that skips its own store work on isAvailable() and
+     * then hands over to code that queries anyway gets the two out of step: the
+     * daemon resolved no project for a tool call (store "unavailable") and the
+     * tool then ran, and wrote, without one. The daemon therefore serves no
+     * tool call while this is true. Not true during a later reconnect.
+     */
+    isStarting() {
+        return this.starting;
     }
     /** S1: run runSchema() with a small bounded retry, owning the schemaApplied
      *  flag. On success sets schemaApplied=true (MONOTONIC — T1: never reset to
