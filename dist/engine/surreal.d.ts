@@ -148,8 +148,13 @@ export declare class WedgeDetector {
     stats(): string;
     private check;
 }
+/** What a query in flight is rejected with when a reconnect replaces the
+ *  client it was sent on (SurrealStore.retireInFlight). Retryable: withRetry()
+ *  runs the query again, on the new client. */
+export declare const CONNECTION_REPLACED = "SurrealDB connection replaced while the query was in flight";
 /** Errors worth one reconnect+retry (0.7.118 widened from connection-drop
- *  only). Three production-observed classes on 2026-06-10:
+ *  only). A query ended because its client was replaced is one more
+ *  (CONNECTION_REPLACED). Three production-observed classes on 2026-06-10:
  *  - connection drop: "must be connected" / "ConnectionUnavailable"
  *  - blown deadline: zombie WS whose queries never settle (no error event)
  *  - auth drop: the SDK auto-reconnects WITHOUT re-signin after a WS blip,
@@ -260,15 +265,44 @@ export declare class SurrealStore {
     /** How long the client's close() is waited for. It resolves when the server
      *  answers the WebSocket close handshake, and a connection the server has
      *  stopped answering on, which is the state a reconnect exists for, never
-     *  gets that answer: with Node 22's WebSocket the close was still pending
-     *  after 45 seconds of watching. Awaited without a limit, as it was until
+     *  gets that answer: with Node 22's WebSocket the close of a connected
+     *  client was still pending after more than a minute of watching. Awaited
+     *  without a limit, as it was until
      *  0.9.4, it held a reconnect at its first step: no new connection was
      *  opened and every query waited on that reconnect (seen with the real
      *  store, a real database and a proxy that goes silent). After this long
-     *  the old connection is left behind; nothing here can close it harder. */
+     *  the client is told its socket has closed (releaseClient), which ends
+     *  its ping timer and its pending calls, and the socket is left to the
+     *  server or the network: nothing here can close it harder. */
     private static readonly CLOSE_TIMEOUT_MS;
-    /** Close the current client, waiting CLOSE_TIMEOUT_MS at most. Never throws. */
+    /** Close the current client, waiting CLOSE_TIMEOUT_MS at most; a client
+     *  that has not closed by then is released. Never throws. */
     private closeClient;
+    /** One entry for each query in flight: called with an error, it ends that
+     *  query. A query adds its own on the way in and takes it out when it
+     *  settles (deadlineQuery). No query is sent while a reconnect is replacing
+     *  the client, so at that moment these are the old client's (retireInFlight). */
+    private readonly inFlight;
+    /**
+     * End every query in flight on the client a reconnect is replacing.
+     *
+     * The client's close() does not settle the calls it has pending: it drops
+     * them. Left alone, each such query waited out its own deadline, up to
+     * QUERY_DEADLINE_MS after the reconnect, and then flagged the store's
+     * connection a zombie: the new, healthy one. That started another
+     * reconnect, which left behind whatever was in flight on that connection,
+     * and so on for as long as queries kept arriving (seen with the real
+     * store, a proxy that goes silent and a five-second deadline: 82
+     * reconnects in 40 seconds and 84 of 133 queries failed). Ended here, they
+     * are run again on the new client by withRetry() as soon as the reconnect
+     * is over, and none is left to pass a deadline on a client that is gone.
+     * One that was already a retry fails with CONNECTION_REPLACED.
+     *
+     * A statement the old connection had already sent may have run on the
+     * server, so the second run can repeat a write. That was so before as
+     * well, once the deadline had passed (see withRetry).
+     */
+    private retireInFlight;
     markShutdown(): void;
     private ensureConnected;
     private runSchema;
@@ -298,7 +332,8 @@ export declare class SurrealStore {
     setIrrecoverableWedgeHandler(cb: (info: string) => void): void;
     private fireIrrecoverableWedge;
     /** Run a query function with one retry on retryable failures (connection
-     *  drops, blown deadlines, auth-dropped reconnects). Reconnection is routed
+     *  drops, blown deadlines, auth-dropped reconnects, a client replaced while
+     *  the query was in flight on it). Reconnection is routed
      *  through ensureConnected() so concurrent callers share a single
      *  reconnection attempt instead of racing.
      *

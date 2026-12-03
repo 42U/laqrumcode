@@ -276,8 +276,66 @@ export class WedgeDetector {
         return true;
     }
 }
+/** What a query in flight is rejected with when a reconnect replaces the
+ *  client it was sent on (SurrealStore.retireInFlight). Retryable: withRetry()
+ *  runs the query again, on the new client. */
+export const CONNECTION_REPLACED = "SurrealDB connection replaced while the query was in flight";
+/** The WebSocket each client made by newClient() is using, so that a client
+ *  whose close() does not complete can be let go (releaseClient). */
+const clientSockets = new WeakMap();
+/**
+ * A database client whose WebSocket this module can reach.
+ *
+ * The client's close() resolves on its socket's close event and it has no
+ * other way to give a socket up. On a connection the server has stopped
+ * answering on, that event does not come (see CLOSE_TIMEOUT_MS), and the
+ * client stays as it was: it reports itself connected, its 30-second ping
+ * timer keeps running, and each ping adds a pending call that nothing
+ * settles. The client takes the socket class as an option, so it is given a
+ * subclass of the platform's that notes each socket it opens.
+ */
+function newClient() {
+    const Base = globalThis.WebSocket;
+    if (typeof Base !== "function")
+        return new Surreal();
+    const held = {};
+    class NotedSocket extends Base {
+        constructor(...args) {
+            super(...args);
+            held.current = this;
+        }
+    }
+    const db = new Surreal({ websocketImpl: NotedSocket });
+    clientSockets.set(db, held);
+    return db;
+}
+/**
+ * Tell a client its socket has closed, when the real close event is not
+ * coming. The client then does what it does on any close: it stops its ping
+ * timer, drops its pending calls, reports itself disconnected and resolves
+ * the close() that was waiting (seen with the real client and a proxy that
+ * goes silent). The socket itself is not touched, and stays open until the
+ * server or the network ends it: the platform's WebSocket has no way to drop
+ * one. When its real close event arrives later, the client's handler has
+ * nothing left to do. Returns false for a client this module did not make,
+ * or one that never opened a socket.
+ */
+function releaseClient(db) {
+    const socket = clientSockets.get(db)?.current;
+    if (!socket)
+        return false;
+    try {
+        socket.dispatchEvent(new Event("close"));
+        return true;
+    }
+    catch (e) {
+        swallow("surreal:releaseClient", e);
+        return false;
+    }
+}
 /** Errors worth one reconnect+retry (0.7.118 widened from connection-drop
- *  only). Three production-observed classes on 2026-06-10:
+ *  only). A query ended because its client was replaced is one more
+ *  (CONNECTION_REPLACED). Three production-observed classes on 2026-06-10:
  *  - connection drop: "must be connected" / "ConnectionUnavailable"
  *  - blown deadline: zombie WS whose queries never settle (no error event)
  *  - auth drop: the SDK auto-reconnects WITHOUT re-signin after a WS blip,
@@ -290,6 +348,7 @@ export function isRetryableSurrealError(e) {
     return (msg.includes("must be connected") ||
         msg.includes("ConnectionUnavailable") ||
         msg.includes("deadline exceeded") ||
+        msg.includes(CONNECTION_REPLACED) ||
         /anonymous access|not enough permissions/i.test(msg));
 }
 /** Split a SELECT/ORDER clause on top-level commas only — commas nested in
@@ -426,7 +485,7 @@ export class SurrealStore {
     schemaApplied = false;
     constructor(config, opts) {
         this.config = config;
-        this.db = new Surreal();
+        this.db = newClient();
         // C2: let the managed-SurrealDB supervisor (bootstrap.ts) surface a DEGRADED
         // state through this store (writes a maintenance_runs error row →
         // memory_health RED). Registering from the constructor avoids any cross-module
@@ -635,14 +694,18 @@ export class SurrealStore {
     /** How long the client's close() is waited for. It resolves when the server
      *  answers the WebSocket close handshake, and a connection the server has
      *  stopped answering on, which is the state a reconnect exists for, never
-     *  gets that answer: with Node 22's WebSocket the close was still pending
-     *  after 45 seconds of watching. Awaited without a limit, as it was until
+     *  gets that answer: with Node 22's WebSocket the close of a connected
+     *  client was still pending after more than a minute of watching. Awaited
+     *  without a limit, as it was until
      *  0.9.4, it held a reconnect at its first step: no new connection was
      *  opened and every query waited on that reconnect (seen with the real
      *  store, a real database and a proxy that goes silent). After this long
-     *  the old connection is left behind; nothing here can close it harder. */
+     *  the client is told its socket has closed (releaseClient), which ends
+     *  its ping timer and its pending calls, and the socket is left to the
+     *  server or the network: nothing here can close it harder. */
     static CLOSE_TIMEOUT_MS = 2_000;
-    /** Close the current client, waiting CLOSE_TIMEOUT_MS at most. Never throws. */
+    /** Close the current client, waiting CLOSE_TIMEOUT_MS at most; a client
+     *  that has not closed by then is released. Never throws. */
     async closeClient() {
         const db = this.db;
         if (!db)
@@ -652,12 +715,49 @@ export class SurrealStore {
         }
         catch (e) {
             if (e instanceof Error && e.message.includes("deadline exceeded")) {
-                log.warn(`[surreal] the connection did not close within ${SurrealStore.CLOSE_TIMEOUT_MS}ms; leaving it behind`);
+                const released = releaseClient(db);
+                log.warn(`[surreal] the connection did not close within ${SurrealStore.CLOSE_TIMEOUT_MS}ms; ` +
+                    (released ? "its client was told it has closed, and the socket is left to the server or the network" : "leaving it behind"));
             }
             else {
                 swallow("surreal:close", e);
             }
         }
+    }
+    /** One entry for each query in flight: called with an error, it ends that
+     *  query. A query adds its own on the way in and takes it out when it
+     *  settles (deadlineQuery). No query is sent while a reconnect is replacing
+     *  the client, so at that moment these are the old client's (retireInFlight). */
+    inFlight = new Set();
+    /**
+     * End every query in flight on the client a reconnect is replacing.
+     *
+     * The client's close() does not settle the calls it has pending: it drops
+     * them. Left alone, each such query waited out its own deadline, up to
+     * QUERY_DEADLINE_MS after the reconnect, and then flagged the store's
+     * connection a zombie: the new, healthy one. That started another
+     * reconnect, which left behind whatever was in flight on that connection,
+     * and so on for as long as queries kept arriving (seen with the real
+     * store, a proxy that goes silent and a five-second deadline: 82
+     * reconnects in 40 seconds and 84 of 133 queries failed). Ended here, they
+     * are run again on the new client by withRetry() as soon as the reconnect
+     * is over, and none is left to pass a deadline on a client that is gone.
+     * One that was already a retry fails with CONNECTION_REPLACED.
+     *
+     * A statement the old connection had already sent may have run on the
+     * server, so the second run can repeat a write. That was so before as
+     * well, once the deadline had passed (see withRetry).
+     */
+    retireInFlight() {
+        const n = this.inFlight.size;
+        if (n === 0)
+            return;
+        log.warn(`[surreal] ${n} quer${n === 1 ? "y" : "ies"} in flight on the connection being replaced: ` +
+            "ended, and run again on the new one unless already a retry");
+        const err = new Error(CONNECTION_REPLACED);
+        // Each takes its own entry out as it settles.
+        for (const end of [...this.inFlight])
+            end(err);
     }
     markShutdown() {
         this.shutdownFlag = true;
@@ -681,12 +781,25 @@ export class SurrealStore {
                     // Drain the stale socket, for CLOSE_TIMEOUT_MS at most: a zombie's
                     // close never completes (see closeClient).
                     await this.closeClient();
-                    this.db = new Surreal();
+                    // close() can be called while a reconnect waits: on the close
+                    // above, between attempts, or on the connect below. The store is
+                    // shut down then, and a connection opened after that is one
+                    // nothing closes.
+                    if (this.shutdownFlag)
+                        return;
+                    // The old client is given up here, and with it what was in flight
+                    // on it: nothing sent on it will be answered now.
+                    this.retireInFlight();
+                    this.db = newClient();
                     // K32: shared deadlined connect (raceWithDeadline clears its timer on
                     // every exit path, so a fast connect leaks no pending Timeout — the
                     // bug the old inline finally-clear existed to avoid). Same 5s budget
                     // (SurrealStore.CONNECT_TIMEOUT_MS) now used by initialize() too.
                     await this.connectWithTimeout();
+                    if (this.shutdownFlag) {
+                        await this.closeClient();
+                        return;
+                    }
                     // S1/T1: only RE-APPLY the schema if it was NEVER successfully applied
                     // (a store that booted degraded at init). The schema is persisted in
                     // the DB server-side and is idempotent, so a healthy reconnect of an
@@ -824,7 +937,8 @@ export class SurrealStore {
         }
     }
     /** Run a query function with one retry on retryable failures (connection
-     *  drops, blown deadlines, auth-dropped reconnects). Reconnection is routed
+     *  drops, blown deadlines, auth-dropped reconnects, a client replaced while
+     *  the query was in flight on it). Reconnection is routed
      *  through ensureConnected() so concurrent callers share a single
      *  reconnection attempt instead of racing.
      *
@@ -879,8 +993,16 @@ export class SurrealStore {
      *  daemon self-heals on the next traffic instead of wedging forever. */
     async deadlineQuery(fullSql, bindings, ms = QUERY_DEADLINE_MS, opts = {}) {
         const { flagZombie = true } = opts;
+        // The query belongs to the client it is sent on. If a reconnect replaces
+        // that client before the answer comes, retireInFlight() ends the query
+        // through `end`; the client itself would leave it pending for good.
+        let end;
         try {
-            const out = await raceWithDeadline(this.db.query(fullSql, bindings), ms, "SurrealDB query");
+            const out = await raceWithDeadline(new Promise((resolve, reject) => {
+                end = reject;
+                this.inFlight.add(reject);
+                this.db.query(fullSql, bindings).then(resolve, reject);
+            }), ms, "SurrealDB query");
             // 0.8.7: any successful round-trip disproves a process wedge — reset the
             // escalation streak. (Also runs for ping()'s flagZombie:false calls: a
             // success is conclusive evidence either way, only failures are not.)
@@ -896,6 +1018,10 @@ export class SurrealStore {
                     this.fireIrrecoverableWedge();
             }
             throw e;
+        }
+        finally {
+            if (end)
+                this.inFlight.delete(end);
         }
     }
     // ── Query helpers ──────────────────────────────────────────────────────

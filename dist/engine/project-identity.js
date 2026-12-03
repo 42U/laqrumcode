@@ -107,7 +107,9 @@ async function computeProjectRoot(cwd) {
 /** Resolve (and cache per cwd) the project root for a working directory. A
  *  result that fell back to the cwd because git did not answer (timeout, no
  *  git) is used for this call but NOT cached: cached, one slow `git` turned a
- *  repo subdirectory into its own project for the daemon's whole life. */
+ *  repo subdirectory into its own project for the daemon's whole life. (A
+ *  session resolved in that one call still keeps the project it was given
+ *  there: a known limit, stated in the changelog and held by a test.) */
 export function resolveProjectRoot(cwd) {
     const hit = rootCache.get(cwd);
     if (hit)

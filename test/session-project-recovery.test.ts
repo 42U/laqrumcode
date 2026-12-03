@@ -24,7 +24,8 @@ import { createServer, connect as netConnect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SurrealStore } from "../src/engine/surreal.js";
+import { createHash } from "node:crypto";
+import { CONNECTION_REPLACED, QUERY_DEADLINE_MS, SurrealStore } from "../src/engine/surreal.js";
 import { adoptHookCwd, ensureSessionProject, resolveProjectRoot, restoreSessionCwd, SHARED_SESSION_IDS, UNAVAILABLE_LOOKUP_MS, __resetProjectIdentityForTest } from "../src/engine/project-identity.js";
 import { isIgnoredProject, _resetPrivacyCache, type PrivacyConfig } from "../src/engine/redact.js";
 import { GlobalPluginState, SessionState as RealSessionState } from "../src/engine/state.js";
@@ -279,6 +280,16 @@ describe("recovery bookkeeping", () => {
     expect(findProjectByRoot).not.toHaveBeenCalled();
   });
 
+  it("an answer of \"no project\" through such a store is remembered, as through any store: the session is not asked for again", async () => {
+    const row = vi.fn(async () => "");
+    const degraded = { isAvailable: () => false, isConnected: () => true, projectOfSession: row } as never;
+    const s = fresh("claude-session-6b");
+    expect(await ensureSessionProject(degraded, s)).toBe("");
+    expect(s.projectRecoveryMissed).toBe(true);
+    expect(await ensureSessionProject(degraded, s)).toBe("");
+    expect(row).toHaveBeenCalledTimes(1);
+  });
+
   it("through such a store a session with a directory gets the project that exists for the directory: read-only, and never its row's", async () => {
     const where = dir("spr-deg-");
     const { rootKey } = await resolveProjectRoot(where);
@@ -406,6 +417,44 @@ describe("recovery bookkeeping", () => {
       expect(again).toBeUndefined();
       await vi.advanceTimersByTimeAsync(1);
       expect(again).toBe("");
+    } finally {
+      slowGit.cwd = "";
+      vi.useRealTimers();
+    }
+  });
+
+  // A known limit, older than 0.9.4 and stated in the changelog: this test
+  // says what happens, not what should.
+  it("known limit: a git that gives no answer in its 2 seconds makes the directory itself the root, and through an available store the session keeps that project", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const turn = () => new Promise<void>((r) => setImmediate(r));
+    try {
+      // a directory below a repository's root: git, when it answers, names the root
+      const repo = dir("spr-slowgit-");
+      await new Promise<void>((res, rej) => spawn("git", ["init", "-q", repo]).on("exit", (c) => (c === 0 ? res() : rej(new Error("git init failed")))).on("error", rej));
+      const below = join(repo, "packages", "one");
+      mkdirSync(below, { recursive: true });
+      const ensureProjectByRoot = vi.fn(async (_key: string, rootPath: string) => `project:for_${rootPath === realpathSync(below) ? "the_subdirectory" : "the_repository"}`);
+      const st = { isAvailable: () => true, ensureProjectByRoot, stampSessionProject: vi.fn(async () => undefined) } as never;
+      slowGit.cwd = below;
+      slowGit.calls = 0;
+      const s = fresh("claude-session-slow-git", { cwd: below });
+      let out: string | undefined;
+      void ensureSessionProject(st, s).then((v) => { out = v; });
+      await vi.advanceTimersByTimeAsync(2_000);
+      for (let i = 0; i < 200_000 && out === undefined; i++) await turn();
+      expect(out).toBe("project:for_the_subdirectory");
+      expect(s.projectId).toBe("project:for_the_subdirectory");
+      // git answers from now on; another session in the same directory gets the repository's project
+      slowGit.cwd = "";
+      const other = fresh("claude-session-fast-git", { cwd: below });
+      let second: string | undefined;
+      void ensureSessionProject(st, other).then((v) => { second = v; });
+      for (let i = 0; i < 200_000 && second === undefined; i++) await turn();
+      expect(second).toBe("project:for_the_repository");
+      // and the first session is not asked again: it keeps the subdirectory's
+      expect(await ensureSessionProject(st, s)).toBe("project:for_the_subdirectory");
+      expect(ensureProjectByRoot).toHaveBeenCalledTimes(2);
     } finally {
       slowGit.cwd = "";
       vi.useRealTimers();
@@ -648,6 +697,27 @@ describe("the dispatchers call it", () => {
     const registered = daemon.match(/server\.register\("tool\.[A-Za-z]+",[^\n]*/g) ?? [];
     expect(registered.length).toBeGreaterThan(10);
     for (const line of registered) expect(line).toMatch(/^server\.register\("tool\.[A-Za-z]+", wrapToolHandler\(/);
+  });
+
+  it("every client the store makes is one it can release", () => {
+    // The constructor and the reconnect both go through newClient(); a client
+    // made any other way could not be let go when its close does not complete.
+    const store = readFileSync(join(REPO, "src", "engine", "surreal.ts"), "utf8");
+    const factory = between(store, "function newClient(): Surreal {", "\n}\n");
+    expect(store.split("new Surreal(").length - 1).toBe(2);
+    expect(factory.split("new Surreal(").length - 1).toBe(2);
+    expect(store.split("this.db = newClient();").length - 1).toBe(2);
+    expect(store.split(/this\.db = (?!newClient\(\);)/).length - 1).toBe(0);
+  });
+
+  it("the daemon closes its maintenance connection when that connection's start-up fails", () => {
+    // initialize() throws when the schema apply fails after a connect that
+    // succeeded; the connection then stayed open, unused, for the daemon's life.
+    const block = between(daemon, "let maintenanceStore: SurrealStore | undefined;", "// 0.8.5: defer + gate bootstrap-maintenance");
+    const caught = block.indexOf("} catch (e) {");
+    expect(caught).toBeGreaterThan(-1);
+    expect(block.slice(caught)).toContain("await maintenanceStore?.dispose().catch(() => {});");
+    expect(block.slice(0, caught)).toContain("maintenanceStore = new SurrealStore(config.surreal, { skipSupervisorRegister: true });");
   });
 
   it("so does the single-process server", () => {
@@ -962,11 +1032,14 @@ describe("no tool call is served while the store's first connect is in flight", 
     let fail!: (e: Error) => void;
     st.db.query = (sql: string) => { sent.push(sql); return new Promise((res, rej) => { answer = res; fail = rej; }); };
     // the first connect's schema apply and a reconnect's, rejected at the same time
-    const both = Promise.all([st.recordSchemaWedgeRecovery(new Error(UNIQUE)), st.recordSchemaWedgeRecovery(new Error(UNIQUE))]);
-    await turn();
+    const done = [false, false];
+    const both = Promise.all([0, 1].map((i) => st.recordSchemaWedgeRecovery(new Error(UNIQUE)).then(() => { done[i] = true; })));
+    for (let i = 0; i < 20; i++) await turn();
     expect(sent.length).toBe(1);
+    expect(done).toEqual([false, false]); // the second waits for the one write, as the first does
     fail(new Error("connection lost"));
     await both; // neither throws
+    expect(done).toEqual([true, true]);
     // nothing was written, so the next rejection writes; once that has succeeded, no other does
     const third = st.recordSchemaWedgeRecovery(new Error(UNIQUE));
     await turn();
@@ -1024,6 +1097,238 @@ describe("no tool call is served while the store's first connect is in flight", 
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  // The client's close() settles none of the calls it has pending. A query
+  // left waiting on the replaced connection passed its own deadline later and
+  // flagged the store's connection a zombie: the new, healthy one. That began
+  // another reconnect, which left behind what was in flight on that
+  // connection, and so on for as long as queries kept arriving. Found in
+  // review, with the real store under steady load.
+  it("a reconnect ends the queries still waiting on the connection it replaces, the new one answers them, and it is not replaced in turn", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      // The connection goes silent: nothing sent on it is answered, and its
+      // close(), like the client's, leaves what was sent on it pending.
+      const sentOnOld: string[] = [];
+      st.db.query = (sql: string) => { sentOnOld.push(sql); return new Promise(() => {}); };
+      const out: Record<string, string> = {};
+      const ask = async (name: string) => {
+        void st.queryFirst(`RETURN '${name}'`).then(() => { out[name] = "answered"; }, (e: Error) => { out[name] = e.message; });
+        for (let i = 0; i < 20; i++) await turn();
+      };
+      const third = Math.round(QUERY_DEADLINE_MS / 3);
+      await ask("first");
+      await vi.advanceTimersByTimeAsync(third);
+      await ask("second");
+      await vi.advanceTimersByTimeAsync(third);
+      await ask("third");
+      await vi.advanceTimersByTimeAsync(QUERY_DEADLINE_MS - 2 * third - 1);
+      for (let i = 0; i < 20; i++) await turn();
+      expect(out).toEqual({});
+      expect(seen.connects).toBe(1);
+      expect(sentOnOld.length).toBe(3);
+      // The first passes its deadline: one reconnect, and all three are answered by the new connection.
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 400 && Object.keys(out).length < 3; i++) await turn();
+      expect(out).toEqual({ first: "answered", second: "answered", third: "answered" });
+      expect(seen.connects).toBe(2);
+      expect(sentOnOld.length).toBe(3);
+      expect(st.zombieSuspect).toBe(false);
+      // The second and the third would have passed their own deadlines a
+      // third and two thirds of one later. Nothing is waiting for them now.
+      expect(vi.getTimerCount()).toBe(0);
+      expect((st as unknown as { inFlight: Set<unknown> }).inFlight.size).toBe(0);
+      await vi.advanceTimersByTimeAsync(QUERY_DEADLINE_MS);
+      for (let i = 0; i < 20; i++) await turn();
+      expect(seen.connects).toBe(2);
+      expect(st.zombieSuspect).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a query ended a second time, as a retry, fails with the reason and is not run a third time", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      // every connection is silent, this one and each that replaces it
+      const sent: string[] = [];
+      const silent = () => { st.db.query = (sql: string) => { sent.push(sql); return new Promise(() => {}); }; };
+      const connect = st.connectWithTimeout;
+      st.connectWithTimeout = async () => { await connect(); silent(); };
+      silent();
+      const out: Record<string, string> = {};
+      const ask = async (name: string) => {
+        void st.queryFirst(`RETURN '${name}'`).then(() => { out[name] = "answered"; }, (e: Error) => { out[name] = e.message; });
+        for (let i = 0; i < 40; i++) await turn();
+      };
+      await ask("a");
+      await vi.advanceTimersByTimeAsync(QUERY_DEADLINE_MS); // its deadline: a reconnect, and its one retry on the new connection
+      for (let i = 0; i < 40; i++) await turn();
+      expect(seen.connects).toBe(2);
+      expect(sent.filter((q) => q.includes("'a'")).length).toBe(2);
+      expect(out).toEqual({});
+      st.zombieSuspect = true; // another query's deadline flags this connection too
+      await ask("b");
+      expect(seen.connects).toBe(3);
+      expect(out).toEqual({ a: CONNECTION_REPLACED });
+      expect(sent.filter((q) => q.includes("'a'")).length).toBe(2);
+      expect(sent.filter((q) => q.includes("'b'")).length).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a reconnect that close() overtakes opens no connection, and one overtaken while it connects closes what it opened", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    type Closable = { close(): Promise<void> };
+    try {
+      // overtaken while it waits for the old connection to close
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      st.db.close = () => new Promise(() => {});
+      st.zombieSuspect = true;
+      let out: string | undefined;
+      void st.queryFirst("RETURN 1").then(() => { out = "answered"; }, (e: Error) => { out = e.message; });
+      await vi.advanceTimersByTimeAsync(1_000);
+      void (st as unknown as Closable).close();
+      await vi.advanceTimersByTimeAsync(10_000);
+      for (let i = 0; i < 100 && out === undefined; i++) await turn();
+      expect(seen.connects).toBe(1);
+      expect(out).toBe("answered"); // by the stand-in; what matters is that it is not left waiting
+
+      // overtaken between two attempts
+      const again = wedged("ok");
+      again.st.runSchema = async () => { again.seen.schema++; };
+      await again.st.initialize();
+      again.st.zombieSuspect = true;
+      let attempts = 0;
+      again.st.connectWithTimeout = async () => { attempts++; throw new Error("connection refused"); };
+      let failed: string | undefined;
+      void again.st.queryFirst("RETURN 1").then(() => { failed = "answered"; }, (e: Error) => { failed = e.message; });
+      for (let i = 0; i < 40; i++) await turn();
+      expect(attempts).toBe(1); // the first attempt failed; the second is half a second away
+      await (again.st as unknown as Closable).close();
+      await vi.advanceTimersByTimeAsync(10_000);
+      for (let i = 0; i < 100 && failed === undefined; i++) await turn();
+      expect(attempts).toBe(1);
+      expect(failed).toBeDefined();
+
+      // overtaken while it connects: the connection it opened is closed again
+      const b = wedged("ok");
+      b.st.runSchema = async () => { b.seen.schema++; };
+      await b.st.initialize();
+      b.st.zombieSuspect = true;
+      const connect = b.st.connectWithTimeout;
+      let arrive: (() => void) | undefined;
+      const closedAgain: unknown[] = [];
+      b.st.connectWithTimeout = async () => {
+        await new Promise<void>((r) => { arrive = r; });
+        await connect();
+        const opened = b.st.db;
+        opened.close = async () => { closedAgain.push(opened); };
+      };
+      void b.st.queryFirst("RETURN 1").then(() => undefined, () => undefined);
+      for (let i = 0; i < 100 && !arrive; i++) await turn();
+      const connecting = b.st.db; // the new client, not connected yet
+      await (b.st as unknown as Closable).close();
+      arrive!();
+      for (let i = 0; i < 100 && closedAgain.length === 0; i++) await turn();
+      expect(b.seen.connects).toBe(2);
+      expect(closedAgain).toEqual([connecting]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("close() shuts the store down before it waits for the connection to close: a query in that wait starts no reconnect", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { st, seen } = wedged("ok");
+      st.runSchema = async () => { seen.schema++; };
+      await st.initialize();
+      let closes = 0;
+      st.db.close = () => { closes++; return new Promise(() => {}); };
+      void (st as unknown as { close(): Promise<void> }).close();
+      for (let i = 0; i < 20; i++) await turn();
+      expect(closes).toBe(1);
+      // the connection looks down, which would send any query into a reconnect
+      Object.defineProperty(st.db, "isConnected", { configurable: true, get: () => false });
+      let out: string | undefined;
+      void st.queryFirst("RETURN 1").then(() => { out = "answered"; }, (e: Error) => { out = e.message; });
+      for (let i = 0; i < 100 && out === undefined; i++) await turn();
+      expect(closes).toBe(1); // a reconnect begins by closing the client
+      expect(seen.connects).toBe(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      for (let i = 0; i < 20; i++) await turn();
+      expect(closes).toBe(1);
+      expect(seen.connects).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // The real client and a real socket, no database: a server that completes
+  // the WebSocket upgrade and answers nothing after it. Left as it was, the
+  // client's close() stayed pending, its ping timer kept running and each
+  // ping added a call nothing would settle, for as long as the server kept
+  // the socket open.
+  it("a client whose close does not complete is released: told its socket has closed, it ends its own close and reports itself disconnected", async () => {
+    let spoke!: () => void;
+    const open = new Promise<void>((r) => { spoke = r; });
+    const sockets = new Set<Socket>();
+    const server = createServer((sock) => {
+      sockets.add(sock);
+      let head = "";
+      let upgraded = false;
+      sock.on("data", (chunk) => {
+        if (upgraded) return spoke(); // the client's first call: its socket is open
+        head += chunk.toString("latin1");
+        const key = /sec-websocket-key: *(\S+)/i.exec(head)?.[1];
+        if (!key || !head.includes("\r\n\r\n")) return;
+        upgraded = true;
+        const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+        sock.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "Sec-WebSocket-Protocol: cbor", "", ""].join("\r\n"));
+      });
+      sock.on("error", () => undefined);
+      sock.on("close", () => sockets.delete(sock));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/rpc`;
+    type Client = { connect(url: string, opts: object): Promise<unknown>; close(): Promise<unknown>; status: string };
+    const st = new SurrealStore({ url, ns: "t", db: "t", user: "u", pass: "p" } as never, { skipSupervisorRegister: true }) as unknown as { db: Client; close(): Promise<void> };
+    const Store = SurrealStore as unknown as { CLOSE_TIMEOUT_MS: number };
+    const limit = Store.CLOSE_TIMEOUT_MS;
+    Store.CLOSE_TIMEOUT_MS = 300; // the real limit is 2 seconds; this test waits it out in real time
+    try {
+      const client = st.db;
+      void client.connect(url, { namespace: "t", database: "t" }).catch(() => undefined);
+      await open;
+      expect(client.status).not.toBe("disconnected");
+      let ownCloseEnded = false;
+      const close = client.close.bind(client);
+      client.close = () => close().then((v) => { ownCloseEnded = true; return v; });
+      const t0 = Date.now();
+      await st.close();
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(290); // the server never answered the close
+      for (let i = 0; i < 100 && !ownCloseEnded; i++) await new Promise<void>((r) => setImmediate(r));
+      expect(ownCloseEnded).toBe(true);
+      expect(client.status).toBe("disconnected");
+      // the socket itself is still open: nothing here can close it harder
+      expect(sockets.size).toBe(1);
+    } finally {
+      Store.CLOSE_TIMEOUT_MS = limit;
+      for (const sock of sockets) sock.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
     }
   });
 
@@ -1219,18 +1524,89 @@ describe("no tool call is served while the store's first connect is in flight", 
       await st.initialize();
       expect(st.isAvailable()).toBe(true);
       expect(pairs.size).toBe(1);
+      const old = (st as unknown as { db: { isConnected: boolean; query(sql: string): Promise<unknown> } }).db;
+      expect(old.isConnected).toBe(true);
       for (const p of pairs) p.silent = true;
       (st as unknown as { zombieSuspect: boolean }).zombieSuspect = true; // what a query that passed its deadline sets
       const t0 = Date.now();
       expect(await st.queryFirst("RETURN [{ n: 1 }]")).toEqual([{ n: 1 }]);
       expect(Date.now() - t0).toBeLessThan(10_000);
       expect(pairs.size).toBe(2); // the silent one, left behind, and a new one
+      // The client left behind was told its socket has closed: it no longer
+      // reports itself connected (it did, for as long as the socket stayed
+      // open) and refuses a query at once.
+      const second = (st as unknown as { db: typeof old }).db;
+      expect(second).not.toBe(old);
+      expect(old.isConnected).toBe(false);
+      await expect(old.query("RETURN 1")).rejects.toThrow(/connected/i);
+      // The same again for the client the reconnect made.
+      expect(second.isConnected).toBe(true);
+      for (const p of pairs) p.silent = true;
+      (st as unknown as { zombieSuspect: boolean }).zombieSuspect = true;
+      expect(await st.queryFirst("RETURN [{ n: 2 }]")).toEqual([{ n: 2 }]);
+      expect(pairs.size).toBe(3);
+      expect(second.isConnected).toBe(false);
     } finally {
       for (const p of pairs) { p.client.destroy(); p.upstream.destroy(); }
       await new Promise<void>((r) => proxy.close(() => r()));
       await st.dispose().catch(() => undefined);
     }
   });
+
+  itDb("against a database: queries in flight when the connection goes silent are answered by the one that replaces it, and that one is not replaced in turn", async () => {
+    const [, host, port] = /^wss?:\/\/([^:/]+):(\d+)/.exec(URL)!;
+    const pairs = new Set<{ client: Socket; upstream: Socket; silent: boolean }>();
+    let opened = 0;
+    const proxy = createServer((client) => {
+      opened++;
+      const upstream = netConnect(Number(port), host);
+      const pair = { client, upstream, silent: false };
+      pairs.add(pair);
+      client.on("data", (chunk) => { if (!pair.silent) upstream.write(chunk); });
+      upstream.on("data", (chunk) => { if (!pair.silent) client.write(chunk); });
+      const end = () => { pairs.delete(pair); client.destroy(); upstream.destroy(); };
+      client.on("close", end);
+      upstream.on("close", end);
+      client.on("error", () => undefined);
+      upstream.on("error", () => undefined);
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+    const via = `ws://127.0.0.1:${(proxy.address() as { port: number }).port}/rpc`;
+    const st = new SurrealStore({ url: via, httpUrl: via.replace("ws://", "http://").replace("/rpc", ""), user: USER, pass: PASS, ns: TEST_NS, db: TEST_DB } as never, { skipSupervisorRegister: true });
+    const inner = st as unknown as {
+      withRetry<T>(fn: () => Promise<T>): Promise<T>;
+      deadlineQuery(sql: string, bindings: undefined, ms: number): Promise<unknown[]>;
+    };
+    const Store = SurrealStore as unknown as { CLOSE_TIMEOUT_MS: number };
+    const limit = Store.CLOSE_TIMEOUT_MS;
+    Store.CLOSE_TIMEOUT_MS = 200; // so that the reconnect is over well before the next deadline below
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    try {
+      await st.initialize();
+      expect(opened).toBe(1);
+      for (const p of pairs) p.silent = true;
+      // Five queries half a second apart, each with a deadline of three
+      // seconds, as queryFirst() makes them but for the deadline.
+      const ask = (n: number) => inner.withRetry(() => inner.deadlineQuery(`USE NS ${TEST_NS} DB ${TEST_DB}; RETURN ${n}`, undefined, 3_000));
+      const answers: Promise<unknown[]>[] = [];
+      for (let n = 1; n <= 5; n++) { answers.push(ask(n)); await sleep(500); }
+      // The first passes its deadline after 3 seconds and the store
+      // reconnects. The other four were sent on the old connection too. Left
+      // waiting there, each passed its own deadline up to 2 seconds later and
+      // had the new connection replaced.
+      const got = await Promise.all(answers);
+      expect(got.map((r) => r[r.length - 1])).toEqual([1, 2, 3, 4, 5]);
+      await sleep(2_500); // past the last of those deadlines
+      expect(opened).toBe(2);
+      expect(await st.queryFirst("RETURN [{ n: 6 }]")).toEqual([{ n: 6 }]);
+      expect(opened).toBe(2);
+    } finally {
+      Store.CLOSE_TIMEOUT_MS = limit;
+      for (const p of pairs) { p.client.destroy(); p.upstream.destroy(); }
+      await new Promise<void>((r) => proxy.close(() => r()));
+      await st.dispose().catch(() => undefined);
+    }
+  }, 30_000);
 
   itDb("in that state the directory decides, not the row, and nothing is created through the store", async () => {
     const dirA = dir("spr-h-"), dirB = dir("spr-i-"), dirNew = dir("spr-j-");

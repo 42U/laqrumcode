@@ -406,8 +406,9 @@ async function initializeStack(getActiveClientCount) {
     // so it does NOT hijack the single supervisor-store singleton. On any failure,
     // maintenance falls back to the shared store (no worse than before).
     if (globalState && store.isAvailable()) {
+        let maintenanceStore;
         try {
-            const maintenanceStore = new SurrealStore(config.surreal, { skipSupervisorRegister: true });
+            maintenanceStore = new SurrealStore(config.surreal, { skipSupervisorRegister: true });
             // 0.8.7: same escalation as the primary store — whichever detects the
             // process wedge first wins; the handler is idempotent (shuttingDown latch).
             maintenanceStore.setIrrecoverableWedgeHandler((info) => wedgeExitHandler(info));
@@ -421,6 +422,9 @@ async function initializeStack(getActiveClientCount) {
         }
         catch (e) {
             log.warn(`[daemon] maintenance connection init failed (using shared store): ${e.message}`);
+            // A connect that succeeded before the schema apply failed would stay
+            // open, unused, for the daemon's life.
+            await maintenanceStore?.dispose().catch(() => { });
         }
     }
     // 0.8.5: defer + gate bootstrap-maintenance on the daemon having retained an

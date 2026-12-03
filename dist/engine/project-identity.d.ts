@@ -41,7 +41,9 @@ export declare function projectDisplayName(rootPath: string): string;
 /** Resolve (and cache per cwd) the project root for a working directory. A
  *  result that fell back to the cwd because git did not answer (timeout, no
  *  git) is used for this call but NOT cached: cached, one slow `git` turned a
- *  repo subdirectory into its own project for the daemon's whole life. */
+ *  repo subdirectory into its own project for the daemon's whole life. (A
+ *  session resolved in that one call still keeps the project it was given
+ *  there: a known limit, stated in the changelog and held by a test.) */
 export declare function resolveProjectRoot(cwd: string): Promise<ProjectRoot>;
 /** Resolve the project row id for `cwd` (creating or claiming it). */
 export declare function ensureProjectForCwd(store: SurrealStore, cwd: string): Promise<{
