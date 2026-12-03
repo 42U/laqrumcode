@@ -1023,7 +1023,10 @@ export class SurrealStore {
     // archived turns are older/colder, so they back-stop rather than dominate.
     const sessionTurnLim = Math.ceil(lim.turn * 0.5);
     const crossTurnLim = Math.ceil(lim.turn * 0.3);
-    const archiveTurnLim = Math.max(1, lim.turn - sessionTurnLim - crossTurnLim);
+    // The floor of 1 is for a small turn budget. With no turns asked for
+    // (recall scoped to memories, concepts or artifacts) there is no archive
+    // slot either; until 0.9.4 such a recall still returned one archived turn.
+    const archiveTurnLim = lim.turn > 0 ? Math.max(1, lim.turn - sessionTurnLim - crossTurnLim) : 0;
     const emb = withEmbeddings ? ", embedding" : "";
 
     // 0.7.26 project scope filter (soft: NONE allowed for back-compat with
@@ -1335,6 +1338,34 @@ export class SurrealStore {
     );
   }
 
+  /**
+   * The project a Claude Code session's own row records: of the session rows
+   * with this session id that carry a project, the one started most recently.
+   * (A row keeps the project it was first given; it is never re-pointed.) ""
+   * when there is none, when the stored value is not a project record id, or
+   * when that project no longer exists — an older row is not tried instead.
+   *
+   * This is how a session gets its project back when the daemon has lost its
+   * in-memory state (restart, stale-session reap, eviction) and no hook has
+   * reported a working directory yet — see ensureSessionProject. Only the
+   * session's own id is used as the key; nothing here can hand a session a
+   * project it was not in.
+   */
+  async projectOfSession(kcSessionId: string): Promise<string> {
+    if (!kcSessionId) return "";
+    const rows = await this.queryFirst<{ project_id?: unknown }>(
+      `SELECT project_id, started_at FROM session
+        WHERE kc_session_id = $kc AND project_id != NONE AND project_id != NULL
+        ORDER BY started_at DESC LIMIT 1`,
+      { kc: kcSessionId },
+    );
+    const projectId = rows[0]?.project_id == null ? "" : String(rows[0].project_id);
+    if (!/^project:[a-zA-Z0-9_]+$/.test(projectId)) return "";
+    assertRecordId(projectId);
+    const live = await this.queryFirst<{ id: string }>(`SELECT id FROM ${projectId}`);
+    return live[0]?.id ? projectId : "";
+  }
+
   async createTask(description: string, projectId?: string): Promise<string> {
     // W2-23 (2026-06-10): omit absent keys instead of binding null. Stored
     // NULLs poison `project_id IS NONE` backfill predicates (NULL ≠ NONE),
@@ -1527,9 +1558,9 @@ export class SurrealStore {
     );
   }
 
-  async getOrphanedSessions(limit = 20): Promise<{ id: string; started_at: string; kc_session_id: string | null }[]> {
-    return this.queryFirst<{ id: string; started_at: string; kc_session_id: string | null }>(
-      `SELECT id, started_at, kc_session_id FROM session
+  async getOrphanedSessions(limit = 20): Promise<{ id: string; started_at: string; kc_session_id: string | null; project_id?: unknown }[]> {
+    return this.queryFirst<{ id: string; started_at: string; kc_session_id: string | null; project_id?: unknown }>(
+      `SELECT id, started_at, kc_session_id, project_id FROM session
        WHERE cleanup_completed != true
          AND started_at < time::now() - 2m
        ORDER BY started_at DESC LIMIT $lim`,

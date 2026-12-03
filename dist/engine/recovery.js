@@ -40,6 +40,22 @@ async function backfillTable(store, selectSql) {
     }
     return { found: rows.length, fixed };
 }
+/**
+ * Subselect: the project of the session that wrote the row, where `field`
+ * is the row's field holding that session's id. A conversation has one
+ * session row per start and not every row carries a project, so this takes,
+ * of the session's rows that do carry one, the row started most recently —
+ * the choice SurrealStore.projectOfSession makes for a live session. Unlike
+ * that lookup it also finds the session by its record id, and it copies the
+ * value as stored, without checking that it is a project id or that the
+ * project still exists. (Until 0.9.4 it took
+ * whichever row came back first, so a session whose first row had no project
+ * had none of its rows repaired.)
+ */
+const sessionProjectOf = (field) => `(SELECT project_id, started_at FROM session
+       WHERE (kc_session_id = $parent.${field} OR <string>id = $parent.${field})
+         AND project_id != NONE AND project_id != NULL
+       ORDER BY started_at DESC LIMIT 1)[0].project_id`;
 // ── Public helpers ───────────────────────────────────────────────────
 /** Compute embedding centroid per project from concepts linked via
  *  project_id. Returns a Map keyed by project record id. Skips projects
@@ -110,13 +126,11 @@ export async function synthesizePlaceholderTask(store, kcSessionId) {
  *  touched, nothing else is rewritten, and unlike recoverProjectIdRows it never
  *  runs the centroid guess or the scope='global' tagging. Idempotent. */
 export async function backfillSessionScopedProjectIds(store) {
-    const gemConcepts = await backfillTable(store, `SELECT id, (SELECT project_id FROM session
-       WHERE kc_session_id = $parent.provenance.session_id OR <string>id = $parent.provenance.session_id LIMIT 1)[0].project_id AS project_id
+    const gemConcepts = await backfillTable(store, `SELECT id, ${sessionProjectOf("provenance.session_id")} AS project_id
      FROM concept WHERE project_id IS NONE
        AND provenance.source_kind = 'gem' AND provenance.session_id IS NOT NONE`);
     // Memories via session.project_id (kc_session_id OR record-ref match)
-    const memories = await backfillTable(store, `SELECT id, (SELECT project_id FROM session
-       WHERE kc_session_id = $parent.session_id OR <string>id = $parent.session_id LIMIT 1)[0].project_id AS project_id
+    const memories = await backfillTable(store, `SELECT id, ${sessionProjectOf("session_id")} AS project_id
      FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE`);
     return { gemConcepts, memories };
 }
@@ -139,15 +153,13 @@ export async function recoverProjectIdRows(store) {
     // 3b + 4. Gem concepts and memories via their writing session's project.
     const { gemConcepts, memories } = await backfillSessionScopedProjectIds(store);
     // 5. Reflections (same shape as memories)
-    const reflections = await backfillTable(store, `SELECT id, (SELECT project_id FROM session
-       WHERE kc_session_id = $parent.session_id OR <string>id = $parent.session_id LIMIT 1)[0].project_id AS project_id
+    const reflections = await backfillTable(store, `SELECT id, ${sessionProjectOf("session_id")} AS project_id
      FROM reflection WHERE project_id IS NONE AND session_id IS NOT NONE`);
     // 6. Skills via skill_from_task→task OR session traversal
     const skillsViaTask = await backfillTable(store, `SELECT id, ->skill_from_task->task[0].project_id AS project_id
      FROM skill WHERE project_id IS NONE
        AND ->skill_from_task->task[0] IS NOT NONE`);
-    const skillsViaSession = await backfillTable(store, `SELECT id, (SELECT project_id FROM session
-       WHERE kc_session_id = $parent.session_id OR <string>id = $parent.session_id LIMIT 1)[0].project_id AS project_id
+    const skillsViaSession = await backfillTable(store, `SELECT id, ${sessionProjectOf("session_id")} AS project_id
      FROM skill WHERE project_id IS NONE AND session_id IS NOT NONE`);
     // 7. Centroid-based assignment for remaining orphans
     let centroidAssigned = 0;

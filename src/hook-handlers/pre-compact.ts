@@ -21,6 +21,17 @@ export async function handlePreCompact(
   const session = state.getSession(sessionId);
   if (!session) return {};
 
+  // Unlike Stop, this handler does not take a working directory from its
+  // payload for a session that has lost its own (a daemon restart, a reap).
+  // It has nothing to store for such a session: lastUserText is set only by
+  // UserPromptSubmit and lastAssistantText only by Stop, and each of those
+  // first gives the session the directory its own hook reports, so the
+  // ignore_projects rules (matched on the directory) already apply to
+  // anything flushed below. And PreCompact is not known to fire for the main
+  // conversation only, so its payload's directory is not one to adopt.
+  // Anything that starts setting those two fields elsewhere must give the
+  // session its directory first (test/session-project-recovery.test.ts keeps
+  // a census of the places that set them).
   log.info(`PreCompact: flushing knowledge before compaction for session ${sessionId}`);
 
   // Ingest any un-ingested turns while we still have the full conversation

@@ -14,4 +14,7 @@
  * SessionEnd in the same process). The DB claim is now authoritative.
  */
 import type { SurrealStore } from "./surreal.js";
+/** A session row's project_id as a project record id string, or "" when the
+ *  row has none or holds anything else (the column is not typed). */
+export declare function orphanProject(value: unknown): string;
 export declare function runDeferredCleanup(store: SurrealStore): Promise<number>;

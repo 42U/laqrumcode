@@ -12,7 +12,9 @@
  * and normalised, hashed into `root_key`. The display name is the root's last
  * path segment, split on either separator. Resolution runs at SessionStart and
  * lazily whenever a session reaches UserPromptSubmit or a tool call with no
- * project yet.
+ * project yet, and at Stop for a session that had lost its cwd. A session
+ * that reaches a tool call with no cwd (its in-memory state was lost) gets
+ * the project its own session row records instead.
  */
 import type { SurrealStore } from "./surreal.js";
 import type { SessionState } from "./state.js";
@@ -45,12 +47,59 @@ export declare function ensureProjectForCwd(store: SurrealStore, cwd: string): P
     root: ProjectRoot;
 }>;
 /**
- * Give a session its project if it has none. Uses only the session's own cwd
- * (reported by its hooks) — never the daemon's cwd, which belongs to no
- * project. Also stamps the session row when one exists. Never throws; on any
- * failure the session simply stays unscoped for this call and is retried on
- * the next one.
+ * Give a session its project if it has none: from the session's own cwd
+ * (reported by its hooks) or, when it has no cwd, from its own session row —
+ * never from the daemon's cwd, which belongs to no project. The cwd route
+ * also stamps the session row when one exists. Never throws; on any failure
+ * the session simply stays unscoped for this call and is retried on the next
+ * one.
+ *
+ * A session with no cwd yet is one whose in-memory state the daemon lost (a
+ * restart, a stale-session reap, an eviction): only the SessionStart and
+ * UserPromptSubmit hooks report the cwd, so until the next prompt there is
+ * nothing to resolve from. Until 0.9.4 every MCP tool call in that window ran
+ * with no project — writes landed unscoped (visible from every project) and
+ * the session's own project-scoped rows were refused as another project's.
+ * The session's row in the database still records its project, so it is read
+ * back from there (recoverSessionProject). The working directory itself comes
+ * back with the session's next Stop hook (restoreSessionCwd) or prompt.
  */
 export declare function ensureSessionProject(store: SurrealStore, session: SessionState): Promise<string>;
+/** Ids used when a caller sends no session id (hooks, the daemon's tool
+ *  wrapper, the single-process server). They name no one session, so a
+ *  session row carrying one says nothing about who is calling. */
+export declare const SHARED_SESSION_IDS: ReadonlySet<string>;
+/**
+ * Give a session the working directory its hook payload reports, when it has
+ * none. Returns true when it set one.
+ *
+ * Only SessionStart and UserPromptSubmit record the directory. A session
+ * object recreated by a tool call after the daemon lost its state has none
+ * until the next prompt, and until then the ignore_projects rules — matched
+ * on the directory — cannot apply to it: the Stop hook of that same turn
+ * stored the assistant turn of an ignored project. Hook payloads carry the
+ * directory, so the Stop handler puts it back before it stores anything —
+ * see restoreSessionCwd. Stop fires for the main conversation only. The
+ * tool, subagent and PreCompact hooks do not adopt a directory: they can
+ * come from a subagent working in another one. (PreCompact has nothing to
+ * store for a session in this state; see pre-compact.ts.)
+ *
+ * Never for a background extraction session: it is not a conversation and
+ * must stay without a directory and without a project (see session-start.ts).
+ * A session that already has a directory is left alone; the prompt hooks keep
+ * it current.
+ */
+export declare function adoptHookCwd(session: SessionState | undefined, payload: Record<string, unknown>): boolean;
+/**
+ * What the Stop handler does first: hand a session that has lost its
+ * working directory the one this hook reports (adoptHookCwd), and, if the
+ * session still has no project, resolve it from that directory.
+ *
+ * It lives in the handler, not in a dispatcher, because hooks reach a
+ * handler by more than one route (hook-proxy posts to the HTTP API; the
+ * JSON-RPC methods and the single-process server call the same function),
+ * and every route has to behave the same. Never throws.
+ */
+export declare function restoreSessionCwd(store: SurrealStore, session: SessionState, payload: Record<string, unknown>): Promise<void>;
 /** Test-only: forget cached resolutions. */
 export declare function __resetProjectIdentityForTest(): void;

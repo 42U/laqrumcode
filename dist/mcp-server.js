@@ -383,7 +383,9 @@ async function handleToolCall(name, args) {
         return { content: [{ type: "text", text: drainRefusal }] };
     const session = getSession();
     // Lazy project resolution (engine/project-identity.ts): scope this call's
-    // writes when the session has a cwd but no project yet. Never throws.
+    // writes when the session has no project yet, from its cwd or, failing
+    // that, from its own session row where one exists (rows are written by the
+    // hook handlers; the "mcp-default" fallback id never has one). Never throws.
     if (!session.projectId)
         await ensureSessionProject(globalState.store, session);
     // Outer try/catch wraps the entire dispatch so handler exceptions surface

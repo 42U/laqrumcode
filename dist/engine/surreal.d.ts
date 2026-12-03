@@ -331,6 +331,20 @@ export declare class SurrealStore {
     /** Set a session row's project when it has none (lazy resolution for a
      *  session that started without SessionStart). Never re-points a session. */
     stampSessionProject(surrealSessionId: string, projectId: string): Promise<void>;
+    /**
+     * The project a Claude Code session's own row records: of the session rows
+     * with this session id that carry a project, the one started most recently.
+     * (A row keeps the project it was first given; it is never re-pointed.) ""
+     * when there is none, when the stored value is not a project record id, or
+     * when that project no longer exists — an older row is not tried instead.
+     *
+     * This is how a session gets its project back when the daemon has lost its
+     * in-memory state (restart, stale-session reap, eviction) and no hook has
+     * reported a working directory yet — see ensureSessionProject. Only the
+     * session's own id is used as the key; nothing here can hand a session a
+     * project it was not in.
+     */
+    projectOfSession(kcSessionId: string): Promise<string>;
     createTask(description: string, projectId?: string): Promise<string>;
     createSession(agentId?: string, kcSessionId?: string, projectId?: string): Promise<string>;
     /** Idempotent session-row resolver. If a session row already exists for the
@@ -399,6 +413,7 @@ export declare class SurrealStore {
         id: string;
         started_at: string;
         kc_session_id: string | null;
+        project_id?: unknown;
     }[]>;
     countTurnsForSession(kcSessionId: string): Promise<number>;
     linkSessionToTask(sessionId: string, taskId: string): Promise<void>;

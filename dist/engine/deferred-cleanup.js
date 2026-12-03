@@ -3,6 +3,12 @@ import { ensureSoulConsolidationQueued } from "./soul-v2.js";
 import { swallow } from "./errors.js";
 import { log } from "./log.js";
 const ORPHAN_LIMIT = 20;
+/** A session row's project_id as a project record id string, or "" when the
+ *  row has none or holds anything else (the column is not typed). */
+export function orphanProject(value) {
+    const id = value == null ? "" : String(value);
+    return /^project:[a-zA-Z0-9_]+$/.test(id) ? id : "";
+}
 export async function runDeferredCleanup(store) {
     if (!store.isAvailable())
         return 0;
@@ -39,6 +45,14 @@ export async function runDeferredCleanup(store) {
         try {
             const kcSid = session.kc_session_id ?? "";
             const turnCount = kcSid ? await store.countTurnsForSession(kcSid).catch(() => 0) : 0;
+            // The project the session row records. SessionEnd stamps the session's
+            // project on the extraction it queues; until 0.9.4 this path did not, so
+            // everything extracted from an unfinished session row (which is every
+            // row a long conversation leaves behind when it compacts or resumes) was
+            // stored without a project, and its handoff note was dropped
+            // (commitHandoffNote writes none without one). Omitted, never null or
+            // empty, when the row has none or the value is not a project id.
+            const rowProject = orphanProject(session.project_id);
             const ops = [];
             const queue = (data) => {
                 ops.push(store.queryExec(`CREATE pending_work CONTENT $data`, { data }));
@@ -50,6 +64,7 @@ export async function runDeferredCleanup(store) {
                     work_type: "coalesced_extraction",
                     session_id: kcSid,
                     surreal_session_id: sessionIdStr,
+                    ...(rowProject ? { project_id: rowProject } : {}),
                     payload: {
                         turn_count: turnCount,
                         include_handoff: true,

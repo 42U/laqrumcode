@@ -1,0 +1,942 @@
+/**
+ * 0.9.4 — a session keeps its project when the daemon loses its in-memory
+ * state (daemon restart, stale-session reap, LRU eviction).
+ *
+ * A session's project was resolved only from its working directory, and the
+ * working directory is reported only by the SessionStart and UserPromptSubmit
+ * hooks. After a daemon restart in the middle of a turn the session object is
+ * recreated empty, so until the next prompt every MCP tool call ran with no
+ * project: `record_finding` / `supersede` wrote unscoped rows (visible from
+ * every project), and `supersede` and `restore_superseded` refused the
+ * session's own project-scoped rows as "another project's". (The recall tool
+ * does not filter by project, so it was not affected.) Observed on the live
+ * graph right after the 0.9.3 upgrade restarted the daemon.
+ *
+ * The session's own row in the database (kc_session_id + project_id, stamped
+ * when a hook last resolved the project) already says which project it is in.
+ * These tests run against a real SurrealDB (skipped when none is reachable).
+ */
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
+import { readFile } from "node:fs/promises";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { SurrealStore } from "../src/engine/surreal.js";
+import { adoptHookCwd, ensureSessionProject, restoreSessionCwd, SHARED_SESSION_IDS, __resetProjectIdentityForTest } from "../src/engine/project-identity.js";
+import { isIgnoredProject, _resetPrivacyCache, type PrivacyConfig } from "../src/engine/redact.js";
+import { GlobalPluginState, SessionState as RealSessionState } from "../src/engine/state.js";
+import { handleStop } from "../src/hook-handlers/stop.js";
+import { handlePreCompact } from "../src/hook-handlers/pre-compact.js";
+import { registerHookHandler, startHttpApi, stopHttpApi } from "../src/http-api.js";
+import { orphanProject, runDeferredCleanup } from "../src/engine/deferred-cleanup.js";
+import { backfillSessionScopedProjectIds, recoverProjectIdRows } from "../src/engine/recovery.js";
+import { handleRestoreSuperseded, resetRestoreBudgets, NOT_FOUND_HERE } from "../src/tools/restore-superseded.js";
+import type { GlobalPluginState, SessionState } from "../src/engine/state.js";
+
+const URL = process.env.SURREAL_URL ?? "ws://127.0.0.1:8000/rpc";
+const USER = process.env.SURREAL_USER ?? "root";
+const PASS = process.env.SURREAL_PASS ?? "root";
+const TEST_NS = "laqrum_test";
+const TEST_DB = `spr_test_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const SCHEMA = join(REPO, "src", "engine", "schema.surql");
+
+let store: SurrealStore | undefined;
+const dirs: string[] = [];
+function dir(prefix: string): string {
+  const d = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  dirs.push(d);
+  return d;
+}
+/** A session object as the daemon creates it: nothing but its id. */
+function fresh(sessionId: string, fields: Partial<SessionState> = {}): SessionState {
+  return { sessionId, projectId: "", cwd: "", surrealSessionId: "", ...fields } as unknown as SessionState;
+}
+/** What the hooks do for a live session: resolve the project from the cwd and
+ *  write the session row that carries it. Returns the project id. */
+async function liveSession(sessionId: string, cwd: string): Promise<string> {
+  const s = fresh(sessionId, { cwd });
+  const projectId = await ensureSessionProject(store!, s);
+  expect(projectId).toMatch(/^project:/);
+  await store!.ensureSessionRow(sessionId, "agent:test", projectId);
+  return projectId;
+}
+
+beforeAll(async () => {
+  store = new SurrealStore({
+    url: URL,
+    get httpUrl() { return URL.replace("ws://", "http://").replace("wss://", "https://").replace("/rpc", ""); },
+    user: USER, pass: PASS, ns: TEST_NS, db: TEST_DB,
+  });
+  try {
+    await Promise.race([
+      store.initialize(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("SurrealDB connect timeout after 10s")), 10_000)),
+    ]);
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.warn("SurrealDB not available, skipping session-project-recovery tests:", (e as Error).message);
+    store = undefined;
+    return;
+  }
+  await store.queryExec(await readFile(SCHEMA, "utf8"));
+}, 30_000);
+
+afterAll(async () => {
+  for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }); } catch { /* ok */ } }
+  if (!store) return;
+  try { await store.queryExec(`REMOVE DATABASE ${TEST_DB}`); } catch { /* ok */ }
+  try { await store.dispose(); } catch { /* ok */ }
+}, 15_000);
+
+beforeEach(() => { __resetProjectIdentityForTest(); resetRestoreBudgets(); });
+
+function itDb(name: string, fn: () => Promise<void>) {
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(); }, 30_000);
+}
+
+describe("a session keeps its project across a daemon restart", () => {
+  itDb("a recreated session with no cwd gets the project its own session row records", async () => {
+    const project = await liveSession("spr-restart", dir("spr-a-"));
+    // The daemon restarts: the session object is new, and no hook has
+    // reported a cwd yet. This is what the first tool call after it sees.
+    const after = fresh("spr-restart");
+    expect(await ensureSessionProject(store!, after)).toBe(project);
+    expect(after.projectId).toBe(project);
+  });
+
+  itDb("the tool that refused the session's own row now reaches it", async () => {
+    // The observed symptom, end to end at the handler: a project-scoped row
+    // written by this session, then a restart, then a tool call on that row.
+    const project = await liveSession("spr-symptom", dir("spr-b-"));
+    await store!.queryExec(`CREATE memory:spr_own SET text = 'a note this session wrote', status = 'active', project_id = $p`, { p: project });
+    const state = { store } as unknown as GlobalPluginState;
+    const call = async (s: SessionState) => JSON.parse((await handleRestoreSuperseded(state, s, { id: "memory:spr_own" })).content[0].text);
+
+    // Without a project the row is "not found" (the refusal that was observed).
+    const projectless = await call(fresh("spr-symptom"));
+    expect(projectless.skipped[0].reason).toContain(NOT_FOUND_HERE);
+
+    // What the daemon does before every tool call: resolve, then call.
+    const after = fresh("spr-symptom");
+    await ensureSessionProject(store!, after);
+    const scoped = await call(after);
+    expect(scoped.skipped[0].reason).toBe("not_superseded"); // found; simply not superseded
+  });
+
+  itDb("the most recent session row with a project wins, and another session's row is never used", async () => {
+    const older = await liveSession("spr-two-rows", dir("spr-c-"));
+    const other = await liveSession("spr-someone-else", dir("spr-d-"));
+    expect(other).not.toBe(older);
+    // A later SessionStart of the same Claude session, in another project.
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-two-rows', project_id = $p, started_at = time::now() + 1h`, { p: other });
+    // …and a newer row with no project at all, which must not hide it.
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-two-rows', started_at = time::now() + 2h`);
+    expect(await ensureSessionProject(store!, fresh("spr-two-rows"))).toBe(other);
+    expect(await ensureSessionProject(store!, fresh("spr-someone-else"))).toBe(other);
+    expect(await ensureSessionProject(store!, fresh("spr-nobody"))).toBe("");
+  });
+
+  itDb("a session with no row, or a row with no project, stays unscoped", async () => {
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-no-project'`);
+    const a = fresh("spr-no-project");
+    expect(await ensureSessionProject(store!, a)).toBe("");
+    expect(a.projectId).toBe("");
+    // An auto-drain session has a random id and never gets a session row.
+    const b = fresh("0f6a3f0e-2f4d-4c57-9d0e-5f6f3b1c2a10");
+    expect(await ensureSessionProject(store!, b)).toBe("");
+    expect(b.projectId).toBe("");
+    expect(await ensureSessionProject(store!, fresh(""))).toBe("");
+  });
+
+  itDb("a project that no longer exists is not handed back", async () => {
+    await store!.queryExec(`CREATE project:spr_gone SET name = 'gone'`);
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-dangling', project_id = project:spr_gone`);
+    expect(await ensureSessionProject(store!, fresh("spr-dangling"))).toBe("project:spr_gone");
+    await store!.queryExec(`DELETE project:spr_gone`);
+    expect(await ensureSessionProject(store!, fresh("spr-dangling"))).toBe("");
+  });
+
+  itDb("a value in project_id that is not a project id is ignored", async () => {
+    await store!.queryExec(`CREATE memory:spr_decoy SET text = 'x', status = 'active'`);
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-bad-1', project_id = 'memory:spr_decoy'`);
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-bad-2', project_id = 'project:x; DELETE memory'`);
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-bad-3', project_id = ''`);
+    for (const id of ["spr-bad-1", "spr-bad-2", "spr-bad-3"]) expect(await ensureSessionProject(store!, fresh(id)), id).toBe("");
+    const left = await store!.queryFirst<{ id: string }>(`SELECT id FROM memory:spr_decoy`);
+    expect(left.length).toBe(1);
+  });
+
+  itDb("a session that reports a cwd is resolved from the cwd, as before", async () => {
+    const first = await liveSession("spr-cwd", dir("spr-e-"));
+    const elsewhere = dir("spr-f-");
+    const s = fresh("spr-cwd", { cwd: elsewhere });
+    const now = await ensureSessionProject(store!, s);
+    expect(now).toMatch(/^project:/);
+    expect(now).not.toBe(first); // the cwd decides when there is one
+  });
+
+  itDb("a session that already has a project is never re-pointed", async () => {
+    await liveSession("spr-sticky", dir("spr-g-"));
+    const s = fresh("spr-sticky", { projectId: "project:already" });
+    expect(await ensureSessionProject(store!, s)).toBe("project:already");
+  });
+});
+
+// No database needed: the lookup's bookkeeping, with a stand-in store.
+describe("recovery bookkeeping", () => {
+  const mockStore = (projectOfSession: (id: string) => Promise<string>) => {
+    const fn = vi.fn(projectOfSession);
+    const ensureProjectByRoot = vi.fn(async () => "project:from_cwd");
+    return { store: { isAvailable: () => true, projectOfSession: fn, ensureProjectByRoot, stampSessionProject: vi.fn(async () => undefined) } as never, fn, ensureProjectByRoot };
+  };
+
+  it("asks for the session's own id and nothing else, and never falls back to a cwd it was not given", async () => {
+    const { store: st, fn, ensureProjectByRoot } = mockStore(async () => "project:mine");
+    const s = fresh("claude-session-1");
+    expect(await ensureSessionProject(st, s)).toBe("project:mine");
+    expect(s.projectId).toBe("project:mine");
+    expect(fn.mock.calls).toEqual([["claude-session-1"]]);
+    expect(ensureProjectByRoot).not.toHaveBeenCalled();
+    // resolved: later calls do not look anything up
+    await ensureSessionProject(st, s);
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it("a definite 'no project' is looked up once per session object, not on every tool call", async () => {
+    const { store: st, fn } = mockStore(async () => "");
+    const s = fresh("claude-session-2");
+    for (let i = 0; i < 5; i++) expect(await ensureSessionProject(st, s)).toBe("");
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(s.projectId).toBe("");
+    // …and the cwd route still works afterwards, when a hook reports one
+    s.cwd = dir("spr-late-cwd-");
+    expect(await ensureSessionProject(st, s)).toBe("project:from_cwd");
+  });
+
+  it("a failed lookup is not remembered: the next call tries again", async () => {
+    let n = 0;
+    const { store: st, fn } = mockStore(async () => { if (n++ === 0) throw new Error("db briefly away"); return "project:later"; });
+    const s = fresh("claude-session-3");
+    expect(await ensureSessionProject(st, s)).toBe(""); // never throws
+    expect(s.projectId).toBe("");
+    expect(await ensureSessionProject(st, s)).toBe("project:later");
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("a project a hook set while the lookup was running is kept", async () => {
+    const s = fresh("claude-session-4");
+    const { store: st } = mockStore(async () => { s.projectId = "project:from_hook"; return "project:from_row"; });
+    expect(await ensureSessionProject(st, s)).toBe("project:from_hook");
+    expect(s.projectId).toBe("project:from_hook");
+  });
+
+  it("does nothing when the store is unavailable or the session has no id", async () => {
+    const fn = vi.fn(async () => "project:x");
+    expect(await ensureSessionProject({ isAvailable: () => false, projectOfSession: fn } as never, fresh("claude-session-5"))).toBe("");
+    expect(await ensureSessionProject({ isAvailable: () => true, projectOfSession: fn } as never, fresh(""))).toBe("");
+    expect(fn).not.toHaveBeenCalled();
+  });
+});
+
+describe("which session row decides", () => {
+  itDb("the row started most recently wins, whatever order the rows are stored or last touched in", async () => {
+    const a = await liveSession("spr-order-seed-a", dir("spr-h-"));
+    const b = await liveSession("spr-order-seed-b", dir("spr-i-"));
+    const c = await liveSession("spr-order-seed-c", dir("spr-j-"));
+    expect(new Set([a, b, c]).size).toBe(3);
+    // Explicit ids so the winner is neither first nor last in id order, and
+    // the oldest row is the one touched last (last_active).
+    await store!.queryExec(`CREATE session:spr_ord_a SET agent_id = 'agent:test', kc_session_id = 'spr-order', project_id = $p, started_at = time::now() - 3h, last_active = time::now() + 10h`, { p: a });
+    await store!.queryExec(`CREATE session:spr_ord_m SET agent_id = 'agent:test', kc_session_id = 'spr-order', project_id = $p, started_at = time::now() + 5h, last_active = time::now() - 5h`, { p: b });
+    await store!.queryExec(`CREATE session:spr_ord_z SET agent_id = 'agent:test', kc_session_id = 'spr-order', project_id = $p, started_at = time::now() + 1h, last_active = time::now()`, { p: c });
+    for (let i = 0; i < 3; i++) expect(await store!.projectOfSession("spr-order")).toBe(b);
+  });
+
+  itDb("a newer row whose project_id is a stored NULL does not hide the session's project", async () => {
+    const p = await liveSession("spr-null", dir("spr-k-"));
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-null', project_id = NULL, started_at = time::now() + 1h`);
+    const stored = await store!.queryFirst<{ n: number }>(`SELECT count() AS n FROM session WHERE kc_session_id = 'spr-null' AND project_id = NULL GROUP ALL`);
+    expect(stored[0]?.n).toBe(1); // the NULL really is stored
+    expect(await store!.projectOfSession("spr-null")).toBe(p);
+  });
+
+  itDb("when the newest row's project is gone, an older row is not used instead", async () => {
+    const older = await liveSession("spr-newer-gone", dir("spr-l-"));
+    await store!.queryExec(`CREATE project:spr_gone2 SET name = 'gone2'`);
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-newer-gone', project_id = project:spr_gone2, started_at = time::now() + 1h`);
+    expect(await store!.projectOfSession("spr-newer-gone")).toBe("project:spr_gone2");
+    await store!.queryExec(`DELETE project:spr_gone2`);
+    expect(await store!.projectOfSession("spr-newer-gone")).toBe("");
+    expect(older).toMatch(/^project:/);
+  });
+
+  itDb("project_id stored as a record link and as a string both resolve", async () => {
+    await store!.queryExec(`CREATE project:spr_link SET name = 'link'`);
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-as-link', project_id = project:spr_link`);
+    await store!.queryExec(`CREATE session SET agent_id = 'agent:test', kc_session_id = 'spr-as-string', project_id = 'project:spr_link'`);
+    expect(await store!.projectOfSession("spr-as-link")).toBe("project:spr_link");
+    expect(await store!.projectOfSession("spr-as-string")).toBe("project:spr_link");
+  });
+});
+
+// ── No database below this line: these run everywhere, CI included ──────
+
+/** A real SurrealStore whose three query methods are stand-ins. */
+function fakeStore(opts: {
+  queryFirst?: (sql: string, b?: Record<string, unknown>) => unknown[] | Promise<unknown[]>;
+  queryBatch?: (stmts: string[], b?: Record<string, unknown>) => unknown[][] | Promise<unknown[][]>;
+} = {}) {
+  const real = new SurrealStore({ url: "ws://127.0.0.1:0/rpc", ns: "t", db: "t", user: "u", pass: "p" } as never);
+  const queryFirst = vi.fn(async (sql: string, b?: Record<string, unknown>) => (opts.queryFirst ? await opts.queryFirst(sql, b) : []));
+  const queryBatch = vi.fn(async (stmts: string[], b?: Record<string, unknown>) => (opts.queryBatch ? await opts.queryBatch(stmts, b) : stmts.map(() => [])));
+  const s = real as unknown as Record<string, unknown>;
+  s.queryFirst = queryFirst;
+  s.queryExec = vi.fn(async () => undefined);
+  s.queryBatch = queryBatch;
+  s.isAvailable = () => true;
+  return { store: real, queryFirst, queryBatch };
+}
+const flat = (sql: unknown) => String(sql).replace(/\s+/g, " ").trim();
+
+describe("projectOfSession: what it asks the database and what it accepts", () => {
+  it("looks up by the session id as a bound value, newest row with a project first", async () => {
+    const hostile = "x' OR true; DELETE session; --";
+    const { store: st, queryFirst } = fakeStore({ queryFirst: (sql) => (sql.includes("FROM session") ? [{ project_id: "project:abc123" }] : [{ id: "project:abc123" }]) });
+    expect(await st.projectOfSession(hostile)).toBe("project:abc123");
+    expect(queryFirst).toHaveBeenCalledTimes(2);
+    const [sql, bindings] = queryFirst.mock.calls[0];
+    expect(flat(sql)).toBe("SELECT project_id, started_at FROM session WHERE kc_session_id = $kc AND project_id != NONE AND project_id != NULL ORDER BY started_at DESC LIMIT 1");
+    expect(bindings).toEqual({ kc: hostile });
+    expect(String(sql)).not.toContain("DELETE");
+    // then checks that the project still exists, by its validated id
+    expect(flat(queryFirst.mock.calls[1][0])).toBe("SELECT id FROM project:abc123");
+  });
+
+  it("accepts a record link as well as a string", async () => {
+    const link = { tb: "project", id: "abc", toString: () => "project:abc" };
+    const { store: st } = fakeStore({ queryFirst: (sql) => (sql.includes("FROM session") ? [{ project_id: link }] : [{ id: "project:abc" }]) });
+    expect(await st.projectOfSession("s")).toBe("project:abc");
+  });
+
+  it("returns '' when the project row is gone", async () => {
+    const { store: st, queryFirst } = fakeStore({ queryFirst: (sql) => (sql.includes("FROM session") ? [{ project_id: "project:abc" }] : []) });
+    expect(await st.projectOfSession("s")).toBe("");
+    expect(queryFirst).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores any stored value that is not exactly a project record id, without a second query and without throwing", async () => {
+    const bad: unknown[] = [
+      "", " ", "memory:abc", "task:abc", "project:", "project", "xproject:abc", "project:abc; DELETE memory", "project:abc DELETE",
+      "project:abc\n", "project:abc\nDELETE memory", " project:abc", "project:a b", "project:\u27e8p\u27e9", "project:a-b", "project:abc.name", 42, true, {}, [],
+    ];
+    for (const value of bad) {
+      const { store: st, queryFirst } = fakeStore({ queryFirst: (sql) => (sql.includes("FROM session") ? [{ project_id: value }] : [{ id: "project:abc" }]) });
+      await expect(st.projectOfSession("s"), JSON.stringify(value)).resolves.toBe("");
+      expect(queryFirst, JSON.stringify(value)).toHaveBeenCalledTimes(1);
+    }
+    // null / undefined / no row at all
+    for (const rows of [[], [{}], [{ project_id: null }], [{ project_id: undefined }]]) {
+      const { store: st, queryFirst } = fakeStore({ queryFirst: () => rows });
+      await expect(st.projectOfSession("s")).resolves.toBe("");
+      expect(queryFirst).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("asks nothing for an empty session id", async () => {
+    const { store: st, queryFirst } = fakeStore();
+    expect(await st.projectOfSession("")).toBe("");
+    expect(queryFirst).not.toHaveBeenCalled();
+  });
+
+  it("a database error reaches the caller, which keeps the session unscoped and tries again next time", async () => {
+    let fail = true;
+    const { store: st } = fakeStore({ queryFirst: (sql) => { if (fail) throw new Error("connection lost"); return sql.includes("FROM session") ? [{ project_id: "project:abc" }] : [{ id: "project:abc" }]; } });
+    await expect(st.projectOfSession("s")).rejects.toThrow("connection lost");
+    const s = fresh("claude-session-6");
+    expect(await ensureSessionProject(st, s)).toBe("");
+    expect(s.projectRecoveryMissed).toBeFalsy();
+    fail = false;
+    expect(await ensureSessionProject(st, s)).toBe("project:abc");
+  });
+
+  it("never looks up a shared fallback id: it names no one session", async () => {
+    expect([...SHARED_SESSION_IDS].sort()).toEqual(["daemon-default", "default", "mcp-default"]);
+    for (const id of SHARED_SESSION_IDS) {
+      const { store: st, queryFirst } = fakeStore({ queryFirst: (sql) => (sql.includes("FROM session") ? [{ project_id: "project:abc" }] : [{ id: "project:abc" }]) });
+      const s = fresh(id);
+      expect(await ensureSessionProject(st, s), id).toBe("");
+      expect(s.projectId, id).toBe("");
+      expect(queryFirst, id).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("a recreated session gets its working directory back from its next hook", () => {
+  const cfg = (...ignoreProjects: string[]): PrivacyConfig => ({ redactPatterns: [], ignorePaths: [], ignoreProjects });
+
+  it("takes the directory from the payload when the session has none", () => {
+    const s = fresh("claude-session-7");
+    expect(adoptHookCwd(s, { session_id: "claude-session-7", cwd: "/work/client-x/app", hook_event_name: "Stop" })).toBe(true);
+    expect(s.cwd).toBe("/work/client-x/app");
+  });
+
+  it("until then the ignore rules cannot match the session; afterwards they do", () => {
+    // What ingestTurn checks before storing a turn (context-assembler.ts).
+    const ignored = (s: SessionState, c: PrivacyConfig) => isIgnoredProject({ id: s.projectId, cwd: s.cwd }, c);
+    for (const rule of ["client-x", "/work/client-x", "app"]) {
+      const s = fresh("claude-session-8", { projectId: "project:recovered" });
+      expect(ignored(s, cfg(rule)), rule).toBe(false); // the gap: no directory, nothing to match
+      adoptHookCwd(s, { cwd: "/work/client-x/app" });
+      expect(ignored(s, cfg(rule)), rule).toBe(true);
+      expect(ignored(s, cfg("some-other-project")), rule).toBe(false);
+    }
+  });
+
+  it("leaves a session that has a directory alone", () => {
+    const s = fresh("claude-session-9", { cwd: "/work/real" });
+    expect(adoptHookCwd(s, { cwd: "/work/elsewhere" })).toBe(false);
+    expect(s.cwd).toBe("/work/real");
+  });
+
+  it("never gives a background extraction session a directory", () => {
+    const s = fresh("0f6a3f0e-2f4d-4c57-9d0e-5f6f3b1c2a10");
+    expect(adoptHookCwd(s, { cwd: "/home/u/.laqrumcode/cache/drain", laqrumcode_drain_session: true })).toBe(false);
+    expect(s.cwd).toBe("");
+  });
+
+  it("ignores a payload without a usable directory, and an unknown session", () => {
+    for (const cwd of [undefined, null, "", 42, {}, ["/x"]]) {
+      const s = fresh("claude-session-10");
+      expect(adoptHookCwd(s, { cwd }), JSON.stringify(cwd)).toBe(false);
+      expect(s.cwd).toBe("");
+    }
+    expect(adoptHookCwd(undefined, { cwd: "/x" })).toBe(false);
+  });
+});
+
+describe("the dispatchers call it", () => {
+  const daemon = readFileSync(join(REPO, "src", "daemon", "index.ts"), "utf8");
+  const legacy = readFileSync(join(REPO, "src", "mcp-server.ts"), "utf8");
+  const between = (src: string, from: string, to: string) => {
+    const a = src.indexOf(from);
+    const b = src.indexOf(to, a);
+    expect(a, from).toBeGreaterThan(-1);
+    expect(b, to).toBeGreaterThan(a);
+    return src.slice(a, b);
+  };
+  const RESOLVE = "if (!session.projectId) await ensureSessionProject(globalState.store, session);";
+
+  it("the daemon resolves the session's project before every tool handler runs", () => {
+    const wrap = between(daemon, "const wrapToolHandler = (", "// All tool handlers wired through");
+    const got = wrap.indexOf("const session = globalState.getOrCreateSession(sessionId, sessionId);");
+    const resolved = wrap.indexOf(RESOLVE);
+    const run = wrap.indexOf("runGuardedTool(handlerName, args, (a) => handler(state, session, a))");
+    expect(got).toBeGreaterThan(-1);
+    expect(resolved).toBeGreaterThan(got);
+    expect(run).toBeGreaterThan(resolved);
+    // one wrapper, and every registered tool goes through it
+    expect(daemon.split("const wrapToolHandler = (").length - 1).toBe(1);
+    const registered = daemon.match(/server\.register\("tool\.[A-Za-z]+",[^\n]*/g) ?? [];
+    expect(registered.length).toBeGreaterThan(10);
+    for (const line of registered) expect(line).toMatch(/^server\.register\("tool\.[A-Za-z]+", wrapToolHandler\(/);
+  });
+
+  it("so does the single-process server", () => {
+    const call = between(legacy, "async function handleToolCall(", "\n}\n");
+    const got = call.indexOf("const session = getSession();");
+    const resolved = call.indexOf(RESOLVE);
+    const run = call.indexOf("runGuardedTool(name, args,");
+    expect(got).toBeGreaterThan(-1);
+    expect(resolved).toBeGreaterThan(got);
+    expect(run).toBeGreaterThan(resolved);
+  });
+
+  it("hooks reach the daemon over the HTTP route, and that route runs the Stop handler itself", () => {
+    // hook-proxy.cjs (what hooks.json invokes) posts /hook/<event>; the daemon
+    // and the single-process server register the handler functions for it
+    // directly. The directory hand-back is inside handleStop, so it does not
+    // depend on which route delivered the hook.
+    const proxy = readFileSync(join(REPO, "hooks", "scripts", "hook-proxy.cjs"), "utf8");
+    expect(proxy).toContain("path: `/hook/${eventName}`");
+    for (const src of [daemon, legacy]) {
+      expect(src).toContain('registerHookHandler("stop", handleStop);');
+    }
+    expect(daemon).toContain('server.register("hook.stop", wrapHookHandler(handleStop));');
+  });
+
+  it("the conversation's last texts are set only after the session has its directory", () => {
+    // PreCompact flushes session.lastUserText and session.lastAssistantText and
+    // takes no directory of its own. That is safe only while every place that
+    // sets those fields gives the session its directory first, so that the
+    // ignore_projects rules apply to whatever is flushed. This is a census of
+    // every line of src that could set one of them: an assignment (plain,
+    // compound, bracket access, or with the value on the next line) and an
+    // object-literal key (Object.assign, a spread). If it fails, look at the
+    // new line: a new writer of the session's field must set the directory
+    // before the text. A destructuring assignment is not seen.
+    const SRC = join(REPO, "src");
+    const NAMES = "(lastUserText|lastAssistantText)";
+    const ASSIGN = new RegExp("(?:\\.|\\[\\s*[\"'`])" + NAMES + "(?:[\"'`]\\s*\\])?\\s*(?:\\*\\*|\\|\\||&&|\\?\\?|[-+*/%&|^])?=(?!=)", "g");
+    const KEY = new RegExp("(?:^|[{,(\\s])" + NAMES + "\\s*:", "g");
+    const census = (text: string, file: string): string[] => {
+      const found: string[] = [];
+      for (const line of text.split(/\r?\n/)) {
+        if (/^\s*(\*|\/\*)/.test(line)) continue;          // block-comment line
+        const code = line.replace(/\/\/.*$/, "");           // drop a line comment
+        for (const m of code.matchAll(ASSIGN)) found.push(`${file}: assign ${m[1]}`);
+        for (const m of code.matchAll(KEY)) found.push(`${file}: key ${m[1]}`);
+      }
+      return found;
+    };
+    // The census itself, on the forms it must and must not report.
+    expect(census([
+      "session.lastUserText = x;", "session.lastAssistantText += x;", "session.lastUserText ??= x;",
+      'session["lastAssistantText"] = x;', "session.lastUserText =", "Object.assign(session, { lastAssistantText: x });",
+      "s = { ...session, lastUserText: x };",
+    ].join("\n"), "f")).toEqual([
+      "f: assign lastUserText", "f: assign lastAssistantText", "f: assign lastUserText",
+      "f: assign lastAssistantText", "f: assign lastUserText", "f: key lastAssistantText", "f: key lastUserText",
+    ]);
+    expect(census([
+      "// session.lastUserText = x;", " * session.lastAssistantText = x", "if (session.lastUserText === x) {}",
+      "if (session.lastAssistantText !== x && session.lastUserText == y) {}", "const q = session.lastUserText;",
+      "f(c ? session.lastUserText : session.lastAssistantText);", "ingest(session.lastAssistantText); // session.lastUserText = x",
+    ].join("\r\n"), "f")).toEqual([]);
+
+    const writers: string[] = [];
+    const walk = (d: string) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (e.name.endsWith(".ts")) writers.push(...census(readFileSync(p, "utf8"), relative(SRC, p).split(sep).join("/")));
+      }
+    };
+    walk(SRC);
+    expect(writers.sort()).toEqual([
+      // The handoff file is a different object, written at session end after
+      // its own ignore_projects check; its type and its parser:
+      "engine/handoff-file.ts: key lastAssistantText",
+      "engine/handoff-file.ts: key lastAssistantText",
+      "engine/handoff-file.ts: key lastUserText",
+      "engine/handoff-file.ts: key lastUserText",
+      "hook-handlers/session-end.ts: key lastAssistantText",
+      "hook-handlers/session-end.ts: key lastUserText",
+      // The session's own fields:
+      "hook-handlers/stop.ts: assign lastAssistantText",
+      "hook-handlers/user-prompt-submit.ts: assign lastUserText",
+    ]);
+    const stop = readFileSync(join(SRC, "hook-handlers", "stop.ts"), "utf8");
+    expect(stop.indexOf("await restoreSessionCwd(store, session, payload);")).toBeGreaterThan(0);
+    expect(stop.indexOf("await restoreSessionCwd(store, session, payload);")).toBeLessThan(stop.indexOf("session.lastAssistantText = assistantText"));
+    const prompt = readFileSync(join(SRC, "hook-handlers", "user-prompt-submit.ts"), "utf8");
+    const setsCwd = prompt.indexOf('if (typeof payload.cwd === "string" && payload.cwd) session.cwd = payload.cwd;');
+    expect(setsCwd).toBeGreaterThan(0);
+    expect(setsCwd).toBeLessThan(prompt.indexOf("session.lastUserText = userPrompt"));
+  });
+});
+
+describe("recall scoped to memories, concepts or artifacts asks for no archived turn", () => {
+  const archiveLimit = async (turn: number | undefined) => {
+    const { store: st, queryBatch } = fakeStore();
+    await st.vectorSearch([0.1, 0.2, 0.3], "sid", { ...(turn === undefined ? {} : { turn }), identity: 0, concept: 0, memory: 15, artifact: 0 });
+    const stmts = queryBatch.mock.calls[0][0] as string[];
+    const archive = stmts.filter((s) => /FROM turn_archive\b/.test(s));
+    expect(archive.length).toBe(1);
+    return Number(/LIMIT (\d+)\s*$/.exec(flat(archive[0]))?.[1]);
+  };
+
+  it("no turns asked for: none from the archive either (until 0.9.4: one)", async () => {
+    expect(await archiveLimit(0)).toBe(0);
+  });
+
+  it("a turn budget keeps its archive share, with the floor of one", async () => {
+    expect(await archiveLimit(1)).toBe(1);
+    expect(await archiveLimit(2)).toBe(1);
+    expect(await archiveLimit(10)).toBe(2);
+    expect(await archiveLimit(20)).toBe(4);
+    expect(await archiveLimit(undefined)).toBe(4); // default budget of 20
+  });
+});
+
+// ── The real session object ───────────────────────────────────────────────
+
+describe("with the session object the daemon really creates", () => {
+  it("a new session has not been looked up yet, and recovery works on it", async () => {
+    expect(new RealSessionState("s", "s").projectRecoveryMissed).toBe(false);
+    const { store: st, queryFirst } = fakeStore({ queryFirst: (sql) => (sql.includes("FROM session") ? [{ project_id: "project:abc" }] : [{ id: "project:abc" }]) });
+    const state = new GlobalPluginState({ thresholds: { midSessionCleanupThreshold: 1 } } as never, st, { isAvailable: () => false } as never);
+    const SID = "5c1f0a52-7a0e-4f0b-9c55-0d7f6a1f2b10";
+    const s = state.getOrCreateSession(SID, SID); // what the tool wrapper does after a restart
+    expect(s.projectId).toBe("");
+    expect(s.cwd ?? "").toBe("");
+    expect(await ensureSessionProject(st, s)).toBe("project:abc");
+    expect(state.getSession(SID)!.projectId).toBe("project:abc");
+    expect(queryFirst.mock.calls[0][1]).toEqual({ kc: SID });
+  });
+
+  it("a session that reports a directory is resolved from the directory and its row is never read", async () => {
+    const projectOfSession = vi.fn(async () => "project:from_row");
+    const ensureProjectByRoot = vi.fn(async () => "project:from_cwd");
+    const st = { isAvailable: () => true, projectOfSession, ensureProjectByRoot, stampSessionProject: vi.fn(async () => undefined) } as never;
+    const s = new RealSessionState("claude-session-11", "claude-session-11");
+    s.cwd = dir("spr-n-");
+    expect(await ensureSessionProject(st, s)).toBe("project:from_cwd");
+    expect(projectOfSession).not.toHaveBeenCalled();
+    expect(ensureProjectByRoot).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── The hooks that store the conversation ─────────────────────────────────
+// A recreated session has no directory, and ignore_projects is matched on the
+// directory. Stop stores the assistant's reply; it takes the directory from
+// its own payload first. PreCompact has nothing to store for such a session
+// and takes no directory.
+
+describe("Stop hands a recreated session its directory before it stores anything", () => {
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, UI: process.env.LAQRUMCODE_UI };
+  const restoreEnv = () => {
+    for (const [k, v] of [["HOME", saved.HOME], ["USERPROFILE", saved.USERPROFILE], ["LAQRUMCODE_UI", saved.UI]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    _resetPrivacyCache();
+  };
+  afterAll(restoreEnv);
+
+  /** A home directory whose privacy.json ignores `rules`, a transcript with one
+   *  assistant reply, and a daemon state whose store records what is stored. */
+  function setup(rules: string[], opts: { rowProject?: string } = {}) {
+    const home = dir("spr-home-");
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.LAQRUMCODE_UI = "0";
+    mkdirSync(join(home, ".laqrumcode", "cache"), { recursive: true });
+    writeFileSync(join(home, ".laqrumcode", "privacy.json"), JSON.stringify({ ignore_projects: rules }));
+    _resetPrivacyCache();
+    const transcript = join(home, "transcript.jsonl");
+    writeFileSync(transcript, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "A confidential reply about the client's internals." }] } }) + "\n");
+    const upsertTurn = vi.fn(async (_t: { text?: string; project_id?: string }) => "turn:stored1");
+    const ensureProjectByRoot = vi.fn(async () => "project:from_cwd");
+    const projectOfSession = vi.fn(async () => opts.rowProject ?? "");
+    const st = {
+      isAvailable: () => true,
+      projectOfSession, ensureProjectByRoot, upsertTurn,
+      stampSessionProject: vi.fn(async () => undefined),
+      relate: vi.fn(async () => undefined),
+      queryFirst: vi.fn(async () => []), queryExec: vi.fn(async () => undefined), queryBatch: vi.fn(async () => []),
+      addSessionTokens: vi.fn(async () => undefined),
+      createCompactionCheckpoint: vi.fn(async () => "compaction_checkpoint:c1"),
+      getSessionTurns: vi.fn(async () => []),
+    };
+    const state = new GlobalPluginState(
+      { thresholds: { midSessionCleanupThreshold: 1 }, paths: { cacheDir: join(home, ".laqrumcode", "cache") } } as never,
+      st as never,
+      { isAvailable: () => false } as never,
+    );
+    (state as unknown as { lastRollupDay: string }).lastRollupDay = new Date().toISOString().slice(0, 10); // no daily rollup in a test
+    return { home, transcript, state, st, upsertTurn, ensureProjectByRoot, projectOfSession };
+  }
+  /** The daemon restarted mid-turn and a tool call recreated the session. */
+  async function recreated(state: GlobalPluginState, st: unknown, sid: string) {
+    const s = state.getOrCreateSession(sid, sid);
+    await ensureSessionProject(st as never, s);
+    expect(s.cwd ?? "").toBe("");
+    return s;
+  }
+  const clientDir = () => { const d = join(dir("spr-work-"), "client-x", "app"); mkdirSync(d, { recursive: true }); return d; };
+
+  it("Stop: the reply of an ignored project is not stored (by name, by path, by a directory above it)", async () => {
+    for (const rule of ["client-x", "PATH", "PARENT"]) {
+      const cwd = clientDir();
+      const { state, st, transcript, upsertTurn } = setup([rule === "PATH" ? cwd : rule === "PARENT" ? dirname(cwd) : rule], { rowProject: "project:recovered" });
+      const s = await recreated(state, st, "claude-session-12");
+      expect(s.projectId).toBe("project:recovered");
+      await handleStop(state, { session_id: "claude-session-12", cwd, transcript_path: transcript, hook_event_name: "Stop" });
+      expect(s.cwd, rule).toBe(cwd);
+      expect(upsertTurn, rule).not.toHaveBeenCalled();
+    }
+  });
+
+  it("Stop: a project that is not ignored is stored as before, under the project its row records", async () => {
+    const cwd = clientDir();
+    const { state, st, transcript, upsertTurn, ensureProjectByRoot } = setup(["some-other-project"], { rowProject: "project:recovered" });
+    await recreated(state, st, "claude-session-13");
+    await handleStop(state, { session_id: "claude-session-13", cwd, transcript_path: transcript, hook_event_name: "Stop" });
+    expect(upsertTurn).toHaveBeenCalledTimes(1);
+    expect(upsertTurn.mock.calls[0][0]).toMatchObject({ role: "assistant", project_id: "project:recovered", session_id: "claude-session-13" });
+    expect(ensureProjectByRoot).not.toHaveBeenCalled(); // the row's project is kept, not re-resolved
+  });
+
+  it("Stop: a session whose row has no project gets one from the directory, and the turn is stored under it", async () => {
+    const cwd = clientDir();
+    const { state, st, transcript, upsertTurn, ensureProjectByRoot } = setup([]);
+    const s = await recreated(state, st, "claude-session-14");
+    expect(s.projectId).toBe("");
+    await handleStop(state, { session_id: "claude-session-14", cwd, transcript_path: transcript, hook_event_name: "Stop" });
+    expect(ensureProjectByRoot).toHaveBeenCalledTimes(1);
+    expect(s.projectId).toBe("project:from_cwd");
+    expect(upsertTurn.mock.calls[0][0]).toMatchObject({ project_id: "project:from_cwd" });
+  });
+
+  it("Stop: a session that has a directory keeps it, and a background extraction session is never given one", async () => {
+    const cwd = clientDir();
+    const elsewhere = clientDir();
+    const { state, st, transcript, ensureProjectByRoot } = setup([]);
+    const kept = await recreated(state, st, "claude-session-15");
+    kept.cwd = cwd;
+    await handleStop(state, { session_id: "claude-session-15", cwd: elsewhere, transcript_path: transcript });
+    expect(kept.cwd).toBe(cwd);
+
+    const drain = await recreated(state, st, "0f6a3f0e-2f4d-4c57-9d0e-5f6f3b1c2a11");
+    ensureProjectByRoot.mockClear();
+    await handleStop(state, { session_id: drain.sessionId, cwd: elsewhere, transcript_path: transcript, laqrumcode_drain_session: true });
+    expect(drain.cwd ?? "").toBe("");
+    expect(drain.projectId).toBe("");
+    expect(ensureProjectByRoot).not.toHaveBeenCalled();
+  });
+
+  it("PreCompact stores nothing for a recreated session and takes no directory or project from its payload", async () => {
+    // It can come from something working in another directory, and a session
+    // in this state has no text for it to flush (see the test of the writers).
+    const cwd = clientDir();
+    for (const rowProject of ["project:recovered", undefined]) {
+      const { state, st, upsertTurn, ensureProjectByRoot } = setup(["client-x"], { rowProject });
+      const s = await recreated(state, st, "claude-session-16");
+      await handlePreCompact(state, { session_id: "claude-session-16", cwd, hook_event_name: "PreCompact" });
+      expect(upsertTurn).not.toHaveBeenCalled();
+      expect(s.cwd ?? "").toBe("");
+      expect(s.projectId).toBe(rowProject ?? "");
+      expect(ensureProjectByRoot).not.toHaveBeenCalled();
+    }
+  });
+
+  it("PreCompact after Stop: the directory Stop handed back decides whether the flushed reply is stored", async () => {
+    const cwd = clientDir();
+    const ignored = setup(["client-x"], { rowProject: "project:recovered" });
+    await recreated(ignored.state, ignored.st, "claude-session-17");
+    await handleStop(ignored.state, { session_id: "claude-session-17", cwd, transcript_path: ignored.transcript, hook_event_name: "Stop" });
+    await handlePreCompact(ignored.state, { session_id: "claude-session-17", cwd, hook_event_name: "PreCompact" });
+    expect(ignored.upsertTurn).not.toHaveBeenCalled();
+
+    const open = setup(["some-other-project"], { rowProject: "project:recovered" });
+    await recreated(open.state, open.st, "claude-session-23");
+    await handleStop(open.state, { session_id: "claude-session-23", cwd, transcript_path: open.transcript, hook_event_name: "Stop" });
+    await handlePreCompact(open.state, { session_id: "claude-session-23", cwd, hook_event_name: "PreCompact" });
+    expect(open.upsertTurn.mock.calls.length).toBeGreaterThanOrEqual(2); // Stop's, then the flush
+    for (const call of open.upsertTurn.mock.calls) expect(call[0]).toMatchObject({ role: "assistant", project_id: "project:recovered" });
+  });
+
+  it("restoreSessionCwd never throws, whatever the store does", async () => {
+    const boom = { isAvailable: () => true, projectOfSession: async () => { throw new Error("db away"); }, ensureProjectByRoot: async () => { throw new Error("db away"); } } as never;
+    for (const cwd of [dir("spr-o-"), join(tmpdir(), "spr-does-not-exist-" + Date.now())]) {
+      const s = new RealSessionState("claude-session-18", "claude-session-18");
+      await expect(restoreSessionCwd(boom, s, { cwd })).resolves.toBeUndefined();
+      expect(s.cwd).toBe(cwd);
+      expect(s.projectId).toBe("");
+    }
+    const down = new RealSessionState("claude-session-19", "claude-session-19");
+    await expect(restoreSessionCwd({ isAvailable: () => false } as never, down, { cwd: dir("spr-p-") })).resolves.toBeUndefined();
+  });
+
+  // The whole route a real hook takes: the hook script Claude Code runs, the
+  // daemon's HTTP API, the handler registered for the event as the daemon
+  // registers it. (The hook script speaks to a Unix socket; not on Windows.)
+  it("end to end through hook-proxy.cjs and the HTTP route: an ignored project's reply is not stored", async (ctx) => {
+    if (process.platform === "win32") return ctx.skip();
+    const cwd = clientDir();
+    const { home, state, st, transcript, upsertTurn } = setup(["client-x"], { rowProject: "project:recovered" });
+    const s = await recreated(state, st, "claude-session-21");
+    registerHookHandler("stop", handleStop); // src/daemon/index.ts registers exactly this
+    await startHttpApi(state, join(home, `.laqrumcode-${process.pid}.sock`), home);
+    try {
+      const fire = (payload: object) => new Promise<{ out: string; code: number | null }>((res) => {
+        const child = spawn(process.execPath, [join(REPO, "hooks", "scripts", "hook-proxy.cjs"), "stop"], {
+          env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_PLUGIN_ROOT: dir("spr-noplug-"), LAQRUMCODE_DRAIN_SESSION: "" },
+        });
+        let out = "";
+        child.stdout.on("data", (d) => { out += d; });
+        child.on("close", (code) => res({ out, code }));
+        child.stdin.end(JSON.stringify(payload));
+      });
+      const r = await fire({ session_id: "claude-session-21", cwd, transcript_path: transcript, hook_event_name: "Stop" });
+      expect(r.out).not.toMatch(/unreachable/);
+      await vi.waitFor(() => expect(s.cwd).toBe(cwd), { timeout: 10_000 }); // the hook reached the handler
+      expect(upsertTurn).not.toHaveBeenCalled();
+
+      // Control: the same route does store a project that is not ignored.
+      const open = clientDir().replace("client-x", "client-y");
+      mkdirSync(open, { recursive: true });
+      const t = await recreated(state, st, "claude-session-22");
+      await fire({ session_id: "claude-session-22", cwd: open, transcript_path: transcript, hook_event_name: "Stop" });
+      await vi.waitFor(() => expect(upsertTurn).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      expect(t.cwd).toBe(open);
+    } finally {
+      await stopHttpApi();
+    }
+  }, 60_000);
+});
+
+// ── Work queued for an unfinished session row ────────────────────────────
+// SessionStart queues extraction for every session row that never ended
+// cleanly (runDeferredCleanup). A long conversation leaves such a row behind
+// each time it compacts or resumes, so most extraction is queued this way.
+// Until 0.9.4 those items carried no project: everything extracted from them
+// was stored unscoped, and the handoff note was not written at all.
+
+describe("extraction queued for an unfinished session row keeps the row's project", () => {
+  /** The store as runDeferredCleanup uses it, recording what it queues. */
+  const cleanupStore = (orphans: Array<Record<string, unknown>>, opts: { turns?: number; pairQueued?: boolean } = {}) => {
+    const created: Array<Record<string, unknown>> = [];
+    const st = {
+      isAvailable: () => true,
+      queryFirst: vi.fn(async () => []), // no soul, no soul state
+      hasPendingWorkOfType: vi.fn(async () => opts.pairQueued ?? true),
+      getOrphanedSessions: vi.fn(async () => orphans),
+      claimSessionForCleanup: vi.fn(async () => true),
+      countTurnsForSession: vi.fn(async () => opts.turns ?? 5),
+      queryExec: vi.fn(async (sql: string, b?: { data?: Record<string, unknown> }) => {
+        if (sql.startsWith("CREATE pending_work")) created.push(b!.data!);
+      }),
+      clearSessionClaim: vi.fn(async () => undefined),
+      releaseSessionClaim: vi.fn(async () => undefined),
+    };
+    return { st: st as never, created };
+  };
+  const row = (project_id?: unknown) => ({ id: "session:abc", started_at: "2026-12-01T00:00:00Z", kc_session_id: "claude-session-20", ...(project_id === undefined ? {} : { project_id }) });
+
+  it("the session's extraction item carries the project its row records", async () => {
+    for (const stored of ["project:abc123", { tb: "project", id: "abc123", toString: () => "project:abc123" }]) {
+      const { st, created } = cleanupStore([row(stored)]);
+      expect(await runDeferredCleanup(st)).toBe(1);
+      expect(created.length).toBe(1);
+      expect(created[0]).toMatchObject({ work_type: "coalesced_extraction", session_id: "claude-session-20", surreal_session_id: "session:abc", project_id: "project:abc123" });
+      expect(typeof created[0].project_id).toBe("string");
+    }
+  });
+
+  it("several unfinished rows in one pass: each item carries its own row's project, not another row's", async () => {
+    const rows = [
+      { id: "session:r1", started_at: "2026-12-01T00:00:00Z", kc_session_id: "claude-session-31", project_id: "project:one" },
+      { id: "session:r2", started_at: "2026-12-01T00:00:01Z", kc_session_id: "claude-session-32" },
+      { id: "session:r3", started_at: "2026-12-01T00:00:02Z", kc_session_id: "claude-session-33", project_id: "project:three" },
+    ];
+    const { st, created } = cleanupStore(rows);
+    expect(await runDeferredCleanup(st)).toBe(3);
+    const bySession = Object.fromEntries(created.map((c) => [c.session_id, "project_id" in c ? c.project_id : "(none)"]));
+    expect(bySession).toEqual({ "claude-session-31": "project:one", "claude-session-32": "(none)", "claude-session-33": "project:three" });
+    expect(created.map((c) => c.surreal_session_id)).toEqual(["session:r1", "session:r2", "session:r3"]);
+  });
+
+  it("a row with no project, or with something else in that column, queues the item without one (never null or empty)", async () => {
+    for (const stored of [undefined, null, "", "memory:abc", "project:", "project:abc; DELETE memory", "project:abc\n", 42, {}]) {
+      const { st, created } = cleanupStore([row(stored)]);
+      expect(await runDeferredCleanup(st), JSON.stringify(stored)).toBe(1);
+      expect(created[0].work_type).toBe("coalesced_extraction");
+      expect("project_id" in created[0], JSON.stringify(stored)).toBe(false);
+    }
+  });
+
+  it("the graduation pair is queued as before, without a project: it is not about one session", async () => {
+    const { st, created } = cleanupStore([row("project:abc123")], { pairQueued: false });
+    expect(await runDeferredCleanup(st)).toBe(3);
+    const pair = created.filter((c) => c.work_type !== "coalesced_extraction");
+    expect(pair.map((c) => c.work_type).sort()).toEqual(["causal_graduate", "soul_generate"]);
+    for (const item of pair) expect("project_id" in item).toBe(false);
+  });
+
+  it("orphanProject accepts exactly a project record id", () => {
+    expect(orphanProject("project:abc_123")).toBe("project:abc_123");
+    expect(orphanProject({ toString: () => "project:x1" })).toBe("project:x1");
+    for (const v of [undefined, null, "", "project", "project:", "xproject:abc", "project:a b", "project:a-b", "project:abc\n", " project:abc", "task:abc", 0, false, [], {}]) {
+      expect(orphanProject(v), JSON.stringify(v)).toBe("");
+    }
+  });
+
+  it("the orphan query returns the row's project", async () => {
+    const { store: st, queryFirst } = fakeStore({ queryFirst: () => [{ id: "session:abc", started_at: "x", kc_session_id: "k", project_id: "project:abc" }] });
+    const rows = await st.getOrphanedSessions(7);
+    expect(rows[0].project_id).toBe("project:abc");
+    expect(flat(queryFirst.mock.calls[0][0])).toBe("SELECT id, started_at, kc_session_id, project_id FROM session WHERE cleanup_completed != true AND started_at < time::now() - 2m ORDER BY started_at DESC LIMIT $lim");
+    expect(queryFirst.mock.calls[0][1]).toEqual({ lim: 7 });
+  });
+
+  itDb("end to end against a database: the queued row has the project, and a row without one has none", async () => {
+    const project = await liveSession("spr-orphan-seed", dir("spr-m-"));
+    await store!.queryExec(`CREATE session:spr_orphan_p SET agent_id = 'agent:test', kc_session_id = 'spr-orphan-with', project_id = $p, started_at = time::now() - 10m`, { p: project });
+    await store!.queryExec(`CREATE session:spr_orphan_n SET agent_id = 'agent:test', kc_session_id = 'spr-orphan-without', started_at = time::now() - 10m`);
+    for (const sid of ["spr-orphan-with", "spr-orphan-without"]) {
+      for (const role of ["user", "assistant", "user"]) await store!.queryExec(`CREATE turn SET session_id = $sid, role = $role, text = 'a turn of the conversation'`, { sid, role });
+    }
+    expect(await runDeferredCleanup(store!)).toBeGreaterThanOrEqual(2);
+    const queued = await store!.queryFirst<{ session_id: string; project_id?: string }>(
+      `SELECT session_id, project_id FROM pending_work WHERE work_type = 'coalesced_extraction' AND session_id IN ['spr-orphan-with', 'spr-orphan-without']`,
+    );
+    const bySession = Object.fromEntries(queued.map((q) => [q.session_id, q.project_id]));
+    expect(Object.keys(bySession).sort()).toEqual(["spr-orphan-with", "spr-orphan-without"]);
+    expect(bySession["spr-orphan-with"]).toBe(project);
+    expect(bySession["spr-orphan-without"] ?? null).toBeNull();
+  });
+});
+
+// ── The repair for rows already written without a project ────────────────
+// introspect's migrate filters (backfill_session_project, and the full
+// project recovery) give a row with no project the project of the session
+// that wrote it. A conversation has one session row per start, and not every
+// row carries a project; until 0.9.4 these statements took whichever row the
+// database returned first.
+
+describe("the session→project backfill uses the session's newest row that has a project", () => {
+  const pick = (field: string) =>
+    `(SELECT project_id, started_at FROM session WHERE (kc_session_id = $parent.${field} OR <string>id = $parent.${field}) AND project_id != NONE AND project_id != NULL ORDER BY started_at DESC LIMIT 1)[0].project_id AS project_id`;
+
+  it("all four statements choose the row the same way the recovery lookup does", async () => {
+    const { store: st, queryFirst } = fakeStore({ queryFirst: () => [] });
+    await recoverProjectIdRows(st);
+    const viaSession = queryFirst.mock.calls.map((c) => flat(String(c[0]))).filter((q) => q.includes("FROM session WHERE (kc_session_id"));
+    expect(viaSession).toEqual([
+      `SELECT id, ${pick("provenance.session_id")} FROM concept WHERE project_id IS NONE AND provenance.source_kind = 'gem' AND provenance.session_id IS NOT NONE`,
+      `SELECT id, ${pick("session_id")} FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE`,
+      `SELECT id, ${pick("session_id")} FROM reflection WHERE project_id IS NONE AND session_id IS NOT NONE`,
+      `SELECT id, ${pick("session_id")} FROM skill WHERE project_id IS NONE AND session_id IS NOT NONE`,
+    ]);
+    // no statement is left that takes an arbitrary row of the session
+    const all = queryFirst.mock.calls.map((c) => flat(String(c[0])));
+    expect(all.filter((q) => /FROM session WHERE kc_session_id = \$parent/.test(q))).toEqual([]);
+  });
+
+  itDb("against a database: a memory, a gem concept, a reflection and a skill get the newest such row's project", async () => {
+    const older = await liveSession("spr-bf-seed-a", dir("spr-q-"));
+    const newer = await liveSession("spr-bf-seed-b", dir("spr-r-"));
+    expect(older).not.toBe(newer);
+    // Record ids chosen so that a scan of the table meets the rows without a
+    // project first, then the older project, then the newer one.
+    await store!.queryExec(`CREATE session:spr_bf_a SET agent_id = 'agent:test', kc_session_id = 'spr-bf', started_at = time::now() - 40m`);
+    await store!.queryExec(`CREATE session:spr_bf_b SET agent_id = 'agent:test', kc_session_id = 'spr-bf', project_id = NULL, started_at = time::now() - 5m`);
+    await store!.queryExec(`CREATE session:spr_bf_m SET agent_id = 'agent:test', kc_session_id = 'spr-bf', project_id = $p, started_at = time::now() - 30m`, { p: older });
+    await store!.queryExec(`CREATE session:spr_bf_z SET agent_id = 'agent:test', kc_session_id = 'spr-bf', project_id = $p, started_at = time::now() - 20m`, { p: newer });
+    await store!.queryExec(`CREATE memory:spr_bf_mem SET text = 'a note written while the project was lost', category = 'fact', importance = 5, session_id = 'spr-bf'`);
+    await store!.queryExec(`CREATE concept:spr_bf_gem SET content = 'a gem written while the project was lost', provenance = { source_kind: 'gem', session_id: 'spr-bf' }`);
+    await store!.queryExec(`CREATE reflection:spr_bf_refl SET text = 'a reflection of that session', category = 'session_review', severity = 'minor', session_id = 'spr-bf'`);
+    await store!.queryExec(`CREATE skill:spr_bf_skill SET name = 'spr-backfill-skill', description = 'a skill of that session', session_id = 'spr-bf'`);
+    // A session none of whose rows has a project: its rows stay as they are.
+    await store!.queryExec(`CREATE session:spr_bf_none SET agent_id = 'agent:test', kc_session_id = 'spr-bf-none', started_at = time::now() - 20m`);
+    await store!.queryExec(`CREATE memory:spr_bf_mem_none SET text = 'a note of a session with no project anywhere', category = 'fact', importance = 5, session_id = 'spr-bf-none'`);
+
+    const r = await backfillSessionScopedProjectIds(store!);
+    expect(r.memories.fixed).toBeGreaterThanOrEqual(1);
+    expect(r.gemConcepts.fixed).toBeGreaterThanOrEqual(1);
+    const projectOf = async (id: string) => {
+      const rows = await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM ${id}`);
+      return rows[0]?.project_id == null ? "" : String(rows[0].project_id);
+    };
+    expect(await projectOf("memory:spr_bf_mem")).toBe(newer);
+    expect(await projectOf("concept:spr_bf_gem")).toBe(newer);
+    expect(await projectOf("memory:spr_bf_mem_none")).toBe("");
+
+    await recoverProjectIdRows(store!);
+    expect(await projectOf("reflection:spr_bf_refl")).toBe(newer);
+    expect(await projectOf("skill:spr_bf_skill")).toBe(newer);
+  });
+});

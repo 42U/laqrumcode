@@ -116,6 +116,10 @@ export class SessionState {
     projectId = "";
     taskId = "";
     surrealSessionId = "";
+    /** Set once the database has definitely said this session has no recorded
+     *  project (project-identity.recoverSessionProject), so a project-less
+     *  session is not looked up again on every tool call. */
+    projectRecoveryMissed = false;
     /** 0.7.31: turn number on which the Reflexion grounding-nudge most recently
      *  fired. Used to apply a 1-turn cooldown so we don't nag the model when
      *  it ignores high-salience items twice in a row. -1 sentinel = never. */

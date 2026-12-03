@@ -1183,9 +1183,10 @@ async function main() {
             }
             const session = globalState.getOrCreateSession(sessionId, sessionId);
             // Lazy project resolution: a session recreated after a reap or daemon
-            // restart has its cwd back from its hooks but no project, and its MCP
-            // writes (record_finding, supersede, gems, skills) would land unscoped.
-            // Cached per cwd; never throws; no-op once the session has a project.
+            // restart has no project, and its MCP writes (record_finding, supersede,
+            // gems, skills) would land unscoped. Resolved from the cwd its hooks
+            // reported, or — before any hook has reported one — from the session's
+            // own row in the database. Never throws; no-op once it has a project.
             if (!session.projectId)
                 await ensureSessionProject(globalState.store, session);
             // Outer try/catch so handler exceptions surface as tool-result content

@@ -692,11 +692,15 @@ describe("C3 — lazy project resolution", () => {
     expect(ensureProjectByRoot).toHaveBeenCalledTimes(1);
   });
 
-  it("does nothing without a cwd (never falls back to the daemon's cwd)", async () => {
+  it("resolves nothing from a cwd it was not given (never falls back to the daemon's cwd)", async () => {
+    // 0.9.4: a cwd-less session is looked up by its own session row instead
+    // (test/session-project-recovery.test.ts); with no row it stays unscoped.
     const ensureProjectByRoot = vi.fn();
+    const projectOfSession = vi.fn(async () => "");
     const s = session();
-    expect(await ensureSessionProject({ isAvailable: () => true, ensureProjectByRoot } as never, s)).toBe("");
+    expect(await ensureSessionProject({ isAvailable: () => true, ensureProjectByRoot, projectOfSession } as never, s)).toBe("");
     expect(ensureProjectByRoot).not.toHaveBeenCalled();
+    expect(projectOfSession).toHaveBeenCalledWith("sess-1");
   });
 
   it("serialises concurrent resolutions of one root (one find-or-create)", async () => {

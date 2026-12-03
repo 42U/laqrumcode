@@ -15,6 +15,7 @@ import { log } from "../engine/log.js";
 import { readLatestAssistantText, readTurnTokenUsage } from "../engine/transcript-reader.js";
 import { rollupDailyMetrics, pruneRawMetrics } from "../engine/observability.js";
 import { todayUtc } from "../daemon/auto-drain.js";
+import { restoreSessionCwd } from "../engine/project-identity.js";
 
 // K49: the day the daily rollup is CURRENTLY in flight for. Guards against the
 // concurrent double-fire — many Stop hooks can land in the window between the
@@ -33,6 +34,12 @@ export async function handleStop(
   if (!session) return {};
 
   const { store } = state;
+
+  // A session recreated by a tool call after a daemon restart or a reap has
+  // no working directory until its next prompt, and ignore_projects is
+  // matched on the directory: the reply stored below would be kept even for
+  // an ignored project. This hook's own payload carries the directory.
+  await restoreSessionCwd(store, session, payload);
 
   // Pull the assistant's response text from the transcript. Stop is the
   // only place where the just-completed response is observable, and it
