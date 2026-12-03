@@ -27,11 +27,15 @@ function makeTmpDir(label: string): string {
 }
 
 // Build one row of /proc/net/tcp. local is "HEXHOST:HEXPORT" little-endian.
-function tcpRow(slot: number, localHost: string, port: number, st: string, inode: string): string {
+/** The uid column of a synthetic /proc/net/tcp row. It was a literal 1000,
+ *  which is only right on a machine whose test user happens to be uid 1000. */
+const RUNNER_UID = typeof process.getuid === "function" ? process.getuid() : 1000;
+
+function tcpRow(slot: number, localHost: string, port: number, st: string, inode: string, uid: number = RUNNER_UID): string {
   const portHex = port.toString(16).toUpperCase().padStart(4, "0");
   const local = `${localHost}:${portHex}`;
   // sl local rem st tx:rx tr:when retr uid timeout inode ...
-  return `   ${slot}: ${local} 00000000:0000 ${st} 00000000:00000000 00:00000000 00000000  1000        0 ${inode} 1 0000 ...`;
+  return `   ${slot}: ${local} 00000000:0000 ${st} 00000000:00000000 00:00000000 00000000  ${uid}        0 ${inode} 1 0000 ...`;
 }
 
 // Cross-platform getuid mock. process.getuid is ABSENT on Windows, so
@@ -112,6 +116,7 @@ describe("findListenerUidViaProc (GH #13 owner guard)", () => {
     port: number;
     inode: string;
     listenHost?: string; // default IPv4 loopback (little-endian 127.0.0.1)
+    rowUid?: number; // uid column of the /proc/net/tcp row; default: the test runner's uid
     pid?: number;
     linkInode?: string; // inode the fd actually points at (default = inode)
     state?: string; // tcp state hex (default 0A = LISTEN)
@@ -125,7 +130,7 @@ describe("findListenerUidViaProc (GH #13 owner guard)", () => {
     writeFileSync(
       join(procRoot, "net", "tcp"),
       "  sl  local_address rem_address   st ...\n" +
-        tcpRow(0, host, opts.port, st, opts.inode) + "\n",
+        tcpRow(0, host, opts.port, st, opts.inode, opts.rowUid) + "\n",
     );
     const pid = opts.pid ?? 4242;
     const fdDir = join(procRoot, String(pid), "fd");
@@ -202,8 +207,9 @@ describe("findListenerUidViaProc (GH #13 owner guard)", () => {
     // is unreadable). The fd scan alone returned null here, and null was then
     // treated as "allow" on the external ports. The uid column of /proc/net/tcp
     // answers it directly.
-    const { procRoot } = layout({ port: 18765, inode: "999", linkInode: "1000" });
-    expect(findListenerUidViaProc(18765, procRoot)).toBe(1000);
+    // 54321 is nobody's uid here: the answer can only have come from the row.
+    const { procRoot } = layout({ port: 18765, inode: "999", linkInode: "1000", rowUid: 54321 });
+    expect(findListenerUidViaProc(18765, procRoot)).toBe(54321);
   });
 
   it("returns null when /proc is entirely absent", () => {

@@ -27,7 +27,7 @@ import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { DaemonServer, TcpPortInUseError } from "../src/daemon/server.js";
@@ -68,6 +68,8 @@ const savedEnv: Record<string, string | undefined> = {};
 function setEnv(k: string, v: string | undefined): void {
   if (!(k in savedEnv)) savedEnv[k] = process.env[k];
   if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  // os.homedir() reads USERPROFILE on Windows and HOME elsewhere.
+  if (k === "HOME") setEnv("USERPROFILE", v);
 }
 afterEach(() => {
   for (const [k, v] of Object.entries(savedEnv)) {
@@ -805,7 +807,7 @@ describe("LAQ-SEC-015: a background extraction session cannot reach directive-wr
     expect(Object.keys(cfg.mcpServers)).toEqual(["plugin_laqrumcode_laqrumcode"]);
     const srv = cfg.mcpServers.plugin_laqrumcode_laqrumcode;
     expect(srv.command).toBe("node");
-    expect(srv.args).toEqual([join(REPO, "dist", "mcp-client", "index.js")]); // ${CLAUDE_PLUGIN_ROOT} resolved
+    expect(srv.args.map((p: string) => normalize(p))).toEqual([join(REPO, "dist", "mcp-client", "index.js")]); // ${CLAUDE_PLUGIN_ROOT} resolved
     expect(JSON.stringify(cfg)).not.toContain("CLAUDE_PLUGIN_ROOT");
     // the relay's two-tool scope keys on this; it must not depend on env inheritance
     expect(srv.env.LAQRUMCODE_DRAIN_SESSION).toBe("1");
@@ -879,7 +881,7 @@ describe("LAQ-SEC-015: a background extraction session cannot reach directive-wr
     expect(Object.keys(cfg.mcpServers)).toEqual(["plugin_laqrumcode_laqrumcode"]);
     const srv = cfg.mcpServers.plugin_laqrumcode_laqrumcode;
     expect(srv.command).toBe("node");
-    expect(srv.args).toEqual([join(REPO, "dist", "mcp-client", "index.js")]); // ${CLAUDE_PLUGIN_ROOT} resolved
+    expect(srv.args.map((p: string) => normalize(p))).toEqual([join(REPO, "dist", "mcp-client", "index.js")]); // ${CLAUDE_PLUGIN_ROOT} resolved
     expect(JSON.stringify(cfg)).not.toContain("CLAUDE_PLUGIN_ROOT");
     // a plugin dir with no mcp.json still yields a usable single-server config
     const bare = tmp("laqsec-bareplugin-");

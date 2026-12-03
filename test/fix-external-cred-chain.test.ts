@@ -110,6 +110,10 @@ describe("parsePluginConfig credsExplicit", () => {
 
 describe("findExistingLaqrumcodeSurreal credential chain", () => {
   const ourUid = typeof process.getuid === "function" ? process.getuid()! : 0;
+  // Discovery of an EXTERNAL database (port 8000 here) rests on the listener's
+  // owner uid. A platform with no uid model (Windows) cannot check it, so
+  // there the function refuses every external port without sending anything.
+  const hasUidModel = typeof process.getuid === "function";
 
   /** fetch stub: health OK only on port 8000; /sql fingerprints succeed only
    *  for the credential whose base64 Authorization matches `goodAuth`. */
@@ -153,6 +157,7 @@ describe("findExistingLaqrumcodeSurreal credential chain", () => {
         () => ourUid, // owner guard: it's our instance
         chain,
       );
+      if (!hasUidModel) { expect(found).toBeNull(); expect(attempts).toEqual([]); return; }
       expect(found).not.toBeNull();
       expect(found!.port).toBe(8000);
       expect(found!.pid).toBeNull(); // external — lifecycle not ours
@@ -175,6 +180,7 @@ describe("findExistingLaqrumcodeSurreal credential chain", () => {
         () => ourUid,
         chain,
       );
+      if (!hasUidModel) { expect(found).toBeNull(); expect(attempts).toEqual([]); return; }
       expect(found).not.toBeNull();
       expect(found!.user).toBe("laqrum_1000");
       expect(found!.pass).toBe("filecred");
@@ -190,6 +196,7 @@ describe("findExistingLaqrumcodeSurreal credential chain", () => {
         cacheDir, 19999, "root", "root",
         () => ourUid,
       );
+      if (!hasUidModel) { expect(found).toBeNull(); expect(attempts).toEqual([]); return; }
       expect(found).not.toBeNull();
       expect(found!.user).toBe("root");
       expect(attempts).toEqual(["root"]);

@@ -19,7 +19,7 @@
  * daemon, no real ~/.laqrumcode.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, openSync, closeSync, writeSync, statSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, openSync, closeSync, writeSync, statSync, realpathSync, fstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
@@ -51,7 +51,7 @@ import {
 } from "../src/engine/project-identity.js";
 import { ingestTurn } from "../src/context-assembler.js";
 import { handleUserPromptSubmit } from "../src/hook-handlers/user-prompt-submit.js";
-import { trimInheritedLogIfOversized } from "../src/engine/log.js";
+import { trimInheritedLogIfOversized, emptyFileBehindFd } from "../src/engine/log.js";
 import { startHttpApi, stopHttpApi, __testing as httpTesting } from "../src/http-api.js";
 import { EmbeddingService, isUsableVector } from "../src/engine/embeddings.js";
 import {
@@ -624,7 +624,7 @@ describe("C1 — project identity: root_key and display name", () => {
 
   it("resolves the git top-level from a nested cwd, and the real cwd outside a repo", async () => {
     __resetProjectIdentityForTest();
-    const repo = realpathSync(tmp("fsb-repo-"));
+    const repo = realpathSync.native(tmp("fsb-repo-"));
     execFileSync("git", ["init", "-q", repo]);
     const nested = join(repo, "a", "b");
     mkdirSync(nested, { recursive: true });
@@ -632,7 +632,7 @@ describe("C1 — project identity: root_key and display name", () => {
     const fromRoot = await resolveProjectRoot(repo);
     expect(fromNested.rootKey).toBe(fromRoot.rootKey);
     expect(fromNested.name).toBe(projectDisplayName(repo));
-    const plain = realpathSync(tmp("fsb-plain-"));
+    const plain = realpathSync.native(tmp("fsb-plain-"));
     expect((await resolveProjectRoot(plain)).rootKey).toBe(computeRootKey(plain));
   });
 });
@@ -800,6 +800,43 @@ describe("D1 — daemon.log trim through the inherited fd (finding 4)", () => {
       writeSync(fd, "after");
       expect(readFileSync(path, "utf8")).toBe("after");
       expect(trimInheritedLogIfOversized(path, 1_000, fd)).toBe(false); // under the cap
+    } finally { closeSync(fd); }
+  });
+
+  it("still trims when the fd itself cannot be truncated (Windows: a handle opened for append)", () => {
+    // On Windows ftruncate fails with EPERM on the append-only handle the
+    // daemon's log is opened with, so before 0.9.3 the log was copied to .1 on
+    // every check and never emptied. A read-only fd fails the same call on
+    // every platform, which makes the by-path route testable here.
+    const dir = tmp("fsb-log3-");
+    const path = join(dir, "daemon.log");
+    writeFileSync(path, "C".repeat(2_000));
+    const fd = openSync(path, "r");
+    try {
+      expect(trimInheritedLogIfOversized(path, 1_000, fd)).toBe(true);
+      expect(readFileSync(`${path}.1`, "utf8")).toBe("C".repeat(2_000));
+      expect(statSync(path).size).toBe(0);
+    } finally { closeSync(fd); }
+  });
+
+  it("the by-path route refuses a path that names a different file than the fd", () => {
+    // Between the caller's check and the reopen the path could come to name
+    // another file (a rename, a symlink swap). The reopened handle is compared
+    // with the fd's device and inode before anything is truncated.
+    const dir = tmp("fsb-log4-");
+    const mine = join(dir, "daemon.log");
+    const other = join(dir, "other.log");
+    writeFileSync(mine, "M".repeat(500));
+    writeFileSync(other, "O".repeat(500));
+    const fd = openSync(mine, "r"); // cannot be truncated itself, so the by-path route runs
+    try {
+      const st = fstatSync(fd, { bigint: true });
+      expect(() => emptyFileBehindFd(fd, other, st.dev, st.ino)).toThrow(/no longer names/);
+      expect(readFileSync(other, "utf8")).toBe("O".repeat(500));
+      expect(readFileSync(mine, "utf8")).toBe("M".repeat(500));
+      // the same call with the right path does empty it
+      emptyFileBehindFd(fd, mine, st.dev, st.ino);
+      expect(statSync(mine).size).toBe(0);
     } finally { closeSync(fd); }
   });
 

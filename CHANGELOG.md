@@ -2,6 +2,33 @@
 
 All notable changes to LaqrumCode are documented here. The 0.7.x series introduced the daemon-split architecture; 0.8.0 will be the first marketplace-ready stable.
 
+## [0.9.3] - 2026-12-02
+
+The release build of 0.9.2 failed, so 0.9.2 has a tag but no published binaries: this release carries everything listed under 0.9.2 plus the fixes below. The 0.9.2 build failed in the test step on every platform, for reasons that had nothing to do with the 0.9.2 changes themselves: the tests added in 0.9.1 had never run anywhere but one Linux machine, because the build only ran when a version tag was pushed.
+
+### Fixed
+
+- **On Windows the daemon log was never trimmed.** A daemon that stays up checks `daemon.log` periodically and, past 50 MB, copies it to `daemon.log.1` and empties it. The emptying was a truncate on the daemon's own output handle, and Windows refuses that (EPERM) for a handle opened for append, which is how the log is opened. So on Windows every check copied the oversized log to `.1` again and left the log growing. When the handle cannot be truncated, the log is now opened by path for writing and that handle is truncated, after checking it is the same file (device and inode) as the daemon's output. Behaviour on Linux and macOS is unchanged. Confirmed on a Windows runner: the append handle fails with EPERM, the second handle succeeds, and later output lands at the start of the emptied file.
+- **A Windows checkout no longer converts the repository's files to CRLF.** There was no `.gitattributes`, so Git for Windows (with its default `core.autocrlf=true`) rewrote line endings on checkout. Agent and skill frontmatter, `schema.surql` and the workflow file are parsed or compared as text. The repository now pins LF for text files, and CRLF for `.cmd` and `.bat`.
+
+### Changed
+
+- **The build can run without a release.** `.github/workflows/build-release.yml` also runs on a manual dispatch and on a push to a `ci/*` branch: install, the full test suite and the binary build on Linux x64, Linux arm64, macOS arm64 and Windows. Only a pushed `v*` tag reaches the release job (`github.event_name == 'push'` and a tag ref), so a branch run or a manual run, even one started on a tag, publishes nothing. There is still no `pull_request` trigger. The workflow-wide permission stays `contents: read`.
+- **macOS builds run on `macos-15`.** GitHub no longer provides the `macos-14` runner; the job was cancelled before its first step.
+
+### Tests
+
+- 2,685 tests pass locally (2,682 in 0.9.2). On this machine 17 more fail for reasons of the machine: 16 read the owner's live database, which the suite is deliberately not pointed at, and 1 starts a second real daemon, which the running daemon refuses.
+- Tests that failed only on other machines, now fixed:
+  - **Linux runners (1 test).** A fixture wrote uid 1000 into a synthetic `/proc/net/tcp` row and the test expected the runner's own uid, which is 1001 on GitHub's runners. The fixture now takes the uid as a parameter, and the "another user's listener" case uses a uid that belongs to nobody on the machine.
+  - **Windows (19 tests).** Five compared file contents with `\n` on a CRLF checkout. Six redirected the home directory through `HOME` only, and Windows reads `USERPROFILE`. Two compared a path with mixed separators by spelling. One imported a drive-letter path as a module. One compared `realpathSync` with `fs.promises.realpath`, which differ on 8.3 short names. Three expected discovery of an external database, which is refused by design where there are no user ids to check the listener against; they now assert that refusal, and that no credential is sent. One was the log trim above.
+- New: the trim's by-path route (a handle that cannot be truncated), its refusal of a path that names a different file, and a guard on the workflow: the exact trigger list, the workflow-wide permissions, and the release job's condition. Each fails when the code it covers is reverted.
+
+### Known limits
+
+- The by-path trim is confirmed on a Windows runner by a direct probe and covered on every platform by a test that uses a read-only handle; no test starts a real daemon on Windows and lets its log pass 50 MB.
+- On Windows the credential chain for an external database is exercised only up to its refusal. An external database there needs `SURREAL_URL`.
+
 ## [0.9.2] - 2026-12-02
 
 Dependency cleanup and a `supersede` fix: `npm audit` reports no advisories with or without development dependencies, the declared Node requirement matches what the dependencies need, and a correction can no longer demote records it was not about.

@@ -43,11 +43,24 @@ export declare function rotateLogIfOversized(path: string, capBytes?: number): b
  * overwrite. The fd must be the SAME file as `path` (device + inode): a daemon
  * started with stdout on a terminal, a pipe, or some other file is never
  * touched. Bytes written between the copy and the truncate are lost — at most
- * one check interval's worth on a log that is already over the cap.
+ * one check interval's worth on a log that is already over the cap. How the
+ * truncate is done per platform: see emptyFileBehindFd.
  *
  * Returns true if it trimmed. Never throws.
  */
 export declare function trimInheritedLogIfOversized(path: string, capBytes?: number, fd?: number): boolean;
+/**
+ * Empty the file an fd refers to. ftruncate on the fd itself is the direct
+ * way and is what POSIX does. Windows refuses it (EPERM) for a handle that was
+ * opened for append only, which is exactly how the daemon's log is opened, so
+ * until 0.9.3 the trim never happened there: every check copied the oversized
+ * log to .1 again and left it growing. When the fd cannot be truncated, the
+ * file is opened by path for writing and THAT handle is truncated, after
+ * checking it is the same file (device + inode) as the fd: the path is not
+ * trusted to still name the file that was checked a moment ago. The append
+ * handle keeps writing at the new end. Throws when neither way works.
+ */
+export declare function emptyFileBehindFd(fd: number, path: string, dev: bigint, ino: bigint): void;
 export declare const log: {
     error: (...args: unknown[]) => void;
     warn: (...args: unknown[]) => void;

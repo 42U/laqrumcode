@@ -12,10 +12,18 @@ name: Build SEA release artifacts
 # correct arm64 binary is to run on an arm64 host. GitHub provides arm64
 # runners for both Linux and macOS, so we use them.
 
+# The build job (install, full test suite, SEA build on every platform) also
+# runs on a manual dispatch and on a push to a ci/* branch, so a change can be
+# proven on Linux arm64, macOS and Windows BEFORE a version tag exists. Until
+# 0.9.3 a tag was the only trigger, so the first run of new tests on Windows
+# was the release itself. Only a v* tag reaches the release job.
 on:
   push:
     tags:
       - "v*"
+    branches:
+      - "ci/**"
+  workflow_dispatch:
 
 # Read-only by default: the build job runs `npm ci` and the test suite (i.e.
 # dependency install scripts) and must not hold a token that can write to the
@@ -49,7 +57,10 @@ jobs:
           # Intel Mac users on 0.7.0+ use the launcher's JS-fallback path
           # (requires Node on PATH; documented in README).
           # Re-add (with allow_failure: true) if/when the runner pool improves.
-          - runner: macos-14
+          # macos-14 was retired by GitHub ("The configuration
+          # 'macos-14-arm64-us-default' is not supported", 2026-12): the job was
+          # cancelled before it started and took the release with it.
+          - runner: macos-15
             os_name: darwin
             arch: arm64
             ext: ""
@@ -128,6 +139,10 @@ jobs:
   release:
     name: Create GitHub Release with artifacts
     needs: build
+    # A release is cut by PUSHING a version tag, and by nothing else: not a
+    # ci/* branch, and not a manual run, even one started on a tag (that would
+    # rebuild and replace the files of a release that is already published).
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
       id-token: write       # build-provenance attestation (Sigstore OIDC)

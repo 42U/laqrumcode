@@ -74,7 +74,8 @@ export function rotateLogIfOversized(path, capBytes = LOG_ROTATE_CAP_BYTES) {
  * overwrite. The fd must be the SAME file as `path` (device + inode): a daemon
  * started with stdout on a terminal, a pipe, or some other file is never
  * touched. Bytes written between the copy and the truncate are lost — at most
- * one check interval's worth on a log that is already over the cap.
+ * one check interval's worth on a log that is already over the cap. How the
+ * truncate is done per platform: see emptyFileBehindFd.
  *
  * Returns true if it trimmed. Never throws.
  */
@@ -93,11 +94,39 @@ export function trimInheritedLogIfOversized(path, capBytes = LOG_ROTATE_CAP_BYTE
             chmodSync(rotated, 0o600);
         }
         catch { /* best-effort */ }
-        ftruncateSync(fd, 0);
+        emptyFileBehindFd(fd, path, fdStat.dev, fdStat.ino);
         return true;
     }
     catch {
         return false;
+    }
+}
+/**
+ * Empty the file an fd refers to. ftruncate on the fd itself is the direct
+ * way and is what POSIX does. Windows refuses it (EPERM) for a handle that was
+ * opened for append only, which is exactly how the daemon's log is opened, so
+ * until 0.9.3 the trim never happened there: every check copied the oversized
+ * log to .1 again and left it growing. When the fd cannot be truncated, the
+ * file is opened by path for writing and THAT handle is truncated, after
+ * checking it is the same file (device + inode) as the fd: the path is not
+ * trusted to still name the file that was checked a moment ago. The append
+ * handle keeps writing at the new end. Throws when neither way works.
+ */
+export function emptyFileBehindFd(fd, path, dev, ino) {
+    try {
+        ftruncateSync(fd, 0);
+        return;
+    }
+    catch { /* fall through to the by-path handle */ }
+    const w = openSync(path, "r+");
+    try {
+        const st = fstatSync(w, { bigint: true });
+        if (!st.isFile() || st.ino === 0n || st.dev !== dev || st.ino !== ino)
+            throw new Error("log path no longer names the fd's file");
+        ftruncateSync(w, 0);
+    }
+    finally {
+        closeSync(w);
     }
 }
 const currentLevel = process.env.LAQRUMCODE_LOG_LEVEL ?? "warn";

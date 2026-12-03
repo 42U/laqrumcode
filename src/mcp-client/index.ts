@@ -38,7 +38,7 @@ import { IpcErrorCode } from "../shared/ipc-types.js";
 import { log } from "../engine/log.js";
 import { nodeFloorWarning } from "../shared/node-floor.js";
 
-const CLIENT_VERSION = "0.9.2";
+const CLIENT_VERSION = "0.9.3";
 
 let ipc: IpcClient | null = null;
 /** In-flight connect promise — concurrent callers share it so we never

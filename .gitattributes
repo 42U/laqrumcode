@@ -1,0 +1,17 @@
+# Every text file is checked out with LF on every platform. Without this a
+# Windows clone (core.autocrlf=true, the Git for Windows default) rewrites
+# line endings to CRLF, and files that are parsed by line or compared as text
+# (agent and skill frontmatter, schema.surql, the workflow, source guards in
+# the test suite) no longer match what was committed.
+* text=auto eol=lf
+
+# cmd.exe scripts keep the line endings cmd.exe expects.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.gguf binary
+*.blob binary

@@ -581,7 +581,7 @@ async function shutdown() {
 }
 // ── Main ──────────────────────────────────────────────────────────────────────
 async function main() {
-    const server = new Server({ name: "laqrumcode", version: "0.9.2" }, { capabilities: { tools: {} } });
+    const server = new Server({ name: "laqrumcode", version: "0.9.3" }, { capabilities: { tools: {} } });
     // Register tool list handler
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
         // LAQ-SEC-015: a background extraction session is offered only the two

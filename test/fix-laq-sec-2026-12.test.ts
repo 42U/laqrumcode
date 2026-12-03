@@ -20,6 +20,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, 
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { RECORD_ID_RE } from "../src/engine/errors.js";
 import { assertRecordId } from "../src/engine/surreal.js";
 import { daemonSpawnEnv, isDaemonEnvDenied, DRAIN_NODE_ENV_ALLOW, DRAIN_LAQRUMCODE_ENV_DENY } from "../src/shared/spawn-env.js";
@@ -255,7 +256,7 @@ describe("LAQ-SEC-018: behaviour of the built entry point and the scripts' crede
     const home = tmp("laq-home-");
     mkdirSync(join(home, ".laqrumcode"), { recursive: true });
     writeFileSync(join(home, ".laqrumcode", "surreal-cred.json"), JSON.stringify({ user: "laqrum_1", pass: "LOCAL-SECRET-VALUE" }), { mode: 0o600 });
-    const probe = `import { resolveScriptCred } from ${JSON.stringify(join(REPO, "scripts", "surreal-cred.mjs"))}; const c = resolveScriptCred(); console.log("RESOLVED " + c.source + " " + c.user);`;
+    const probe = `import { resolveScriptCred } from ${JSON.stringify(pathToFileURL(join(REPO, "scripts", "surreal-cred.mjs")).href)}; const c = resolveScriptCred(); console.log("RESOLVED " + c.source + " " + c.user);`;
     const run = (extra: Record<string, string>) => spawnSync(process.execPath, ["--input-type=module", "-e", probe], {
       env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, ...extra }, encoding: "utf8", timeout: 20_000,
     });
@@ -663,6 +664,29 @@ describe("LAQ-SEC-022: release pipeline", () => {
     expect(wf.match(/persist-credentials: false/g)?.length).toBe(wf.match(/actions\/checkout@/g)?.length);
     // the workflow-wide default stays read-only
     expect(wf).toMatch(/^permissions:\n  contents: read/m);
+  });
+
+  it("only a version tag reaches the release job; other triggers stop after the build", () => {
+    // 0.9.3 added a manual trigger and ci/* branch pushes so the suite can run
+    // on every platform before a tag exists. Neither may publish a release.
+    const lf = wf.replace(/\r\n/g, "\n");
+    // The whole `on:` block, to its end: these three triggers and no other
+    // (no pull_request, schedule, workflow_run or issue_comment after them).
+    const on = /^on:\n((?:(?:  .*)?\n)*)/m.exec(lf)![1]!.replace(/\n+$/, "\n");
+    expect(on).toBe('  push:\n    tags:\n      - "v*"\n    branches:\n      - "ci/**"\n  workflow_dispatch:\n');
+    expect(lf).not.toMatch(/pull_request/); // a fork's code must not run with this workflow
+    // Workflow-wide permissions: read the contents, nothing else (no id-token).
+    const perms = /^permissions:\n((?:  .*\n)*)/m.exec(lf)![1]!;
+    expect(perms).toBe("  contents: read\n");
+    const release = lf.slice(lf.indexOf("\n  release:\n"));
+    expect(release.length).toBeGreaterThan(100);
+    // A pushed version tag, and only that: a manual run started on a tag has
+    // the same ref and would republish the release.
+    expect(release).toMatch(/^    needs: build\n(?:    #[^\n]*\n)*    if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\)\n/m);
+    expect(release.match(/^    if: /gm)?.length).toBe(1);
+    // the build job holds no write permission of its own
+    const build = lf.slice(lf.indexOf("\n  build:\n"), lf.indexOf("\n  release:\n"));
+    expect(build).not.toMatch(/permissions:/);
   });
 
   it("the unauthenticated legacy bash proxy no longer ships", () => {

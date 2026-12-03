@@ -165,11 +165,13 @@ describe("R6: ensureDaemon returns a TCP endpoint under LAQRUMCODE_DAEMON_TRANSP
   const prevTransport = process.env.LAQRUMCODE_DAEMON_TRANSPORT;
   const prevPort = process.env.LAQRUMCODE_DAEMON_PORT;
   const prevHome = process.env.HOME;
+  const prevProfile = process.env.USERPROFILE;
   let home: string | null = null;
 
   afterEach(async () => {
     if (fake) { await new Promise<void>((r) => fake!.server.close(() => r())); fake = null; }
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
     if (home) { try { rmSync(home, { recursive: true, force: true }); } catch {} home = null; }
     if (prevTransport === undefined) delete process.env.LAQRUMCODE_DAEMON_TRANSPORT;
     else process.env.LAQRUMCODE_DAEMON_TRANSPORT = prevTransport;
@@ -185,6 +187,7 @@ describe("R6: ensureDaemon returns a TCP endpoint under LAQRUMCODE_DAEMON_TRANSP
     home = mkdtempSync(join(tmpdir(), "kc-r6-home-"));
     writeFileSync(join(home, ".laqrumcode-daemon.token"), TEST_TOKEN, { mode: 0o600 });
     process.env.HOME = home;
+    process.env.USERPROFILE = home; // os.homedir() on Windows
 
     const ep = await ensureDaemon({ log: SILENT_LOG, readyTimeoutMs: 3_000 });
 
