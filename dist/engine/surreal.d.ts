@@ -161,8 +161,10 @@ export declare const STORE_CLOSED = "SurrealDB store closed while the query was 
  *  that was about to be sent on such a store ends the same way
  *  (SurrealStore.runSchema). Not retryable, for the same reason. */
 export declare const STORE_CLOSED_NOT_SENT = "SurrealDB store is closed: the query was not sent";
-/** What initialize() is rejected with on a store that was closed before it
- *  was initialized: no connection is opened, since nothing would close it. */
+/** What initialize() is rejected with on a closed store that is not
+ *  initialized: no connection is opened, since nothing would close it. That
+ *  is a store that never was initialized, and one a failed query has marked
+ *  so since (withRetry). */
 export declare const STORE_CLOSED_NOT_CONNECTED = "SurrealDB store is closed: no connection was opened";
 /** Errors worth one reconnect+retry (0.7.118 widened from connection-drop
  *  only). A query ended because its client was replaced is one more
@@ -194,8 +196,9 @@ export declare class SurrealStore {
      *  unavailable (degraded mode) instead of serving writes ungated for the
      *  daemon's whole lifetime — the UNIQUE seals / DEFINE INDEX the dedup +
      *  committing_token CAS campaign relies on would otherwise never exist on that
-     *  store. Set false on any runSchema throw; re-set true when a reconnect heals
-     *  the schema apply (ensureConnected). */
+     *  store. Starts false and is only ever set true (applySchemaWithRetry): by
+     *  the first connect, or by a reconnect of a store whose schema had not
+     *  applied yet (ensureConnected). A later failure does not set it back. */
     private schemaApplied;
     constructor(config: SurrealConfig, opts?: {
         skipSupervisorRegister?: boolean;
@@ -211,7 +214,22 @@ export declare class SurrealStore {
      *  would keep the process alive). Used by initialize() and ensureConnected(). */
     private connectWithTimeout;
     /** Connect and run schema. Returns true if a new connection was made, false if already initialized.
-     *  On a store that was closed before it was initialized, rejects with STORE_CLOSED_NOT_CONNECTED. */
+     *
+     *  On a closed store that is not initialized, rejects with
+     *  STORE_CLOSED_NOT_CONNECTED and opens no connection. That includes a
+     *  store that was initialized once and has had a query fail on its
+     *  connection since: withRetry marks it not initialized, and only this
+     *  method marks it initialized.
+     *
+     *  Closed while it runs, it ends with the step it is at (see close()) and
+     *  is rejected with what ended that step. A step that failed by itself
+     *  gives its own error: the deadline of a connect or of the schema, which
+     *  a closed client never answers, or the rejection the schema was answered
+     *  with. Otherwise the next statement is not sent and the reason is
+     *  STORE_CLOSED_NOT_SENT: closed during the ns/db step, in the pause
+     *  between two schema attempts, or during a connect that completes all the
+     *  same. A schema that is answered all the same leaves the store
+     *  initialized, and closed. */
     initialize(): Promise<boolean>;
     /**
      * True while initialize() is in flight: from the moment the first connect
@@ -363,12 +381,14 @@ export declare class SurrealStore {
      * Not ended: a first connect or a reconnect that is under way. It runs to
      * the end of the one step it is at, within that step's own limit, and goes
      * no further: the wait for the old client to close (2 seconds), the
-     * connect (5), the pause between two attempts (1.5 at most), a statement
-     * of the schema apply (30 for the ns/db step, 60 for the schema), the
-     * pause between two schema attempts (1.5 at most), the diagnostic row
-     * (10). A query waiting on a reconnect is refused with
+     * connect (5, and up to 2 more to close the client again should the
+     * connect complete all the same), the pause between two attempts (1.5 at
+     * most), a statement of the schema apply (30 for the ns/db step, 60 for
+     * the schema), the pause between two schema attempts (1.5 at most), the
+     * diagnostic row (10). A query waiting on a reconnect is refused with
      * STORE_CLOSED_NOT_SENT when that reconnect returns, at whichever step the
-     * close came.
+     * close came. A first connect is rejected with what ended its step, which
+     * is not always a closed store's reason (see initialize).
      */
     close(): Promise<void>;
     /** 0.7.118: a zombie WS (queries never settle, no error event, isConnected
