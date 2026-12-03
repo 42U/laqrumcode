@@ -9,7 +9,7 @@
  * Ported from laqrumbrain — takes SurrealStore/EmbeddingService as params.
  */
 import { swallow, RECORD_ID_RE } from "./errors.js";
-import { assertRecordId } from "./surreal.js";
+import { assertRecordId, LIVE_NODE_WHERE } from "./surreal.js";
 import { commitKnowledge } from "./commit.js";
 /**
  * Create memory nodes for each end of the chain and link them with
@@ -118,6 +118,12 @@ export async function linkCausalEdges(chains, sessionId, store, embeddings) {
  * Given seed memory IDs from vector search, traverse causal edges
  * (caused_by, supports, contradicts) up to `hops` deep.
  * Computes cosine similarity server-side so results compete fairly in scoring.
+ *
+ * A row that is no longer current (LIVE_NODE_WHERE: a memory that is
+ * superseded, resolved or archived) is not returned and is not walked through
+ * on the next hop, as in graphExpand(). Until 0.9.4 this walk had no such
+ * predicate: a causal edge from a live seed brought a superseded memory back
+ * into context.
  */
 export async function queryCausalContext(seedIds, queryVec, hops = 2, minConfidence = 0.4, store) {
     if (seedIds.length === 0 || !store?.isAvailable())
@@ -145,8 +151,8 @@ export async function queryCausalContext(seedIds, queryVec, hops = 2, minConfide
             for (const edge of causalEdges) {
                 if (!/^[a-z_]+$/.test(edge))
                     continue; // safety check
-                stmts.push(`${selectFields} FROM ${id}->${edge}->? LIMIT 3`);
-                stmts.push(`${selectFields} FROM ${id}<-${edge}<-? LIMIT 3`);
+                stmts.push(`${selectFields} FROM ${id}->${edge}->? ${LIVE_NODE_WHERE} LIMIT 3`);
+                stmts.push(`${selectFields} FROM ${id}<-${edge}<-? ${LIVE_NODE_WHERE} LIMIT 3`);
             }
         }
         let allQueryResults;

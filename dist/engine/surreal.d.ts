@@ -166,6 +166,13 @@ export declare const STORE_CLOSED_NOT_SENT = "SurrealDB store is closed: the que
  *  is a store that never was initialized, and one a failed query has marked
  *  so since (withRetry). */
 export declare const STORE_CLOSED_NOT_CONNECTED = "SurrealDB store is closed: no connection was opened";
+/** WHERE clause for a row reached by walking an edge, whatever its table. It
+ *  leaves out a row that is marked as no longer current: a superseded
+ *  concept, a memory that is superseded, resolved or archived, a pruned turn,
+ *  a skill or reflection that is not active. A table that does not have one
+ *  of these fields reads NONE for it and passes. The edge walks that feed
+ *  retrieval use it: graphExpand() here and the causal walk (causal.ts). */
+export declare const LIVE_NODE_WHERE = "WHERE superseded_at IS NONE AND pruned_at IS NONE AND archived_at IS NONE AND (active = true OR active IS NONE) AND (status IS NONE OR status = 'active')";
 /** Errors worth one reconnect+retry (0.7.118 widened from connection-drop
  *  only). A query ended because its client was replaced is one more
  *  (CONNECTION_REPLACED). Three production-observed classes on 2026-06-10:
@@ -618,6 +625,12 @@ export declare class SurrealStore {
      * Re-ranks by term-frequency when the server returns all-zero BM25 (SurrealDB
      * #7290 — the fresh/near-empty-index corpus-stats edge case). Per-table failures
      * (e.g. index not yet built on a fresh install) are swallowed, not fatal.
+     *
+     * Each table is read with the live-row predicate the vector search uses for
+     * it (vectorSearch() here, findRelevantSkills() in skills.ts): no superseded
+     * concept, no pruned turn, no memory that is superseded, resolved or
+     * archived, no skill that is not active. Until 0.9.4 the memory and skill
+     * arms had no such predicate, and this arm handed those rows to context.
      */
     fulltextSearch(queryText: string, limits?: {
         turn?: number;
@@ -700,7 +713,11 @@ export declare class SurrealStore {
     /** Latest handoff note of ONE project. No project → null: handoff notes are
      *  model-written summaries of a project's session, and an unscoped lookup
      *  handed repo A's note to whichever repo started next. Legacy notes without
-     *  a project_id are therefore never shown again (not deleted). */
+     *  a project_id are therefore never shown again (not deleted).
+     *
+     *  Only a note that is still active is shown, as everywhere else memories
+     *  are read for context: one that was archived (forget), superseded or
+     *  resolved is passed over for the newest note that is active. */
     getLatestHandoff(projectId?: string): Promise<{
         text: string;
         created_at: string;

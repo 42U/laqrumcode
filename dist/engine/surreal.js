@@ -294,6 +294,13 @@ export const STORE_CLOSED_NOT_SENT = "SurrealDB store is closed: the query was n
  *  is a store that never was initialized, and one a failed query has marked
  *  so since (withRetry). */
 export const STORE_CLOSED_NOT_CONNECTED = "SurrealDB store is closed: no connection was opened";
+/** WHERE clause for a row reached by walking an edge, whatever its table. It
+ *  leaves out a row that is marked as no longer current: a superseded
+ *  concept, a memory that is superseded, resolved or archived, a pruned turn,
+ *  a skill or reflection that is not active. A table that does not have one
+ *  of these fields reads NONE for it and passes. The edge walks that feed
+ *  retrieval use it: graphExpand() here and the causal walk (causal.ts). */
+export const LIVE_NODE_WHERE = "WHERE superseded_at IS NONE AND pruned_at IS NONE AND archived_at IS NONE AND (active = true OR active IS NONE) AND (status IS NONE OR status = 'active')";
 /** The WebSocket each client made by newClient() is using, so that a client
  *  whose close() does not complete can be let go (releaseClient). */
 const clientSockets = new WeakMap();
@@ -1833,6 +1840,12 @@ export class SurrealStore {
      * Re-ranks by term-frequency when the server returns all-zero BM25 (SurrealDB
      * #7290 — the fresh/near-empty-index corpus-stats edge case). Per-table failures
      * (e.g. index not yet built on a fresh install) are swallowed, not fatal.
+     *
+     * Each table is read with the live-row predicate the vector search uses for
+     * it (vectorSearch() here, findRelevantSkills() in skills.ts): no superseded
+     * concept, no pruned turn, no memory that is superseded, resolved or
+     * archived, no skill that is not active. Until 0.9.4 the memory and skill
+     * arms had no such predicate, and this arm handed those rows to context.
      */
     async fulltextSearch(queryText, limits = {}, 
     /** Same soft project scope as vectorSearch: rows of this project, legacy
@@ -1852,10 +1865,11 @@ export class SurrealStore {
         const TABLES = [
             { table: "concept", field: "content", limit: limits.concept ?? 0, extra: `AND superseded_at IS NONE${knowledgeScope}` },
             { table: "turn", field: "text", limit: limits.turn ?? 0, extra: `AND pruned_at IS NONE${turnScope}` },
-            { table: "memory", field: "text", limit: limits.memory ?? 0, extra: knowledgeScope },
+            { table: "memory", field: "text", limit: limits.memory ?? 0, extra: `AND (status = 'active' OR status IS NONE)${knowledgeScope}` },
             { table: "artifact", field: "description", limit: limits.artifact ?? 0, extra: knowledgeScope },
-            // Never a reconcile fork of a shipped skill (see skills.ts findRelevantSkills).
-            { table: "skill", field: "description", limit: limits.skill ?? 0, extra: "AND forked_from_seed IS NONE" },
+            // Never a skill that is not active, nor a reconcile fork of a shipped skill
+            // (both as in skills.ts findRelevantSkills).
+            { table: "skill", field: "description", limit: limits.skill ?? 0, extra: "AND (active = NONE OR active = true) AND forked_from_seed IS NONE" },
         ];
         const out = [];
         for (const { table, field, limit, extra } of TABLES) {
@@ -1899,7 +1913,7 @@ export class SurrealStore {
         // value filters. Mirrors the per-table live predicates vectorSearch already
         // uses (concept superseded_at IS NONE; memory status='active'|NONE; turn
         // pruned_at IS NONE; skill/reflection active=true|NONE; archived_at IS NONE).
-        const LIVENESS = "WHERE superseded_at IS NONE AND pruned_at IS NONE AND archived_at IS NONE AND (active = true OR active IS NONE) AND (status IS NONE OR status = 'active')";
+        const LIVENESS = LIVE_NODE_WHERE;
         // COSINE_GUARD_OK: read-only graph-expansion scoring — traversal only,
         // no destructive follow-on.
         const scoreExpr = ", IF embedding != NONE AND array::len(embedding) > 0 THEN vector::similarity::cosine(embedding, $vec) ELSE 0 END AS score";
@@ -2534,12 +2548,16 @@ export class SurrealStore {
     /** Latest handoff note of ONE project. No project → null: handoff notes are
      *  model-written summaries of a project's session, and an unscoped lookup
      *  handed repo A's note to whichever repo started next. Legacy notes without
-     *  a project_id are therefore never shown again (not deleted). */
+     *  a project_id are therefore never shown again (not deleted).
+     *
+     *  Only a note that is still active is shown, as everywhere else memories
+     *  are read for context: one that was archived (forget), superseded or
+     *  resolved is passed over for the newest note that is active. */
     async getLatestHandoff(projectId) {
         if (!projectId)
             return null;
         try {
-            const rows = await this.queryFirst(`SELECT text, created_at FROM memory WHERE category = "handoff" AND project_id = $pid ORDER BY created_at DESC LIMIT 1`, { pid: projectId });
+            const rows = await this.queryFirst(`SELECT text, created_at FROM memory WHERE category = "handoff" AND project_id = $pid AND (status = 'active' OR status IS NONE) ORDER BY created_at DESC LIMIT 1`, { pid: projectId });
             return rows[0] ?? null;
         }
         catch (e) {

@@ -129,7 +129,9 @@ async function collectGraphNeighbors(
     if (!RECORD_ID_RE.test(id)) continue;
     try {
       const rows = await state.store.queryFirst<{ id: string; content: string }>(
-        `SELECT id, content FROM ${id}`,
+        // Not a superseded concept: the seeds above leave those out, and a
+        // neighbour is read the same way.
+        `SELECT id, content FROM ${id} WHERE superseded_at IS NONE`,
       ).catch(() => []);
       const r = rows[0];
       const rid = safeId(r?.id);

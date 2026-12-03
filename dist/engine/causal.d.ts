@@ -27,5 +27,11 @@ export declare function linkCausalEdges(chains: CausalChain[], sessionId: string
  * Given seed memory IDs from vector search, traverse causal edges
  * (caused_by, supports, contradicts) up to `hops` deep.
  * Computes cosine similarity server-side so results compete fairly in scoring.
+ *
+ * A row that is no longer current (LIVE_NODE_WHERE: a memory that is
+ * superseded, resolved or archived) is not returned and is not walked through
+ * on the next hop, as in graphExpand(). Until 0.9.4 this walk had no such
+ * predicate: a causal edge from a live seed brought a superseded memory back
+ * into context.
  */
 export declare function queryCausalContext(seedIds: string[], queryVec: number[], hops?: number, minConfidence?: number, store?: SurrealStore): Promise<VectorSearchResult[]>;
