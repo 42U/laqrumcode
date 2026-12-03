@@ -2941,12 +2941,14 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     expect(linked.project_id).toBe("project:abc123");
   });
 
-  it("an item that carries a project keeps it, and its session row is not read", async () => {
-    const item: QueuedItem = { surreal_session_id: "session:abc", project_id: "project:own" };
-    const { st, queryFirst } = rowStore([{ project_id: "project:other" }]);
-    await adoptSessionRowProject(item, st);
-    expect(item.project_id).toBe("project:own");
-    expect(queryFirst).not.toHaveBeenCalled();
+  it("an item that carries a project, or anything else in that field, keeps it, and its session row is not read", async () => {
+    for (const own of ["project:own", "something that is not a project id"]) {
+      const item: QueuedItem = { surreal_session_id: "session:abc", project_id: own };
+      const { st, queryFirst } = rowStore([{ project_id: "project:other" }]);
+      await adoptSessionRowProject(item, st);
+      expect(item.project_id).toBe(own);
+      expect(queryFirst, own).not.toHaveBeenCalled();
+    }
   });
 
   it("an item that names no session row, or something that is not one, is left as it is and nothing is read", async () => {
@@ -2985,6 +2987,8 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     const writes = ["const counts = await writeExtractionResults(", "await commitHandoffNote(parsed.handoff_note, item, state);", "await commitReflection(parsed.reflection.slice(0, REFLECTION_MAX), item, state);"].map(at);
     for (const w of writes) expect(w).toBeGreaterThan(adopt);
     expect(src.slice(adopt, Math.max(...writes))).not.toContain('\n    case "');
+    // The item's own row in the queue is left as it was queued: no statement in this file sets a row's project.
+    expect(src.split(/\r?\n/).filter((line) => /\bSET\b.*\bproject_id\b/.test(line))).toEqual([]);
   });
 
   itDb("end to end against a database: an item queued without a project is committed under its session row's project, handoff note included", async () => {
@@ -3010,7 +3014,8 @@ describe("extraction queued for an unfinished session row keeps the row's projec
       expect(out.success, JSON.stringify(out)).toBe(true);
       const notes = await store!.queryFirst<{ text: string; project_id?: unknown }>(`SELECT text, project_id FROM memory WHERE session_id = $kc AND category = 'handoff'`, { kc });
       const concepts = await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM concept WHERE string::contains(content, $kc)`, { kc });
-      return { note, notes, concepts };
+      const own = (await store!.queryFirst<{ status: string; project_id?: unknown }>(`SELECT status, project_id FROM ${mine}`))[0];
+      return { note, notes, concepts, own };
     };
     // The session row records a project: the note is written, under it, and is that project's latest; so is what was extracted.
     const withRow = await commit("spr-adopt-with", "session:spr_adopt_with", project);
@@ -3018,11 +3023,16 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     expect((await store!.getLatestHandoff(project))?.text).toBe(withRow.note);
     expect(withRow.concepts.length).toBeGreaterThan(0);
     for (const c of withRow.concepts) expect(String(c.project_id)).toBe(project);
+    // The item's own row in the queue is done, and still has no project: it is left as it was queued.
+    expect(withRow.own.status).toBe("completed");
+    expect(withRow.own.project_id ?? null).toBeNull();
     // The session row records none: as before, no note, and what was extracted has no project.
     const without = await commit("spr-adopt-without", "session:spr_adopt_without", null);
     expect(without.notes).toEqual([]);
     expect(without.concepts.length).toBeGreaterThan(0);
     for (const c of without.concepts) expect(c.project_id ?? null).toBeNull();
+    expect(without.own.status).toBe("completed");
+    expect(without.own.project_id ?? null).toBeNull();
   });
 });
 
