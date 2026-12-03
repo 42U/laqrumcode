@@ -177,14 +177,20 @@ export async function ensureProjectForCwd(store: SurrealStore, cwd: string): Pro
  * The session's row in the database still records its project, so it is read
  * back from there (recoverSessionProject). The working directory itself comes
  * back with the session's next Stop hook (restoreSessionCwd) or prompt.
+ *
+ * The row is also what a session with a cwd gets while the store is connected
+ * but not available — its schema apply failed, or has not finished. Resolving
+ * from the cwd can create the project row, so it is left to a store whose
+ * schema is in place; but the tools and hooks that do not ask isAvailable()
+ * run against such a store all the same, and until 0.9.4 they ran, and wrote,
+ * without a project for as long as it stayed that way.
  */
 export async function ensureSessionProject(
   store: SurrealStore,
   session: SessionState,
 ): Promise<string> {
   if (session.projectId) return session.projectId;
-  if (!store.isAvailable()) return "";
-  if (!session.cwd) return recoverSessionProject(store, session);
+  if (!session.cwd || !store.isAvailable()) return recoverSessionProject(store, session);
   try {
     const { projectId, root } = await ensureProjectForCwd(store, session.cwd);
     if (!projectId || session.projectId) return session.projectId || projectId;
@@ -207,16 +213,21 @@ export async function ensureSessionProject(
 export const SHARED_SESSION_IDS: ReadonlySet<string> = new Set(["default", "daemon-default", "mcp-default"]);
 
 /**
- * The project this session's own row records, for a session that has neither
- * a project nor a cwd. A definite "none" (no row for this id, no project on
- * it, or a project that is gone) is remembered on the session object so a
- * session that really has no project costs one lookup, not one per call; a
- * failed lookup is not remembered and is tried again. Never looked up for a
- * shared fallback id. Never throws.
+ * The project this session's own row records, for a session that has no
+ * project and either no cwd or a store that is not available. A definite
+ * "none" (no row for this id, no project on it, or a project that is gone) is
+ * remembered on the session object so a session that really has no project
+ * costs one lookup, not one per call; a failed lookup is not remembered and
+ * is tried again. Never looked up for a shared fallback id. Never throws.
+ *
+ * The lookup is two reads. It needs a connection, not an applied schema, so
+ * it is made whenever the store is connected; without a connection nothing
+ * is looked up, and nothing is remembered.
  */
 async function recoverSessionProject(store: SurrealStore, session: SessionState): Promise<string> {
   if (session.projectRecoveryMissed || !session.sessionId || SHARED_SESSION_IDS.has(session.sessionId)) return "";
   try {
+    if (!store.isAvailable() && !store.isConnected()) return "";
     const projectId = await store.projectOfSession(session.sessionId);
     if (session.projectId) return session.projectId; // a hook resolved it meanwhile
     if (!projectId) {
@@ -224,7 +235,7 @@ async function recoverSessionProject(store: SurrealStore, session: SessionState)
       return "";
     }
     session.projectId = projectId;
-    log.info(`[project] session ${session.sessionId} has no cwd yet (state lost in a restart or reap); project ${projectId} restored from its session row`);
+    log.info(`[project] session ${session.sessionId}: project ${projectId} restored from its session row (${session.cwd ? "the store is connected but not available" : "no cwd yet: state lost in a restart or reap"})`);
     return projectId;
   } catch (e) {
     swallow.warn("project:recoverSessionProject", e);

@@ -33,6 +33,7 @@ import { registerHookHandler, startHttpApi, stopHttpApi } from "../src/http-api.
 import { orphanProject, runDeferredCleanup } from "../src/engine/deferred-cleanup.js";
 import { backfillSessionScopedProjectIds, recoverProjectIdRows } from "../src/engine/recovery.js";
 import { handleRestoreSuperseded, resetRestoreBudgets, NOT_FOUND_HERE } from "../src/tools/restore-superseded.js";
+import { handleRecordFinding } from "../src/tools/record-finding.js";
 import type { GlobalPluginState, SessionState } from "../src/engine/state.js";
 
 const URL = process.env.SURREAL_URL ?? "ws://127.0.0.1:8000/rpc";
@@ -233,11 +234,47 @@ describe("recovery bookkeeping", () => {
     expect(s.projectId).toBe("project:from_hook");
   });
 
-  it("does nothing when the store is unavailable or the session has no id", async () => {
+  it("does nothing when the store has no connection or the session has no id, and remembers no miss", async () => {
     const fn = vi.fn(async () => "project:x");
-    expect(await ensureSessionProject({ isAvailable: () => false, projectOfSession: fn } as never, fresh("claude-session-5"))).toBe("");
+    const s = fresh("claude-session-5");
+    expect(await ensureSessionProject({ isAvailable: () => false, isConnected: () => false, projectOfSession: fn } as never, s)).toBe("");
+    expect(s.projectRecoveryMissed).toBeFalsy();
     expect(await ensureSessionProject({ isAvailable: () => true, projectOfSession: fn } as never, fresh(""))).toBe("");
     expect(fn).not.toHaveBeenCalled();
+    // the same session object is asked for as soon as the store has a connection
+    expect(await ensureSessionProject({ isAvailable: () => false, isConnected: () => true, projectOfSession: fn } as never, s)).toBe("project:x");
+    expect(fn.mock.calls).toEqual([["claude-session-5"]]);
+  });
+
+  it("a store that is connected but not available is still asked: the lookup is two reads and needs no schema", async () => {
+    const fn = vi.fn(async () => "project:mine");
+    const ensureProjectByRoot = vi.fn(async () => "project:from_cwd");
+    const degraded = { isAvailable: () => false, isConnected: () => true, projectOfSession: fn, ensureProjectByRoot, stampSessionProject: vi.fn(async () => undefined) } as never;
+    const lost = fresh("claude-session-6");
+    expect(await ensureSessionProject(degraded, lost)).toBe("project:mine");
+    expect(lost.projectId).toBe("project:mine");
+    // A session that has a directory uses its row too. Resolving from the
+    // directory can create the project row: that is left to an available store.
+    const withCwd = fresh("claude-session-7", { cwd: dir("spr-deg-") });
+    expect(await ensureSessionProject(degraded, withCwd)).toBe("project:mine");
+    expect(withCwd.projectId).toBe("project:mine");
+    expect(fn.mock.calls).toEqual([["claude-session-6"], ["claude-session-7"]]);
+    expect(ensureProjectByRoot).not.toHaveBeenCalled();
+  });
+
+  it("a session with a directory and no project on its row gets one from the directory once the store is available", async () => {
+    const fn = vi.fn(async () => "");
+    const ensureProjectByRoot = vi.fn(async () => "project:from_cwd");
+    let available = false;
+    const st = { isAvailable: () => available, isConnected: () => true, projectOfSession: fn, ensureProjectByRoot, stampSessionProject: vi.fn(async () => undefined) } as never;
+    const s = fresh("claude-session-8", { cwd: dir("spr-deg2-") });
+    for (let i = 0; i < 3; i++) expect(await ensureSessionProject(st, s)).toBe("");
+    expect(fn).toHaveBeenCalledTimes(1); // the definite miss is remembered
+    expect(ensureProjectByRoot).not.toHaveBeenCalled();
+    available = true;
+    expect(await ensureSessionProject(st, s)).toBe("project:from_cwd");
+    expect(ensureProjectByRoot).toHaveBeenCalledTimes(1);
+    expect(fn).toHaveBeenCalledTimes(1); // and the row is not asked again
   });
 });
 
@@ -501,13 +538,18 @@ describe("the dispatchers call it", () => {
     // daemon creating its state (from when the wrapper lets a call through)
     // and calling initialize(): no await in between.
     const gap = between(daemon, "globalState = new GlobalPluginState(config, store, embeddings);", "await store.initialize();");
-    const code = gap.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).map((l) => l.replace(/\/\/.*$/, ""));
+    // comments out (block comments first, then line comments); code that
+    // shares a line with a comment stays
+    const code = gap.replace(/\/\*[\s\S]*?\*\//g, "").split(/\r?\n/).map((l) => l.replace(/(^|\s)\/\/.*$/, "")).filter((l) => l.trim());
     expect(code.length).toBeGreaterThan(20);
     expect(code.filter((l) => /\bawait\b/.test(l))).toEqual([]);
     // one first connect of the main store, and the hook API starts after it
     expect(daemon.split("await store.initialize();").length - 1).toBe(1);
-    expect(daemon.indexOf("await startHttpApi(")).toBeGreaterThan(daemon.indexOf("await store.initialize();"));
-    expect(daemon.split("await startHttpApi(").length - 1).toBe(1);
+    const apiStarts = [...daemon.matchAll(/startHttpApi\(/g)].map((m) => m.index ?? -1);
+    expect(apiStarts.length).toBe(1); // awaited or not, there is one start
+    for (const at of apiStarts) expect(at).toBeGreaterThan(daemon.indexOf("await store.initialize();"));
+    // the two gates are the only mentions of the flag: nothing replaces it
+    expect(daemon.match(/\bisStarting\b/g)?.length).toBe(2);
   });
 
   it("the single-process server runs no tool before its whole boot is done", () => {
@@ -517,6 +559,9 @@ describe("the dispatchers call it", () => {
     expect(call.indexOf("const session = getSession();")).toBeGreaterThan(gate);
     expect(legacy.indexOf('setBootstrapPhase("ready");')).toBeGreaterThan(legacy.indexOf("await store.initialize();"));
     expect(legacy.split('setBootstrapPhase("ready");').length - 1).toBe(1);
+    // and the phase is set nowhere but through that function
+    const assigns = legacy.split(/\r?\n/).filter((l) => /\bbootstrapPhase\s*(:[^=]*)?=(?!=)/.test(l)).map((l) => l.trim());
+    expect(assigns).toEqual(['let bootstrapPhase: BootstrapPhase = "starting";', "bootstrapPhase = p;"]);
   });
 
   it("the conversation's last texts are set only after the session has its directory", () => {
@@ -591,16 +636,19 @@ describe("the dispatchers call it", () => {
 });
 
 // ── The store's first connect ────────────────────────────────────────────
-// The daemon's socket answers from the start of boot and a client sends as
-// soon as it does. For most of the store's first connect the connection is
-// up while the schema is still being applied: isAvailable() says false, so
-// the tool wrapper resolved no project, and the tool's own queries are
-// answered, so it ran without one. Found by the live check of the fix above:
-// the tool call that followed the daemon restart still had no project.
+// The store reports itself available only once its schema has been applied.
+// Until then (and for good, when the schema apply fails) a connected store
+// still answers queries, and the tools that do not ask run and write. The
+// project lookup did ask, and was skipped: found by the live check of the fix
+// above (the tool call that followed the daemon restart still had no project)
+// and, for the store whose schema apply failed, in review. Two changes: the
+// lookup needs only a connection, and the daemon runs no tool while the
+// store's first connect is in flight (before the connection is up there is
+// nothing to look the project up with).
 
 describe("no tool call is served while the store's first connect is in flight", () => {
-  const offline = () => new SurrealStore({ url: "ws://127.0.0.1:0/rpc", ns: "t", db: "t", user: "u", pass: "p" } as never) as unknown as {
-    isStarting(): boolean; isAvailable(): boolean; initialize(): Promise<boolean>;
+  const offline = () => new SurrealStore({ url: "ws://127.0.0.1:0/rpc", ns: "t", db: "t", user: "u", pass: "p" } as never, { skipSupervisorRegister: true }) as unknown as {
+    isStarting(): boolean; isAvailable(): boolean; isConnected(): boolean; initialize(): Promise<boolean>;
     connectWithTimeout: () => Promise<void>; applySchemaWithRetry: () => Promise<void>;
   };
   const turn = () => new Promise<void>((r) => setImmediate(r));
@@ -615,6 +663,14 @@ describe("no tool call is served while the store's first connect is in flight", 
     await turn();
     expect(st.isStarting()).toBe(true);
     expect(st.isAvailable()).toBe(false);
+    // Not connected yet: there is nothing to look a session's project up
+    // with, which is why the daemon holds tool calls back for this long.
+    expect(st.isConnected()).toBe(false);
+    const lookup = vi.spyOn(st as unknown as SurrealStore, "projectOfSession");
+    const early = fresh("claude-session-boot");
+    expect(await ensureSessionProject(st as unknown as SurrealStore, early)).toBe("");
+    expect(lookup).not.toHaveBeenCalled();
+    expect(early.projectRecoveryMissed).toBeFalsy();
     fail(new Error("connection refused"));
     expect(await init).toBe("connection refused");
     expect(st.isStarting()).toBe(false);
@@ -650,51 +706,84 @@ describe("no tool call is served while the store's first connect is in flight", 
     expect(st2.isStarting()).toBe(false);
   });
 
-  itDb("what the gate prevents: connected with the schema still being applied, the tool runs without the session's project", async () => {
+  const sameDatabase = () => new SurrealStore({
+    url: URL,
+    get httpUrl() { return URL.replace("ws://", "http://").replace("wss://", "https://").replace("/rpc", ""); },
+    user: USER, pass: PASS, ns: TEST_NS, db: TEST_DB,
+  }, { skipSupervisorRegister: true });
+
+  itDb("connected with the schema still being applied, the session's project is already found", async () => {
     const project = await liveSession("spr-boot-window", dir("spr-w-"));
     await store!.queryExec(`CREATE memory:spr_boot_own SET text = 'a note this session wrote', status = 'active', project_id = $p`, { p: project });
 
     // A second store on the same database, as a freshly started daemon has
     // it: initialize() in flight, with the schema apply held open.
-    const booting = new SurrealStore({
-      url: URL,
-      get httpUrl() { return URL.replace("ws://", "http://").replace("wss://", "https://").replace("/rpc", ""); },
-      user: USER, pass: PASS, ns: TEST_NS, db: TEST_DB,
-    });
-    const inner = booting as unknown as { runSchema: () => Promise<void>; db?: { isConnected?: boolean } };
+    const booting = sameDatabase();
+    const inner = booting as unknown as { runSchema: () => Promise<void> };
     let release!: () => void;
     const held = new Promise<void>((r) => { release = r; });
     const realRunSchema = inner.runSchema.bind(booting);
     inner.runSchema = async () => { await held; return realRunSchema(); };
     const init = booting.initialize();
     try {
-      for (let i = 0; i < 250 && !inner.db?.isConnected; i++) await new Promise((r) => setTimeout(r, 20));
-      expect(inner.db?.isConnected).toBe(true);
+      for (let i = 0; i < 250 && !booting.isConnected(); i++) await new Promise((r) => setTimeout(r, 20));
+      expect(booting.isConnected()).toBe(true);
       expect(booting.isStarting()).toBe(true);
       expect(booting.isAvailable()).toBe(false);
 
-      // The wrapper's step resolves nothing (and remembers no miss) …
-      const session = new RealSessionState("spr-boot-window", "spr-boot-window");
-      expect(await ensureSessionProject(booting, session)).toBe("");
-      expect(session.projectId).toBeFalsy();
-      expect(session.projectRecoveryMissed).toBe(false);
-      // … yet the store answers, so the tool runs, and refuses the session's own row.
+      // The store answers although it is not "available" …
       expect((await booting.queryFirst(`SELECT id FROM session WHERE kc_session_id = 'spr-boot-window'`)).length).toBe(1);
+      // … and so does the lookup: a tool that runs here reaches the session's own row.
+      const session = new RealSessionState("spr-boot-window", "spr-boot-window");
+      expect(await ensureSessionProject(booting, session)).toBe(project);
       const state = { store: booting } as unknown as GlobalPluginState;
       const call = async () => JSON.parse((await handleRestoreSuperseded(state, session, { id: "memory:spr_boot_own" })).content[0].text);
-      expect((await call()).skipped[0].reason).toContain("this session has no project");
+      expect((await call()).skipped[0].reason).toBe("not_superseded");
 
-      // Once the first connect has settled the same call is the session's own.
       release();
       expect(await init).toBe(true);
       expect(booting.isStarting()).toBe(false);
       expect(booting.isAvailable()).toBe(true);
-      expect(await ensureSessionProject(booting, session)).toBe(project);
-      expect((await call()).skipped[0].reason).toBe("not_superseded");
     } finally {
       release();
       await init.catch(() => undefined);
       await booting.dispose().catch(() => undefined);
+    }
+  });
+
+  itDb("a store whose schema apply failed still gives a session its project, and a finding written there is stored under it", async () => {
+    // Connected, never available: the state lasts until the connection drops.
+    // Until 0.9.4 every session, with or without a directory, had no project
+    // in it, and record_finding stored its rows with none.
+    const cwd = dir("spr-g-");
+    const project = await liveSession("spr-degraded", cwd);
+    const degraded = sameDatabase();
+    const inner = degraded as unknown as { runSchema: () => Promise<void> };
+    let attempts = 0;
+    inner.runSchema = async () => { attempts++; throw new Error("schema deadline (forced)"); };
+    try {
+      await expect(degraded.initialize()).rejects.toThrow("schema deadline (forced)");
+      expect(attempts).toBe(3);
+      expect(degraded.isStarting()).toBe(false);
+      expect(degraded.isAvailable()).toBe(false);
+      expect(degraded.isConnected()).toBe(true);
+
+      const state = new GlobalPluginState({ thresholds: { midSessionCleanupThreshold: 1 } } as never, degraded, { isAvailable: () => false } as never);
+      const lost = new RealSessionState("spr-degraded", "spr-degraded");
+      const withCwd = Object.assign(new RealSessionState("spr-degraded", "spr-degraded"), { cwd });
+      for (const [label, session] of [["its state was lost", lost], ["it has a directory", withCwd]] as const) {
+        expect(await ensureSessionProject(degraded, session), label).toBe(project);
+        const res = JSON.parse((await handleRecordFinding(state, session, {
+          finding_type: "fact",
+          text: `a finding written while the store is connected but its schema apply has failed (${label})`,
+        })).content[0].text);
+        expect(res.ok, label).toBe(true);
+        expect(String(res.memory_id)).toMatch(/^memory:[a-z0-9]+$/);
+        const row = (await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM ${res.memory_id}`))[0];
+        expect(String(row.project_id), label).toBe(project);
+      }
+    } finally {
+      await degraded.dispose().catch(() => undefined);
     }
   });
 });
@@ -898,7 +987,7 @@ describe("Stop hands a recreated session its directory before it stores anything
       expect(s.projectId).toBe("");
     }
     const down = new RealSessionState("claude-session-19", "claude-session-19");
-    await expect(restoreSessionCwd({ isAvailable: () => false } as never, down, { cwd: dir("spr-p-") })).resolves.toBeUndefined();
+    await expect(restoreSessionCwd({ isAvailable: () => false, isConnected: () => false } as never, down, { cwd: dir("spr-p-") })).resolves.toBeUndefined();
   });
 
   // The whole route a real hook takes: the hook script Claude Code runs, the

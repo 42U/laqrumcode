@@ -200,13 +200,12 @@ export declare class SurrealStore {
      * starts until it has settled either way (connected with the schema
      * applied, or failed).
      *
-     * For most of that time the connection is already up while the schema is
-     * still being applied, so isAvailable() says false and yet a query is
-     * answered. A caller that skips its own store work on isAvailable() and
-     * then hands over to code that queries anyway gets the two out of step: the
-     * daemon resolved no project for a tool call (store "unavailable") and the
-     * tool then ran, and wrote, without one. The daemon therefore serves no
-     * tool call while this is true. Not true during a later reconnect.
+     * The daemon serves no tool call while this is true. Until the connection
+     * is up, a session's project cannot be looked up, and a query made then
+     * does not wait for this connect: ensureConnected() opens a second
+     * connection of its own and replaces the one being connected. Once it is
+     * up, and while the schema is still being applied, isAvailable() says false
+     * and yet a query is answered. Not true during a later reconnect.
      */
     isStarting(): boolean;
     /** S1: run runSchema() with a small bounded retry, owning the schemaApplied

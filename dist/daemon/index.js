@@ -1161,12 +1161,12 @@ async function main() {
     const wrapToolHandler = (handler, handlerName) => {
         return async (params) => {
             // Not before the store's first connect has settled. The socket answers
-            // from the start of boot, and a client sends as soon as it does, so a
-            // call can arrive while the connection is up but the schema is still
-            // being applied: the store then reports itself unavailable, the
-            // session's project is not resolved, and the tool runs (its queries
-            // are answered) without one: a call made right after a daemon restart
-            // wrote unscoped rows. Hooks need no such check: the HTTP API that
+            // from the start of boot, and a client sends as soon as it does. Until
+            // the connection is up the session's project cannot be looked up, so
+            // the tool would run without one, and its first query would open a
+            // second connection alongside the one being made. (Once connected, the
+            // project is found even before the schema is in place: see
+            // ensureSessionProject.) Hooks need no such check: the HTTP API that
             // serves them starts only after this step.
             if (!globalState || globalState.store.isStarting()) {
                 const elapsed = Math.round((Date.now() - startedAt) / 1000);

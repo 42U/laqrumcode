@@ -63,6 +63,13 @@ export declare function ensureProjectForCwd(store: SurrealStore, cwd: string): P
  * The session's row in the database still records its project, so it is read
  * back from there (recoverSessionProject). The working directory itself comes
  * back with the session's next Stop hook (restoreSessionCwd) or prompt.
+ *
+ * The row is also what a session with a cwd gets while the store is connected
+ * but not available — its schema apply failed, or has not finished. Resolving
+ * from the cwd can create the project row, so it is left to a store whose
+ * schema is in place; but the tools and hooks that do not ask isAvailable()
+ * run against such a store all the same, and until 0.9.4 they ran, and wrote,
+ * without a project for as long as it stayed that way.
  */
 export declare function ensureSessionProject(store: SurrealStore, session: SessionState): Promise<string>;
 /** Ids used when a caller sends no session id (hooks, the daemon's tool
