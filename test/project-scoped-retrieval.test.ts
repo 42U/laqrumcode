@@ -14,7 +14,9 @@ import type { GlobalPluginState, SessionState } from "../src/engine/state.js";
 describe("introspect.action=migrate, filter=backfill_project_id", () => {
   function makeState(opts: {
     conceptOrphans: { id: string; project_id: string }[];
-    memoryOrphans: { id: string; project_id: string }[];
+    memoryOrphans: { id: string; session_id: string }[];
+    /** Session rows that carry a project, as the repair reads them: newest first. */
+    sessionRows?: { id: string; kc_session_id: string; project_id: string }[];
   }) {
     const updateCalls: { id: string; pid: string }[] = [];
     const queryFirst = vi.fn().mockImplementation(async (sql: string) => {
@@ -23,6 +25,9 @@ describe("introspect.action=migrate, filter=backfill_project_id", () => {
       }
       if (sql.includes("FROM memory") && sql.includes("project_id IS NONE") && sql.includes("session_id IS NOT NONE")) {
         return opts.memoryOrphans;
+      }
+      if (sql.includes("FROM session") && sql.includes("ORDER BY started_at DESC")) {
+        return opts.sessionRows ?? [];
       }
       return [];
     });
@@ -53,10 +58,11 @@ describe("introspect.action=migrate, filter=backfill_project_id", () => {
     expect((result as any).details.concepts).toEqual({ found: 2, fixed: 2 });
   });
 
-  it("backfills memory project_id via session traversal", async () => {
+  it("backfills memory project_id from the session the memory names", async () => {
     const { state, session, updateCalls } = makeState({
       conceptOrphans: [],
-      memoryOrphans: [{ id: "memory:m1", project_id: "project:p1" }],
+      memoryOrphans: [{ id: "memory:m1", session_id: "conv-1" }],
+      sessionRows: [{ id: "session:s1", kc_session_id: "conv-1", project_id: "project:p1" }],
     });
     const tool = createIntrospectToolDef(state as GlobalPluginState, session as SessionState);
     const result = await tool.execute("test", { action: "migrate", filter: "backfill_project_id" });

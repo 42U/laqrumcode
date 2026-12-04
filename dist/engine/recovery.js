@@ -37,13 +37,24 @@ function projectIdText(value) {
  * it a project meanwhile. Each write therefore applies only to a row that
  * still has none, so a row is never re-pointed and a row that has a project
  * is never marked as belonging to all of them.
+ *
+ * The numbers the repair reports (fixed, centroidAssigned, globalsTagged)
+ * count the writes it sent. A write that finds its row given a project in
+ * the meantime changes nothing and is counted all the same.
  */
 const STILL_WITHOUT_PROJECT = "WHERE project_id IS NONE";
+/** A select that returns each row with the project found for it. */
 async function backfillTable(store, selectSql) {
-    const rows = await store.queryFirst(selectSql);
+    return writeProjects(store, await store.queryFirst(selectSql));
+}
+/** Gives each row the project found for it. */
+async function writeProjects(store, rows) {
     let fixed = 0;
     for (const row of rows) {
-        if (!row.project_id)
+        // Nothing found for the row (no session row of its conversation carries
+        // a project): not an error, and not reported. Any value that is there
+        // goes on to the check below, an empty one included.
+        if (row.project_id == null)
             continue;
         const id = String(row.id);
         if (!RECORD_ID_RE.test(id))
@@ -54,7 +65,7 @@ async function backfillTable(store, selectSql) {
         // left a repaired row outside its own project's reads.
         const pid = projectIdText(row.project_id);
         if (!pid) {
-            swallow.warn("recovery:backfillTable", new Error(`${id}: the value found for it is not a project id, row left as it is`));
+            swallow.warn("recovery:backfillTable", new Error(`${id}: the value found for it is not a project id, no project written`));
             continue;
         }
         try {
@@ -69,36 +80,60 @@ async function backfillTable(store, selectSql) {
     }
     return { found: rows.length, fixed };
 }
-/**
- * Subselect: the project of the session that wrote the row, where `field`
- * is the row's field holding that session's id. A conversation has one
- * session row per start and not every row carries a project, so this takes,
- * of the session's rows that do carry one, the row started most recently —
- * the choice SurrealStore.projectOfSession makes for a live session. Unlike
- * that lookup it also finds the session by its record id, and it does not
- * check that the project still exists. The value comes back as stored;
- * backfillTable writes it as text, and only when it is a project id. (Until
- * 0.9.4 it took
- * whichever row came back first, so a session whose first row had no project
- * had none of its rows repaired.)
- */
-const sessionProjectOf = (field) => `(SELECT project_id, started_at FROM session
-       WHERE (kc_session_id = $parent.${field} OR <string>id = $parent.${field})
-         AND project_id != NONE AND project_id != NULL
-       ORDER BY started_at DESC LIMIT 1)[0].project_id`;
+async function readSessionProjects(store) {
+    const rows = await store.queryFirst(`SELECT id, kc_session_id, project_id, started_at FROM session
+     WHERE project_id != NONE AND project_id != NULL
+     ORDER BY started_at DESC`);
+    const projects = new Map();
+    for (const row of rows) {
+        // Newest first: the first row met for a key is the one that decides.
+        for (const key of [row.kc_session_id, row.id == null ? null : String(row.id)]) {
+            if (typeof key === "string" && key && !projects.has(key))
+                projects.set(key, row.project_id);
+        }
+    }
+    return projects;
+}
+/** A select that returns each row with the session it names, as session_id:
+ *  each row is given that session's project. A row that names its session by
+ *  anything but text, or names one the map does not know, gets nothing. */
+async function backfillFromSession(store, sessionProjects, selectSql) {
+    const rows = await store.queryFirst(selectSql);
+    return writeProjects(store, rows.map((row) => ({
+        id: row.id,
+        project_id: typeof row.session_id === "string" ? sessionProjects.get(row.session_id) : undefined,
+    })));
+}
+/** Gem concepts and memories, each by the session that wrote it. */
+async function backfillGemsAndMemories(store, sessionProjects) {
+    const gemConcepts = await backfillFromSession(store, sessionProjects, `SELECT id, provenance.session_id AS session_id
+     FROM concept WHERE project_id IS NONE
+       AND provenance.source_kind = 'gem' AND provenance.session_id IS NOT NONE`);
+    // By the conversation's id or the session row's id, whichever the memory holds.
+    const memories = await backfillFromSession(store, sessionProjects, `SELECT id, session_id
+     FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE`);
+    return { gemConcepts, memories };
+}
 // ── Public helpers ───────────────────────────────────────────────────
 /** Compute embedding centroid per project from concepts linked via
  *  project_id. Returns a Map keyed by project record id. Skips projects
- *  with zero embedded concepts. */
+ *  with zero embedded concepts.
+ *
+ *  A concept holds its project as text when the store wrote it, or this
+ *  repair from 0.9.4 on, and as a record when this repair wrote it before
+ *  that. A comparison matches one form only, so both are asked for. Until
+ *  0.9.4 only the record was: a project was then known by the concepts an
+ *  earlier step of the repair had written and by no other, and once that
+ *  step wrote text, by none it wrote. */
 export async function computeProjectCentroids(store) {
     const centroids = new Map();
     const projects = await store.queryFirst(`SELECT id FROM project`);
     for (const proj of projects) {
         const concepts = await store.queryFirst(`SELECT embedding FROM concept
-       WHERE project_id = $pid
+       WHERE (project_id = $pid OR project_id = $pidText)
          AND embedding IS NOT NONE
          AND array::len(embedding) > 0
-       LIMIT 100`, { pid: proj.id });
+       LIMIT 100`, { pid: proj.id, pidText: String(proj.id) });
         if (concepts.length === 0)
             continue;
         const dim = concepts[0].embedding.length;
@@ -156,13 +191,7 @@ export async function synthesizePlaceholderTask(store, kcSessionId) {
  *  touched, nothing else is rewritten, and unlike recoverProjectIdRows it never
  *  runs the centroid guess or the scope='global' tagging. Idempotent. */
 export async function backfillSessionScopedProjectIds(store) {
-    const gemConcepts = await backfillTable(store, `SELECT id, ${sessionProjectOf("provenance.session_id")} AS project_id
-     FROM concept WHERE project_id IS NONE
-       AND provenance.source_kind = 'gem' AND provenance.session_id IS NOT NONE`);
-    // Memories via session.project_id (kc_session_id OR record-ref match)
-    const memories = await backfillTable(store, `SELECT id, ${sessionProjectOf("session_id")} AS project_id
-     FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE`);
-    return { gemConcepts, memories };
+    return backfillGemsAndMemories(store, await readSessionProjects(store));
 }
 /** Recover project_id metadata across all knowledge tables. Runs the
  *  full backfill cascade: traversal → centroid assignment → scope=global
@@ -180,16 +209,20 @@ export async function recoverProjectIdRows(store) {
     const concepts = await backfillTable(store, `SELECT id, ->relevant_to->project[0].id AS project_id
      FROM concept WHERE project_id IS NONE
        AND ->relevant_to->project[0] IS NOT NONE`);
+    // The sessions' projects, read here: after step 2, which gives session
+    // rows theirs, and once for the four statements below that go by a row's
+    // session.
+    const sessionProjects = await readSessionProjects(store);
     // 3b + 4. Gem concepts and memories via their writing session's project.
-    const { gemConcepts, memories } = await backfillSessionScopedProjectIds(store);
+    const { gemConcepts, memories } = await backfillGemsAndMemories(store, sessionProjects);
     // 5. Reflections (same shape as memories)
-    const reflections = await backfillTable(store, `SELECT id, ${sessionProjectOf("session_id")} AS project_id
+    const reflections = await backfillFromSession(store, sessionProjects, `SELECT id, session_id
      FROM reflection WHERE project_id IS NONE AND session_id IS NOT NONE`);
     // 6. Skills via skill_from_task→task OR session traversal
     const skillsViaTask = await backfillTable(store, `SELECT id, ->skill_from_task->task[0].project_id AS project_id
      FROM skill WHERE project_id IS NONE
        AND ->skill_from_task->task[0] IS NOT NONE`);
-    const skillsViaSession = await backfillTable(store, `SELECT id, ${sessionProjectOf("session_id")} AS project_id
+    const skillsViaSession = await backfillFromSession(store, sessionProjects, `SELECT id, session_id
      FROM skill WHERE project_id IS NONE AND session_id IS NOT NONE`);
     // 7. Centroid-based assignment for remaining orphans
     let centroidAssigned = 0;

@@ -19,6 +19,15 @@
  * NON-DESTRUCTIVE — read paths and idempotent writes only. Test session
  * id `live-fire-<timestamp>` is used for any per-session tool calls so
  * production data is untouched.
+ *
+ * One call is not fired unless asked for: `introspect migrate
+ * backfill_project_id`. It gives rows of the running daemon's graph a
+ * project, by their session and for the rest by a nearest-project guess,
+ * and a row given one is from then on offered in that project only. The
+ * tool's own description says to ask the user first, so this script fires
+ * it only with LAQRUMCODE_LIVE_FIRE_REPAIR=1. (Until 0.9.4 it was fired on
+ * every run. On a large graph the repair then ended on a query deadline;
+ * since 0.9.4 it finishes.)
  */
 
 import { createConnection } from "node:net";
@@ -83,13 +92,19 @@ await fire("meta.health",           () => rpc("meta.health"));
 await fire("meta.requestSupersede", () => rpc("meta.requestSupersede", { clientVersion: "0.0.0-test" })); // declined (older), non-destructive
 // meta.shutdown intentionally skipped — would kill the daemon mid-test
 
-console.log("\n[2/5] tool.* read path (12 — read-only tools + introspect variants)");
+console.log("\n[2/5] tool.* read path (11 — read-only tools + introspect variants; the project repair only when asked for)");
 await fire("tool.memoryHealth",     () => rpc("tool.memoryHealth", { sessionId: SESSION_ID, args: {} }));
 await fire("tool.introspect:status", () => rpc("tool.introspect", { sessionId: SESSION_ID, args: { action: "status" } }));
 await fire("tool.introspect:count",  () => rpc("tool.introspect", { sessionId: SESSION_ID, args: { action: "count", table: "concept" } }));
 await fire("tool.introspect:query",  () => rpc("tool.introspect", { sessionId: SESSION_ID, args: { action: "query", filter: "embedding_coverage" } }));
 await fire("tool.introspect:trends", () => rpc("tool.introspect", { sessionId: SESSION_ID, args: { action: "trends" } }));
-await fire("tool.introspect:migrate-projectid", () => rpc("tool.introspect", { sessionId: SESSION_ID, args: { action: "migrate", filter: "backfill_project_id" } }, 30000));
+// Rewrites rows of the live graph: fired only when asked for (see the header).
+// Given five minutes: the repair's time grows with the graph.
+if (process.env.LAQRUMCODE_LIVE_FIRE_REPAIR === "1") {
+  await fire("tool.introspect:migrate-projectid", () => rpc("tool.introspect", { sessionId: SESSION_ID, args: { action: "migrate", filter: "backfill_project_id" } }, 300000));
+} else {
+  process.stdout.write(`  - ${"tool.introspect:migrate-projectid".padEnd(40)} not fired: it rewrites project scope on the live graph (LAQRUMCODE_LIVE_FIRE_REPAIR=1 fires it)\n`);
+}
 await fire("tool.introspect:migrate-derivedfrom", () => rpc("tool.introspect", { sessionId: SESSION_ID, args: { action: "migrate", filter: "backfill_derived_from" } }, 30000));
 await fire("tool.recall",           () => rpc("tool.recall", { sessionId: SESSION_ID, args: { query: "laqrumcode release process", limit: 3 } }));
 await fire("tool.clusterScan",      () => rpc("tool.clusterScan", { sessionId: SESSION_ID, args: { query: "graph schema", limit: 5 } }));
@@ -232,8 +247,9 @@ await fire("hook.sessionEnd",       () => rpc("hook.sessionEnd", fakePayload));
 // here would terminate the daemon and break subsequent runs of this script.
 
 // recovery.* primitives are exercised live via tool.introspect:migrate-*
-// above (which calls recoverProjectIdRows + recoverDaemonOrphans through
-// the daemon's writable SurrealDB connection). Direct-import here would
+// above: recoverDaemonOrphans on every run, recoverProjectIdRows only when
+// LAQRUMCODE_LIVE_FIRE_REPAIR=1 (both through the daemon's writable
+// SurrealDB connection). Direct-import here would
 // require a second authenticated client, which surrealkv's single-writer
 // model rejects. Unit-test coverage in test/recovery.test.ts pins the
 // helper contracts in isolation.

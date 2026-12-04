@@ -591,10 +591,14 @@ describe("B4 — create_knowledge_gems: caps, session budget, project stamp", ()
 describe("B5 — additive session→project backfill", () => {
   it("fills project_id from the writing session for gem concepts and memories only", async () => {
     const updates: Array<{ id: string; pid: unknown }> = [];
+    const reads: string[] = [];
     const { store } = fakeStore({
       queryFirst: (sql) => {
-        if (sql.includes("FROM concept") && sql.includes("provenance.source_kind = 'gem'")) return [{ id: "concept:g1", project_id: "project:a" }, { id: "concept:g2", project_id: undefined }];
-        if (sql.includes("FROM memory WHERE project_id IS NONE")) return [{ id: "memory:m1", project_id: "project:b" }];
+        reads.push(sql);
+        // The sessions that carry a project are read once; a row's session is looked up among them.
+        if (sql.includes("FROM session") && sql.includes("ORDER BY started_at DESC")) return [{ id: "session:sa", kc_session_id: "conv-a", project_id: "project:a" }, { id: "session:sb", kc_session_id: "conv-b", project_id: "project:b" }];
+        if (sql.includes("FROM concept") && sql.includes("provenance.source_kind = 'gem'")) return [{ id: "concept:g1", session_id: "conv-a" }, { id: "concept:g2", session_id: "conv-of-no-session-row" }];
+        if (sql.includes("FROM memory WHERE project_id IS NONE")) return [{ id: "memory:m1", session_id: "conv-b" }];
         return [];
       },
       queryExec: (sql, b) => { const m = sql.match(/^UPDATE (\S+) SET project_id/); if (m) updates.push({ id: m[1], pid: b?.pid }); },
@@ -602,6 +606,10 @@ describe("B5 — additive session→project backfill", () => {
     const r = await backfillSessionScopedProjectIds(store);
     expect(updates).toEqual([{ id: "concept:g1", pid: "project:a" }, { id: "memory:m1", pid: "project:b" }]);
     expect(r).toEqual({ gemConcepts: { found: 2, fixed: 1 }, memories: { found: 1, fixed: 1 } });
+    // "only": one read of the sessions, one of gem concepts, one of memories, and none of another table
+    expect(reads).toHaveLength(3);
+    expect(reads.filter((sql) => sql.includes("FROM session"))).toHaveLength(1);
+    expect(reads.some((sql) => /FROM (reflection|skill|task)\b/.test(sql))).toBe(false);
   });
 });
 

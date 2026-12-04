@@ -1806,9 +1806,12 @@ export class SurrealStore {
 
   /** Idempotent session-row resolver. If a session row already exists for the
    *  given Claude Code session id, returns it; otherwise creates one. Used by
-   *  UserPromptSubmit to backfill resumed conversations that Claude Code's
-   *  hook engine doesn't refire SessionStart for — without this, every
-   *  resumed session is a graph orphan (turns ingested but unattributable).
+   *  UserPromptSubmit for a session that has no row in memory: one recreated
+   *  after the daemon lost its state, or one whose SessionStart wrote no row
+   *  (the hook did not arrive, failed, or ran while the store was not
+   *  available). Without this its turns are ingested but belong to no
+   *  session. (This used to say Claude Code does not fire SessionStart on
+   *  resume. It does, with source "resume".)
    *
    *  0.7.29: also backfills the project_id field on existing rows that
    *  predate project-scope persistence. Idempotent: only sets when NONE. */
@@ -1818,7 +1821,10 @@ export class SurrealStore {
     // can have several. The one started most recently is the row its current
     // run is on, and the row a session recreated after the daemon lost its
     // state is put back on. (Until 0.9.4 this took whichever row came back
-    // first.)
+    // first.) When this run's SessionStart wrote no row, the most recent one
+    // is an earlier run's, cleaned up or not: the session goes on it all the
+    // same, as a live session stays on its row after another session's start
+    // has cleaned that row up.
     const existing = await this.queryFirst<{ id: string }>(
       `SELECT id, started_at FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1`,
       { kc: kcSessionId },

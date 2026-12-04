@@ -67,7 +67,14 @@ export interface FullRecoveryResult {
 }
 /** Compute embedding centroid per project from concepts linked via
  *  project_id. Returns a Map keyed by project record id. Skips projects
- *  with zero embedded concepts. */
+ *  with zero embedded concepts.
+ *
+ *  A concept holds its project as text when the store wrote it, or this
+ *  repair from 0.9.4 on, and as a record when this repair wrote it before
+ *  that. A comparison matches one form only, so both are asked for. Until
+ *  0.9.4 only the record was: a project was then known by the concepts an
+ *  earlier step of the repair had written and by no other, and once that
+ *  step wrote text, by none it wrote. */
 export declare function computeProjectCentroids(store: SurrealStore): Promise<Map<string, number[]>>;
 /** Find the highest-similarity project for a given embedding. Returns
  *  null when no project meets the threshold (caller should fall through

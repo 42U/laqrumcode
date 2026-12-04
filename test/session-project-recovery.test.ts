@@ -3314,25 +3314,30 @@ describe("extraction queued for an unfinished session row keeps the row's projec
 // project recovery) give a row with no project the project of the session
 // that wrote it. A conversation has one session row per start, and not every
 // row carries a project; until 0.9.4 these statements took whichever row the
-// database returned first.
+// database returned first, and asked for it per row, which a large graph
+// did not let them finish. The sessions' projects are read once now; what is
+// done with them is tested, without a database, in test/recovery.test.ts.
 
 describe("the session→project backfill uses the session's newest row that has a project", () => {
-  const pick = (field: string) =>
-    `(SELECT project_id, started_at FROM session WHERE (kc_session_id = $parent.${field} OR <string>id = $parent.${field}) AND project_id != NONE AND project_id != NULL ORDER BY started_at DESC LIMIT 1)[0].project_id AS project_id`;
-
-  it("all four statements choose the row the same way the recovery lookup does", async () => {
+  it("the sessions that carry a project are read once, newest first, between the step that gives session rows theirs and the statements that go by a row's session", async () => {
     const { store: st, queryFirst } = fakeStore({ queryFirst: () => [] });
     await recoverProjectIdRows(st);
-    const viaSession = queryFirst.mock.calls.map((c) => flat(String(c[0]))).filter((q) => q.includes("FROM session WHERE (kc_session_id"));
-    expect(viaSession).toEqual([
-      `SELECT id, ${pick("provenance.session_id")} FROM concept WHERE project_id IS NONE AND provenance.source_kind = 'gem' AND provenance.session_id IS NOT NONE`,
-      `SELECT id, ${pick("session_id")} FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE`,
-      `SELECT id, ${pick("session_id")} FROM reflection WHERE project_id IS NONE AND session_id IS NOT NONE`,
-      `SELECT id, ${pick("session_id")} FROM skill WHERE project_id IS NONE AND session_id IS NOT NONE`,
-    ]);
-    // no statement is left that takes an arbitrary row of the session
     const all = queryFirst.mock.calls.map((c) => flat(String(c[0])));
-    expect(all.filter((q) => /FROM session WHERE kc_session_id = \$parent/.test(q))).toEqual([]);
+    const sessions = "SELECT id, kc_session_id, project_id, started_at FROM session WHERE project_id != NONE AND project_id != NULL ORDER BY started_at DESC";
+    const bySession = [
+      "SELECT id, provenance.session_id AS session_id FROM concept WHERE project_id IS NONE AND provenance.source_kind = 'gem' AND provenance.session_id IS NOT NONE",
+      "SELECT id, session_id FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE",
+      "SELECT id, session_id FROM reflection WHERE project_id IS NONE AND session_id IS NOT NONE",
+      "SELECT id, session_id FROM skill WHERE project_id IS NONE AND session_id IS NOT NONE",
+    ];
+    const at = (q: string) => { expect(all.filter((x) => x === q), q).toEqual([q]); return all.indexOf(q); };
+    const givesSessionsTheirs = all.findIndex((q) => q.startsWith("SELECT id, ->session_task->task->task_part_of->project[0].id AS project_id FROM session"));
+    expect(givesSessionsTheirs).toBeGreaterThanOrEqual(0);
+    expect(at(sessions)).toBeGreaterThan(givesSessionsTheirs);
+    expect(bySession.map(at)).toEqual([...bySession.map(at)].sort((a, b) => a - b));
+    expect(at(bySession[0])).toBeGreaterThan(at(sessions));
+    // no statement is left that asks for a session per row, or takes an arbitrary row of one
+    expect(all.filter((q) => q.includes("$parent") || /FROM session WHERE \(?kc_session_id/.test(q))).toEqual([]);
   });
 
   itDb("against a database: a memory, a gem concept, a reflection and a skill get the newest such row's project", async () => {
@@ -3352,6 +3357,8 @@ describe("the session→project backfill uses the session's newest row that has 
     // A session none of whose rows has a project: its rows stay as they are.
     await store!.queryExec(`CREATE session:spr_bf_none SET agent_id = 'agent:test', kc_session_id = 'spr-bf-none', started_at = time::now() - 20m`);
     await store!.queryExec(`CREATE memory:spr_bf_mem_none SET text = 'a note of a session with no project anywhere', category = 'fact', importance = 5, session_id = 'spr-bf-none'`);
+    // A row can name its session by the session row's id: it gets that row's project, not its conversation's newest.
+    await store!.queryExec(`CREATE memory:spr_bf_mem_byid SET text = 'a note that names its session row', category = 'fact', importance = 5, session_id = 'session:spr_bf_m'`);
 
     const r = await backfillSessionScopedProjectIds(store!);
     expect(r.memories.fixed).toBeGreaterThanOrEqual(1);
@@ -3363,6 +3370,7 @@ describe("the session→project backfill uses the session's newest row that has 
     expect(await projectOf("memory:spr_bf_mem")).toBe(newer);
     expect(await projectOf("concept:spr_bf_gem")).toBe(newer);
     expect(await projectOf("memory:spr_bf_mem_none")).toBe("");
+    expect(await projectOf("memory:spr_bf_mem_byid")).toBe(older);
 
     await recoverProjectIdRows(store!);
     expect(await projectOf("reflection:spr_bf_refl")).toBe(newer);
@@ -3437,7 +3445,7 @@ describe("the session→project backfill uses the session's newest row that has 
     // By its session: both memories would be given that session's project.
     await store!.queryExec(`CREATE session:spr_bfr_sess SET agent_id = 'agent:test', kc_session_id = 'spr-bfr', project_id = $p, started_at = time::now() - 10m`, { p: other });
     for (const id of ["spr_bfr_mem", "spr_bfr_mem_left"]) await store!.queryExec(`CREATE memory:${id} SET text = 'by its session: ${id}', category = 'fact', importance = 5, session_id = 'spr-bfr'`);
-    // By the nearest project: the guess reads the concepts that hold their project as a record.
+    // By the nearest project: here that project is known by one concept, which holds it in the older form, a record.
     await store!.queryExec(`CREATE concept:spr_bfr_centre SET content = 'the one concept that project is known by', project_id = type::record($p), embedding = $e`, { p: other, e: towards });
     for (const id of ["spr_bfr_near", "spr_bfr_near_left"]) await store!.queryExec(`CREATE memory:${id} SET text = 'by the nearest project: ${id}', category = 'fact', importance = 5, embedding = $e`, { e: towards });
     // By neither: such a row is marked as belonging to every project.
@@ -3477,6 +3485,44 @@ describe("the session→project backfill uses the session's newest row that has 
     expect(await row("memory:spr_bfr_mem_left")).toEqual([other, null]);
     expect(await row("memory:spr_bfr_near_left")).toEqual([other, null]);
     expect(await row("memory:spr_bfr_any_left")).toEqual([null, "global"]);
+  });
+
+  // Found by the verification of the commit that made the repair write
+  // text. The guess asked for a project's concepts with a record as the key,
+  // which matches a concept holding a record and no other: the concepts the
+  // repair itself had written until then. Once it wrote text the guess knew
+  // nothing the same run had repaired, and a memory that used to be given a
+  // project was marked as belonging to every project.
+  itDb("against a database: the guess by nearest project knows a project by its concepts in either form, and by a concept the same run has just given its project", async () => {
+    const asText = await liveSession("spr-cen-text", dir("spr-w-"));
+    const asRecord = await liveSession("spr-cen-record", dir("spr-x-"));
+    const thisRun = await liveSession("spr-cen-run", dir("spr-y-"));
+    expect(new Set([asText, asRecord, thisRun]).size).toBe(3);
+    const at = (n: number) => Array.from({ length: 1024 }, (_, i) => (i === n ? 1 : 0));
+    // One project known by a concept that holds it as text, the form every writer stores.
+    await store!.queryExec(`CREATE concept:spr_cen_text SET content = 'known as text', project_id = $p, embedding = $e`, { p: asText, e: at(21) });
+    // One known by a concept that holds it as a record, the form the repair wrote before 0.9.4.
+    await store!.queryExec(`CREATE concept:spr_cen_record SET content = 'known as a record', project_id = type::record($p), embedding = $e`, { p: asRecord, e: at(22) });
+    // One known only by a concept that has no project yet and is linked to it: step 3 of this run gives it one.
+    await store!.queryExec(`CREATE concept:spr_cen_run SET content = 'given its project by this run', embedding = $e`, { e: at(23) });
+    expect(await store!.relate("concept:spr_cen_run", "relevant_to", thisRun)).toBe(true);
+    // Memories that nothing but the guess can place, one near each, and one near none.
+    for (const [id, n] of [["spr_cen_m_text", 21], ["spr_cen_m_record", 22], ["spr_cen_m_run", 23], ["spr_cen_m_far", 24]] as const) {
+      await store!.queryExec(`CREATE memory:${id} SET text = 'placed by the guess or not at all: ${id}', category = 'fact', importance = 5, embedding = $e`, { e: at(n) });
+    }
+
+    const result = await recoverProjectIdRows(store!);
+
+    expect(await held("concept:spr_cen_run")).toEqual({ text: true, value: thisRun });
+    expect(await held("memory:spr_cen_m_text"), "a project known by a concept holding text").toEqual({ text: true, value: asText });
+    expect(await held("memory:spr_cen_m_record"), "a project known by a concept holding a record").toEqual({ text: true, value: asRecord });
+    expect(await held("memory:spr_cen_m_run"), "a project known by a concept this run repaired").toEqual({ text: true, value: thisRun });
+    const far = (await store!.queryFirst<{ project_id?: unknown; scope?: unknown }>(`SELECT project_id, scope FROM memory:spr_cen_m_far`))[0];
+    expect([far.project_id ?? null, far.scope ?? null]).toEqual([null, "global"]);
+    expect(result.centroidAssigned).toBeGreaterThanOrEqual(3);
+    // The placed rows are found by their project's reads, which compare with text.
+    const found = await store!.queryFirst<{ id: unknown }>(`SELECT id FROM memory WHERE project_id = $pid AND id IN [memory:spr_cen_m_text, memory:spr_cen_m_record, memory:spr_cen_m_run] ORDER BY id`, { pid: thisRun });
+    expect(found.map((r) => String(r.id))).toEqual(["memory:spr_cen_m_run"]);
   });
 });
 

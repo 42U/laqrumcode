@@ -197,13 +197,16 @@ async function computeUserPromptContext(state, payload) {
     // directive refresh cadence keys on (userTurnCount lands asynchronously).
     session.resetTurn();
     session.promptSeq++;
-    // Backfill DB rows for resumed sessions. Claude Code does not refire
-    // SessionStart on `claude --resume`, so without this every resumed
-    // conversation lacks a session row — turns ingested OK but unattributable
-    // (session.turn_count stays at 0, graduation thresholds undercount, the
-    // X-close orphan pattern persists). ensureSessionRow is idempotent so
-    // SessionStart can still own first-fire and this just no-ops on warm
-    // sessions.
+    // Give the session a row when it has none in memory: a session recreated
+    // after the daemon lost its state, or one whose SessionStart wrote no row
+    // (the hook did not arrive, failed, or ran while the store was not
+    // available). Without a row its turns are ingested but belong to no
+    // session (session.turn_count stays at 0, graduation thresholds
+    // undercount, the X-close orphan pattern persists). ensureSessionRow
+    // returns the conversation's most recently started row or creates one, so
+    // SessionStart still owns the first row and this does nothing for a
+    // session that has one. (This used to say Claude Code does not fire
+    // SessionStart on `claude --resume`. It does, with source "resume".)
     if (state.store.isAvailable() && !session.surrealSessionId) {
         try {
             if (!session.agentId) {
