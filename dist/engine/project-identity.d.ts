@@ -77,7 +77,9 @@ export declare function ensureProjectForCwd(store: SurrealStore, cwd: string): P
  * that already exists for the directory (existingProjectForCwd), and one
  * without a cwd gets its row's project as above. The row is not used for a
  * session that has a cwd: a conversation that has moved to another project's
- * directory would get, and keep, the project it started in.
+ * directory would get, and keep, the project it started in. That holds for a
+ * session whose cwd is reported while its row is being read, too: the row's
+ * answer is dropped (recoverSessionProject) and the cwd route taken next.
  */
 export declare function ensureSessionProject(store: SurrealStore, session: SessionState): Promise<string>;
 /** Ids used when a caller sends no session id (hooks, the daemon's tool
@@ -88,7 +90,9 @@ export declare const SHARED_SESSION_IDS: ReadonlySet<string>;
  *  call that names a directory's root included. Such a store can be
  *  reconnecting, and trying its schema again, on every query; a lookup with
  *  no answer by then gives up for this call and remembers nothing, so that it
- *  holds a tool call or the Stop hook for this long at most. (An answer of
+ *  holds a tool call or the Stop hook for this long at most, or twice that
+ *  for a call whose session is given its directory while its row is being
+ *  read, since the directory's lookup follows the row's. (An answer of
  *  "no project" that does arrive is remembered for a session with no
  *  directory, as through any store: see recoverSessionProject.) */
 export declare const UNAVAILABLE_LOOKUP_MS = 3000;

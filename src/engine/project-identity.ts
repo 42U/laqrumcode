@@ -191,14 +191,24 @@ export async function ensureProjectForCwd(store: SurrealStore, cwd: string): Pro
  * that already exists for the directory (existingProjectForCwd), and one
  * without a cwd gets its row's project as above. The row is not used for a
  * session that has a cwd: a conversation that has moved to another project's
- * directory would get, and keep, the project it started in.
+ * directory would get, and keep, the project it started in. That holds for a
+ * session whose cwd is reported while its row is being read, too: the row's
+ * answer is dropped (recoverSessionProject) and the cwd route taken next.
  */
 export async function ensureSessionProject(
   store: SurrealStore,
   session: SessionState,
 ): Promise<string> {
   if (session.projectId) return session.projectId;
-  if (!session.cwd) return recoverSessionProject(store, session);
+  if (!session.cwd) {
+    const fromRow = await recoverSessionProject(store, session);
+    // Still no cwd, or a hook resolved the project meanwhile: that is the
+    // answer. A cwd reported while the row was being read decides instead
+    // (the row's answer was not applied), by the cwd route below. The two
+    // routes are taken one after the other, each once at most: neither
+    // calls the other.
+    if (session.projectId || !session.cwd) return session.projectId || fromRow;
+  }
   if (!store.isAvailable()) return existingProjectForCwd(store, session, session.cwd);
   try {
     const { projectId, root } = await ensureProjectForCwd(store, session.cwd);
@@ -225,7 +235,9 @@ export const SHARED_SESSION_IDS: ReadonlySet<string> = new Set(["default", "daem
  *  call that names a directory's root included. Such a store can be
  *  reconnecting, and trying its schema again, on every query; a lookup with
  *  no answer by then gives up for this call and remembers nothing, so that it
- *  holds a tool call or the Stop hook for this long at most. (An answer of
+ *  holds a tool call or the Stop hook for this long at most, or twice that
+ *  for a call whose session is given its directory while its row is being
+ *  read, since the directory's lookup follows the row's. (An answer of
  *  "no project" that does arrive is remembered for a session with no
  *  directory, as through any store: see recoverSessionProject.) */
 export const UNAVAILABLE_LOOKUP_MS = 3_000;
@@ -245,7 +257,8 @@ function withinMs<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
  * it, or a project that is gone) is remembered on the session object so a
  * session that really has no project costs one lookup, not one per call; a
  * failed lookup is not remembered and is tried again. Never looked up for a
- * shared fallback id. Never throws.
+ * shared fallback id. Never throws. "" as well, with nothing applied and
+ * nothing remembered, when the session has a cwd by the time the row answers.
  *
  * The lookup is two reads and is made whenever the store is connected: this
  * process need not have applied the schema, though the tables have to exist
@@ -261,6 +274,12 @@ async function recoverSessionProject(store: SurrealStore, session: SessionState)
     const lookup = store.projectOfSession(session.sessionId);
     const projectId = await (available ? lookup : withinMs(lookup, UNAVAILABLE_LOOKUP_MS, "the session's project lookup"));
     if (session.projectId) return session.projectId; // a hook resolved it meanwhile
+    // A hook reported the session's cwd while its row was being read: the
+    // cwd decides, as for any session that has one. The row's answer is not
+    // applied and no miss is remembered; the caller goes on to the cwd route
+    // (ensureSessionProject). Applied here, the row's project was kept by a
+    // session with a cwd whenever the row answered before the cwd route did.
+    if (session.cwd) return "";
     if (!projectId) {
       session.projectRecoveryMissed = true;
       return "";

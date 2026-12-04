@@ -337,6 +337,109 @@ describe("recovery bookkeeping", () => {
     expect(s.projectId).toBe("project:from_hook");
   });
 
+  it("a directory reported while the session's row is being read decides the project: the row's answer is not applied, whichever answer comes first", async () => {
+    const hold = <T,>() => { let release!: (v: T) => void; const p = new Promise<T>((r) => { release = r; }); return { p, release }; };
+    const turn = () => new Promise<void>((r) => setImmediate(r));
+    const racing = (id: string) => {
+      const row = hold<string>(), ofDir = hold<string>(), asked = hold<void>();
+      const ensureProjectByRoot = vi.fn(() => { asked.release(); return ofDir.p; });
+      const stampSessionProject = vi.fn(async (..._a: unknown[]) => undefined);
+      const projectOfSession = vi.fn(() => row.p);
+      const st = { isAvailable: () => true, isConnected: () => true, projectOfSession, ensureProjectByRoot, stampSessionProject } as never;
+      return { row, ofDir, asked, projectOfSession, ensureProjectByRoot, stampSessionProject, st, s: fresh(id, { surrealSessionId: "session:abc" }) };
+    };
+
+    // The row answers first. Until 0.9.4's last fix the session kept the row's project, directory or not.
+    {
+      const r = racing("claude-session-race-1");
+      const toolCall = ensureSessionProject(r.st, r.s);   // no directory yet: the row is read
+      r.s.cwd = dir("spr-race1-");                        // the next prompt reports the directory
+      const prompt = ensureSessionProject(r.st, r.s);     // and resolves from it
+      await r.asked.p;                                    // the directory's resolution is under way
+      r.row.release("project:the_row_says");
+      await turn();
+      expect(r.s.projectId).toBe("");                     // the row's answer is not applied
+      r.ofDir.release("project:of_dir");
+      expect(await Promise.all([toolCall, prompt])).toEqual(["project:of_dir", "project:of_dir"]);
+      expect(r.s.projectId).toBe("project:of_dir");
+      expect(r.stampSessionProject.mock.calls).toEqual([["session:abc", "project:of_dir"]]);
+      expect(r.s.projectRecoveryMissed).toBeFalsy();
+      // each route once: the row is read once, and the two calls share one resolution of the directory
+      expect([r.projectOfSession.mock.calls.length, r.ensureProjectByRoot.mock.calls.length]).toEqual([1, 1]);
+    }
+
+    // The directory answers first: as before, what the hook resolved is kept.
+    {
+      const r = racing("claude-session-race-2");
+      const toolCall = ensureSessionProject(r.st, r.s);
+      r.s.cwd = dir("spr-race2-");
+      const prompt = ensureSessionProject(r.st, r.s);
+      await r.asked.p;
+      r.ofDir.release("project:of_dir");
+      expect(await prompt).toBe("project:of_dir");
+      r.row.release("project:the_row_says");
+      expect(await toolCall).toBe("project:of_dir");
+      expect(r.s.projectId).toBe("project:of_dir");
+      // the waiting call does not resolve the directory a second time
+      expect([r.projectOfSession.mock.calls.length, r.ensureProjectByRoot.mock.calls.length]).toEqual([1, 1]);
+    }
+
+    // A row with no project, and a directory by the time it says so: no miss is remembered, the directory decides.
+    {
+      const r = racing("claude-session-race-3");
+      const toolCall = ensureSessionProject(r.st, r.s);
+      r.s.cwd = dir("spr-race3-");
+      r.row.release("");
+      await r.asked.p;                                    // the tool call itself asks for the directory's project
+      r.ofDir.release("project:of_dir");
+      expect(await toolCall).toBe("project:of_dir");
+      expect(r.s.projectRecoveryMissed).toBeFalsy();
+      expect([r.projectOfSession.mock.calls.length, r.ensureProjectByRoot.mock.calls.length]).toEqual([1, 1]);
+    }
+
+    // The directory arrives with no call of its own (the Stop hook restores it): the waiting call resolves from it.
+    {
+      const r = racing("claude-session-race-4");
+      const toolCall = ensureSessionProject(r.st, r.s);
+      r.s.cwd = dir("spr-race4-");
+      r.row.release("project:the_row_says");
+      await r.asked.p;
+      r.ofDir.release("project:of_dir");
+      expect(await toolCall).toBe("project:of_dir");
+      expect(r.s.projectId).toBe("project:of_dir");
+      expect([r.projectOfSession.mock.calls.length, r.ensureProjectByRoot.mock.calls.length]).toEqual([1, 1]);
+    }
+
+    // Through a store that is not available: the directory's existing project, read only; nothing is created or stamped.
+    {
+      const row = hold<string>();
+      const projectOfSession = vi.fn(() => row.p);
+      const findProjectByRoot = vi.fn(async () => "project:of_dir");
+      const ensureProjectByRoot = vi.fn(async () => "project:created");
+      const stampSessionProject = vi.fn(async () => undefined);
+      const degraded = { isAvailable: () => false, isConnected: () => true, projectOfSession, findProjectByRoot, ensureProjectByRoot, stampSessionProject } as never;
+      const s = fresh("claude-session-race-5", { surrealSessionId: "session:abc" });
+      const toolCall = ensureSessionProject(degraded, s);
+      s.cwd = dir("spr-race5-");
+      row.release("project:the_row_says");
+      expect(await toolCall).toBe("project:of_dir");
+      expect(s.projectId).toBe("project:of_dir");
+      expect(ensureProjectByRoot).not.toHaveBeenCalled();
+      expect(stampSessionProject).not.toHaveBeenCalled();
+      expect([projectOfSession.mock.calls.length, findProjectByRoot.mock.calls.length]).toEqual([1, 1]);
+    }
+
+    // No directory by the time the row answers: the row's project, as before.
+    {
+      const r = racing("claude-session-race-6");
+      const toolCall = ensureSessionProject(r.st, r.s);
+      r.row.release("project:the_row_says");
+      expect(await toolCall).toBe("project:the_row_says");
+      expect(r.s.projectId).toBe("project:the_row_says");
+      expect(r.ensureProjectByRoot).not.toHaveBeenCalled();
+    }
+  });
+
   it("never throws, whatever the store lacks or does", async () => {
     // a stand-in with no isConnected at all, and lookups that throw
     const bare = { isAvailable: () => false } as never;
