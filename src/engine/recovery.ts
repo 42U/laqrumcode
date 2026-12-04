@@ -137,7 +137,11 @@ async function writeProjects(
  * project, so a key gets, of the rows it names that do carry one, the row
  * started most recently — the choice SurrealStore.projectOfSession makes for
  * a live session. Unlike that lookup this also knows a session by its record
- * id, and it does not check that the project still exists. A value is kept
+ * id, and it does not check that the project still exists. The record id is
+ * the text the JavaScript client makes of it (String(RecordId)), which puts
+ * ⟨ ⟩ around an id that needs escaping. The statement this replaces compared
+ * `<string>id`, for which the database writes backticks. Session rows are
+ * created with generated ids, which need neither. A value is kept
  * as stored; writeProjects writes it as text, and only when it is a project
  * id. (Until 0.9.4 whichever row came back first was taken, so a session
  * whose first row had no project had none of its rows repaired.)

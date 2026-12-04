@@ -287,6 +287,30 @@ describe("recoverProjectIdRows — return shape contract", () => {
       expect(asked.filter((q) => q.includes("$parent") || /FROM session WHERE \(?kc_session_id/.test(q))).toEqual([]);
     });
 
+    // The statement this lookup replaces compared `<string>id`, for which the
+    // database writes backticks around an id that needs escaping. The client
+    // writes ⟨ ⟩. Session rows are created with generated ids, which need
+    // neither, so this is pinned as the stated difference it is.
+    it("a session row whose id needs escaping is known by the text the client makes of its id", async () => {
+      const id = new RecordId("session", "a-b");
+      expect(String(id)).toBe("session:⟨a-b⟩");
+      const queryFirst = vi.fn().mockImplementation(async (sql: string) => {
+        const q = flat(sql);
+        if (q === SESSIONS) return [{ id, kc_session_id: "conv-x", project_id: "project:p" }];
+        if (q === by("memory")) return [
+          { id: "memory:esc1", session_id: String(id) },
+          { id: "memory:esc2", session_id: "session:`a-b`" },
+          { id: "memory:esc3", session_id: "session:a-b" },
+          { id: "memory:esc4", session_id: "conv-x" },
+        ];
+        return [];
+      });
+      const queryExec = vi.fn().mockResolvedValue(undefined);
+      const result = await backfillSessionScopedProjectIds({ queryFirst, queryExec } as unknown as SurrealStore);
+      expect(queryExec.mock.calls).toEqual([write("memory:esc1", "project:p"), write("memory:esc4", "project:p")]);
+      expect(result.memories).toEqual({ found: 4, fixed: 2 });
+    });
+
     it("the part of the repair that goes by sessions alone makes the same read, once", async () => {
       const { st, queryFirst, queryExec } = store();
       const result = await backfillSessionScopedProjectIds(st);

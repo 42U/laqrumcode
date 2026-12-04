@@ -26,8 +26,10 @@
  * and a row given one is from then on offered in that project only. The
  * tool's own description says to ask the user first, so this script fires
  * it only with LAQRUMCODE_LIVE_FIRE_REPAIR=1. (Until 0.9.4 it was fired on
- * every run. On a large graph the repair then ended on a query deadline;
- * since 0.9.4 it finishes.)
+ * every run, and this script stopped waiting for it after 30 seconds while
+ * the repair went on in the daemon. On a large graph the repair then ended
+ * on a query deadline, after whatever it had written by then; since 0.9.4
+ * it finishes.)
  */
 
 import { createConnection } from "node:net";
