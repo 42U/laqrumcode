@@ -3001,18 +3001,23 @@ describe("extraction queued for an unfinished session row keeps the row's projec
       if (sql.includes('status = "committing" AND committing_token')) return [{ id: WORK }];
       if (sql.startsWith("SELECT project_id FROM session:")) return rowAnswer;
       if (sql.startsWith("CREATE reflection ")) return [{ id: "reflection:r1" }];
+      if (sql.startsWith("CREATE skill ")) return [{ id: "skill:s1" }];
       return [];
     });
     const createMemory = vi.fn(async (..._args: unknown[]) => "memory:m1");
     const upsertConcept = vi.fn(async (..._args: unknown[]) => ({ id: "concept:x", existed: false }));
     const relate = vi.fn(async (..._args: unknown[]) => true);
+    const createMonologue = vi.fn(async (..._args: unknown[]) => "monologue:m");
+    const createArtifact = vi.fn(async (..._args: unknown[]) => ({ id: "artifact:a1", existed: false }));
+    // What the user typed: a correction or a preference is kept only when its quote is in a user turn.
+    const SAID = "Always take the bow lines first at berth four, never the springs.";
     // Every way this stand-in has of sending a statement records it. A member the commit asks for that the
     // stand-in does not have is noted, so that nothing can be sent past the record: give the stand-in that member.
     const notInTheStandIn: string[] = [];
     const store = new Proxy({
       isAvailable: () => true, queryFirst, queryExec: sent(() => undefined), queryMulti: sent(() => ({ changed: 1, archived: 0 })), createMemory,
-      upsertConcept, getSessionTurnsRich: vi.fn(async () => []),
-      createMonologue: vi.fn(async () => "monologue:m"), relate, clearReflectionCache: vi.fn(),
+      upsertConcept, getSessionTurnsRich: vi.fn(async () => [{ role: "user", text: SAID }, { role: "assistant", text: "Noted: bow lines first." }]),
+      createMonologue, createArtifact, relate, clearReflectionCache: vi.fn(),
     } as Record<string, unknown>, {
       get(members, name) {
         if (typeof name === "string" && !(name in members)) notInTheStandIn.push(name);
@@ -3022,12 +3027,31 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     const state = { store, embeddings: { isAvailable: () => false } } as unknown as GlobalPluginState;
     const res = await handleCommitWorkResults(state, {} as SessionState, {
       work_id: WORK,
-      results: { concepts: [{ name: "mooring plan for berth four", content: "Berth four takes bow lines first, then the springs." }], decisions: [{ decision: "Berth four takes bow lines first, then the springs." }], handoff_note: "Stopped after the mooring plan for berth four was agreed; the crane schedule is next.", reflection: "The mooring plan took two passes because the springs were listed before the bow lines." },
+      results: {
+        concepts: [{ name: "mooring plan for berth four", content: "Berth four takes bow lines first, then the springs." }],
+        decisions: [{ decision: "Berth four takes bow lines first, then the springs." }],
+        monologue: [{ category: "insight", content: "The springs were listed first because the old plan was copied from berth two." }],
+        corrections: [{ original: "springs first at berth four", correction: "bow lines first at berth four", user_turn: 0, user_quote: SAID }],
+        preferences: [{ preference: "Bow lines go on before the springs at berth four.", user_turn: 0, user_quote: SAID }],
+        artifacts: [{ path: "/srv/harbour/berth-four/mooring.md", action: "modified", summary: "the order of the lines" }],
+        skills: [{ name: "moor a ship at berth four", trigger_context: "a ship arrives at berth four", steps: ["Take the bow lines.", "Take the springs."] }],
+        handoff_note: "Stopped after the mooring plan for berth four was agreed; the crane schedule is next.", reflection: "The mooring plan took two passes because the springs were listed before the bow lines.",
+      },
     });
     const out = JSON.parse(res.content[0].text);
     expect(out.success, JSON.stringify(out)).toBe(true);
     expect(notInTheStandIn).toEqual([]);
-    const written = createMemory.mock.calls.map((c) => ({ category: c[3], project: c[5] }));
+    // Every memory row that is written, by category: a correction, a decision, the handoff note, a preference.
+    const written = createMemory.mock.calls.map((c) => ({ category: c[3], project: c[5] })).sort((a, b) => String(a.category).localeCompare(String(b.category)));
+    // The reasoning trace, the artifact and the skill: the project each is stored under.
+    const monologueProjects = createMonologue.mock.calls.map((c) => c[4]);
+    const artifactProjects = createArtifact.mock.calls.map((c) => c[4]);
+    const skillProjects = statements.filter((st) => st.sql.startsWith("CREATE skill ")).map((st) => JSON.parse(st.binds).record.project_id);
+    // The edges that tie a row to a project: the concept's and the artifact's.
+    const projectEdges = relate.mock.calls.filter((c) => c[1] === "relevant_to" || c[1] === "used_in").map((c) => c.join(" ")).sort();
+    // Nothing of what was sent is dropped on the way, so each kind is written once.
+    expect([out.dropped_invalid, out.dropped_unverified]).toEqual([0, 0]);
+    expect(out.counts).toEqual({ causal: 0, monologue: 1, concept: 1, correction: 1, preference: 1, artifact: 1, decision: 1, skill: 1 });
     // About the item or the queue: named in the statement's text or in its values (the item's id begins with the table's name).
     const aboutTheItem = statements.filter((st) => (st.sql + st.binds).includes("pending_work"));
     // The one concept: the project it is stored under, and where its derived_from edge goes.
@@ -3040,20 +3064,34 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     const reflectionProjects = statements.filter((st) => st.sql.startsWith("CREATE reflection ")).map((st) => JSON.parse(st.binds).record.project_id);
     // Every statement that names a project, in its text or its values, by how it begins.
     const namingAProject = statements.filter((st) => /project/i.test(st.sql + st.binds)).map((st) => st.sql.replace(/\s+/g, " ").trim().slice(0, 48));
-    return { written, statements, aboutTheItem, conceptProject, provenance, reflectionProjects, namingAProject: namingAProject.sort() };
+    return { written, statements, aboutTheItem, conceptProject, provenance, reflectionProjects, monologueProjects, artifactProjects, skillProjects, projectEdges, namingAProject: namingAProject.sort() };
   };
-  // The three statements of a commit that name a project: the read of the session row, the look for the concept's
-  // edge to its project, and the reflection's row. A statement that gave a row a project in any other way would be a fourth.
+  // The five statements of a commit that name a project: the read of the session row, the looks for the concept's and
+  // the artifact's edge to their project, and the reflection's and the skill's row. A statement that gave a row a
+  // project in any other way would be a sixth. (Memory rows, the reasoning trace, the concept and the artifact are
+  // written through store members that the stand-in has in place of statements: their project is read off the call.)
   const READS_THE_ROW = "SELECT project_id FROM session:abc";
   const LOOKS_FOR_THE_CONCEPTS_EDGE = "SELECT id FROM relevant_to WHERE in = type::reco";
+  const LOOKS_FOR_THE_ARTIFACTS_EDGE = "SELECT id FROM used_in WHERE in = type::record($";
   const CREATES_THE_REFLECTION = "CREATE reflection CONTENT $record RETURN id";
+  const CREATES_THE_SKILL = "CREATE skill CONTENT $record RETURN id";
+  /** What a commit writes, kind by kind, when everything is under one project (or under none). */
+  const allUnder = (p: string | undefined, note: boolean) => ({
+    written: ["correction", "decision", ...(note ? ["handoff"] : []), "preference"].map((category) => ({ category, project: p })),
+    conceptProject: p, reflectionProjects: [p], monologueProjects: [p], artifactProjects: [p], skillProjects: [p],
+    projectEdges: p ? [`artifact:a1 used_in ${p}`, `concept:x relevant_to ${p}`] : [],
+  });
+  const kinds = (r: Awaited<ReturnType<typeof commitWith>>) => ({
+    written: r.written, conceptProject: r.conceptProject, reflectionProjects: r.reflectionProjects, monologueProjects: r.monologueProjects,
+    artifactProjects: r.artifactProjects, skillProjects: r.skillProjects, projectEdges: r.projectEdges,
+  });
 
   it("the commit run against a stand-in store: what it writes is under the session row's project, and nothing it sends about the item or the queue names a project", async () => {
     const adopted = await commitWith({ surreal_session_id: "session:abc" }, [{ project_id: "project:abc123" }]);
-    expect(adopted.written).toEqual([{ category: "decision", project: "project:abc123" }, { category: "handoff", project: "project:abc123" }]);
-    expect(adopted.conceptProject).toBe("project:abc123");
-    expect(adopted.reflectionProjects).toEqual(["project:abc123"]);
-    expect(adopted.namingAProject).toEqual([CREATES_THE_REFLECTION, READS_THE_ROW, LOOKS_FOR_THE_CONCEPTS_EDGE].sort());
+    // Every kind: the correction, the decision, the handoff note and the preference (memory rows), the concept,
+    // the reflection, the reasoning trace, the artifact and the skill, and the two edges to the project.
+    expect(kinds(adopted)).toEqual(allUnder("project:abc123", true));
+    expect(adopted.namingAProject).toEqual([CREATES_THE_REFLECTION, CREATES_THE_SKILL, READS_THE_ROW, LOOKS_FOR_THE_CONCEPTS_EDGE, LOOKS_FOR_THE_ARTIFACTS_EDGE].sort());
     expect(adopted.statements.filter((st) => st.sql.startsWith("SELECT project_id FROM session:")).map((st) => st.sql)).toEqual(["SELECT project_id FROM session:abc"]);
     // The item's own row is left as it was queued: the claim and the completion are sent, and neither
     // they nor anything else sent about the item or the queue carries a project, in its text or its values.
@@ -3062,18 +3100,14 @@ describe("extraction queued for an unfinished session row keeps the row's projec
 
     // A session row without a project: as before, what is written has none and there is no handoff note.
     const none = await commitWith({ surreal_session_id: "session:abc" }, [{}]);
-    expect(none.written).toEqual([{ category: "decision", project: undefined }]);
-    expect(none.conceptProject).toBeUndefined();
-    expect(none.reflectionProjects).toEqual([undefined]);
+    expect(kinds(none)).toEqual(allUnder(undefined, false));
     expect(none.namingAProject).toEqual([READS_THE_ROW]);
     for (const st of none.aboutTheItem) expect(/project/i.test(st.sql + st.binds), st.sql).toBe(false);
 
     // An item that carries a project: its session row is not read, and what is written is under its own.
     const own = await commitWith({ surreal_session_id: "session:abc", project_id: "project:own" }, [{ project_id: "project:other" }]);
-    expect(own.written).toEqual([{ category: "decision", project: "project:own" }, { category: "handoff", project: "project:own" }]);
-    expect(own.conceptProject).toBe("project:own");
-    expect(own.reflectionProjects).toEqual(["project:own"]);
-    expect(own.namingAProject).toEqual([CREATES_THE_REFLECTION, LOOKS_FOR_THE_CONCEPTS_EDGE].sort());
+    expect(kinds(own)).toEqual(allUnder("project:own", true));
+    expect(own.namingAProject).toEqual([CREATES_THE_REFLECTION, CREATES_THE_SKILL, LOOKS_FOR_THE_CONCEPTS_EDGE, LOOKS_FOR_THE_ARTIFACTS_EDGE].sort());
     expect(own.statements.some((st) => st.sql.startsWith("SELECT project_id FROM session:"))).toBe(false);
     for (const st of own.aboutTheItem) expect(/project/i.test(st.sql + st.binds), st.sql).toBe(false);
   });
@@ -3102,7 +3136,8 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     const project = await liveSession("spr-adopt-seed", dir("spr-m-"));
     const commit = async (kc: string, row: string, rowProject: string | null) => {
       await store!.queryExec(`CREATE ${row} SET agent_id = 'agent:test', kc_session_id = $kc, started_at = time::now() - 10m, cleanup_completed = true${rowProject ? ", project_id = $p" : ""}`, { kc, p: rowProject });
-      const turns = ["We agreed the mooring plan for berth four.", "Noted: bow lines first, then the springs.", "Next is the crane schedule.", "I will draft it tomorrow."];
+      const SAID_FIRST = "We agreed the mooring plan for berth four.";
+      const turns = [SAID_FIRST, "Noted: bow lines first, then the springs.", "Next is the crane schedule.", "I will draft it tomorrow."];
       for (let i = 0; i < turns.length; i++) {
         await store!.queryExec(`CREATE turn SET session_id = $kc, role = $role, text = $text, timestamp = time::now() - <duration>$ago`, { kc, role: i % 2 ? "assistant" : "user", text: turns[i], ago: `${(turns.length - i) * 60}s` });
       }
@@ -3116,16 +3151,34 @@ describe("extraction queued for an unfinished session row keeps the row's projec
       const note = `Stopped after the mooring plan for berth four was agreed (${kc}); the crane schedule is next.`;
       const out = JSON.parse((await handleCommitWorkResults(state, {} as SessionState, {
         work_id: mine,
-        results: { concepts: [{ name: `mooring plan ${kc}`, content: `Berth four takes bow lines first, then the springs (${kc}).` }], handoff_note: note, reflection: `The mooring plan took two passes because the springs were listed first (${kc}).` },
+        results: {
+          concepts: [{ name: `mooring plan ${kc}`, content: `Berth four takes bow lines first, then the springs (${kc}).` }],
+          decisions: [{ decision: `Bow lines first at berth four (${kc}).` }],
+          monologue: [{ category: "insight", content: `The springs were listed first because the plan was copied from berth two (${kc}).` }],
+          corrections: [{ original: `springs first (${kc})`, correction: `bow lines first (${kc})`, user_turn: 0, user_quote: SAID_FIRST }],
+          preferences: [{ preference: `The mooring plan is agreed before the crane schedule (${kc}).`, user_turn: 0, user_quote: SAID_FIRST }],
+          artifacts: [{ path: `/srv/harbour/${kc}/mooring.md`, action: "modified", summary: "the order of the lines" }],
+          skills: [{ name: `moor a ship at berth four ${kc}`, trigger_context: "a ship arrives at berth four", steps: ["Take the bow lines.", "Take the springs."] }],
+          handoff_note: note,
+          reflection: `The mooring plan took two passes because the springs were listed first (${kc}).`,
+        },
       })).content[0].text);
       expect(out.success, JSON.stringify(out)).toBe(true);
+      // Nothing dropped: one row of every kind was written.
+      expect([out.dropped_invalid, out.dropped_unverified, out.counts], JSON.stringify(out)).toEqual([0, 0, { causal: 0, monologue: 1, concept: 1, correction: 1, preference: 1, artifact: 1, decision: 1, skill: 1 }]);
       const notes = await store!.queryFirst<{ text: string; project_id?: unknown }>(`SELECT text, project_id FROM memory WHERE session_id = $kc AND category = 'handoff'`, { kc });
       const concepts = await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM concept WHERE string::contains(content, $kc)`, { kc });
       const own = (await store!.queryFirst<{ status: string; project_id?: unknown }>(`SELECT status, project_id FROM ${mine}`))[0];
       // Where each extracted concept's derived_from edge goes.
       const derivedFrom = (await store!.queryFirst<{ to: unknown[] }>(`SELECT ->derived_from->session AS to FROM concept WHERE string::contains(content, $kc)`, { kc })).map((c) => (c.to ?? []).map(String));
       const reflections = await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM reflection WHERE session_id = $kc`, { kc });
-      return { note, notes, concepts, own, derivedFrom, reflections };
+      // The other kinds, each with the project its row has: the memory rows that are not the note, the reasoning trace, the artifact, the skill.
+      const p = (r: { project_id?: unknown }) => (r.project_id ? String(r.project_id) : null);
+      const memories = (await store!.queryFirst<{ category: string; project_id?: unknown }>(`SELECT category, project_id FROM memory WHERE session_id = $kc AND category != 'handoff'`, { kc })).map((m) => [m.category, p(m)]).sort();
+      const traces = (await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM monologue WHERE session_id = $kc`, { kc })).map(p);
+      const artifacts = (await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM artifact WHERE path = $path`, { path: `/srv/harbour/${kc}/mooring.md` })).map(p);
+      const skills = (await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM skill WHERE name = $name`, { name: `moor a ship at berth four ${kc}` })).map(p);
+      return { note, notes, concepts, own, derivedFrom, reflections, others: { memories, traces, artifacts, skills } };
     };
     // The session row records a project: the note is written, under it, and is that project's latest; so is what was extracted.
     const withRow = await commit("spr-adopt-with", "session:spr_adopt_with", project);
@@ -3136,6 +3189,7 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     // The item has no task, so each concept's derived_from edge goes to the session row the item names.
     expect(withRow.derivedFrom).toEqual(withRow.concepts.map(() => ["session:spr_adopt_with"]));
     expect(withRow.reflections.map((r) => String(r.project_id))).toEqual([project]);
+    expect(withRow.others).toEqual({ memories: [["correction", project], ["decision", project], ["preference", project]], traces: [project], artifacts: [project], skills: [project] });
     // The item's own row in the queue is done, and still has no project: it is left as it was queued.
     expect(withRow.own.status).toBe("completed");
     expect(withRow.own.project_id ?? null).toBeNull();
@@ -3146,6 +3200,7 @@ describe("extraction queued for an unfinished session row keeps the row's projec
     for (const c of without.concepts) expect(c.project_id ?? null).toBeNull();
     expect(without.derivedFrom).toEqual(without.concepts.map(() => ["session:spr_adopt_without"]));
     expect(without.reflections.map((r) => r.project_id ?? null)).toEqual([null]);
+    expect(without.others).toEqual({ memories: [["correction", null], ["decision", null], ["preference", null]], traces: [null], artifacts: [null], skills: [null] });
     expect(without.own.status).toBe("completed");
     expect(without.own.project_id ?? null).toBeNull();
   });
