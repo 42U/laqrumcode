@@ -138,6 +138,18 @@ function consolidateKeepOuter(
   return outerId > innerId;
 }
 
+/**
+ * Consolidation: the condition under which a duplicate may be archived in
+ * favour of `keep`, namely that `keep` is itself still current, read in
+ * the statement that archives. `keep` is a record id the caller has passed
+ * through assertRecordId. A pass reads its rows first and archives later, and
+ * a tool call is not held up by the weekly job: a row superseded or forgotten
+ * in between would otherwise still have its current duplicate archived in its
+ * favour, and neither would be left in retrieval.
+ */
+const keeperStillCurrent = (keep: string, isCurrent: string): string =>
+  `count(SELECT id FROM ${keep} WHERE ${isCurrent}) > 0`;
+
 /** Consolidation Pass 4: skill rows that are never archived as a duplicate —
  *  shipped seed rows and boot-reconcile forks of them (see seed-skills.ts and
  *  maintenance.seedSkillsFromJson). Exported for the unit test. */
@@ -1802,8 +1814,13 @@ export class SurrealStore {
    *  predate project-scope persistence. Idempotent: only sets when NONE. */
   async ensureSessionRow(kcSessionId: string, agentId = "default", projectId?: string): Promise<string> {
     if (!kcSessionId) return this.createSession(agentId, undefined, projectId);
+    // Every SessionStart of a conversation creates a row, so a conversation
+    // can have several. The one started most recently is the row its current
+    // run is on, and the row a session recreated after the daemon lost its
+    // state is put back on. (Until 0.9.4 this took whichever row came back
+    // first.)
     const existing = await this.queryFirst<{ id: string }>(
-      `SELECT id FROM session WHERE kc_session_id = $kc LIMIT 1`,
+      `SELECT id, started_at FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1`,
       { kc: kcSessionId },
     );
     if (existing[0]?.id) {
@@ -3992,22 +4009,30 @@ export class SurrealStore {
           // K9: the drop UPDATE is guarded `WHERE (status='active' OR status IS
           // NONE)` so it is a no-op if the loser was already archived by a
           // concurrent/opposite-direction pass — never a double-archive.
+          // It is also a no-op, and the keeper is left as it is, when the
+          // keeper is no longer current by now (keeperStillCurrent).
           await this.queryExec(
             `BEGIN TRANSACTION;
              UPDATE ${String(keep)} SET
                access_count += 1,
-               importance = math::max([importance, $imp]);
+               importance = math::max([importance, $imp])
+             WHERE status = 'active' OR status IS NONE;
              UPDATE ${String(drop)} SET
                status = 'archived',
                archived_at = time::now(),
                archive_reason = 'dedup_consolidate_pass1',
                superseded_by = type::record($kid)
-             WHERE status = 'active' OR status IS NONE;
+             WHERE (status = 'active' OR status IS NONE)
+               AND ${keeperStillCurrent(String(keep), "status = 'active' OR status IS NONE")};
              COMMIT TRANSACTION;`,
             { imp: dupe.importance, kid: String(keep) },
           );
           seen.add(String(drop));
           merged++;
+          // The row this iteration started from is the one archived: it keeps no
+          // further duplicate. Until 0.9.4 the loop went on, and the next duplicate
+          // it outranked was archived in favour of a row archived a moment before.
+          if (!keepMem) break;
         }
       }
 
@@ -4090,18 +4115,22 @@ export class SurrealStore {
               `BEGIN TRANSACTION;
                UPDATE ${String(keep)} SET
                  access_count += 1,
-                 importance = math::max([importance, $imp]);
+                 importance = math::max([importance, $imp])
+               WHERE status = 'active' OR status IS NONE;
                UPDATE ${String(drop)} SET
                  status = 'archived',
                  archived_at = time::now(),
                  archive_reason = 'dedup_consolidate_pass2',
                  superseded_by = type::record($kid)
-               WHERE status = 'active' OR status IS NONE;
+               WHERE (status = 'active' OR status IS NONE)
+                 AND ${keeperStillCurrent(String(keep), "status = 'active' OR status IS NONE")};
                COMMIT TRANSACTION;`,
               { imp: dupe.importance, kid: String(keep) },
             );
             seen.add(String(drop));
             merged++;
+            // The same as in Pass 1: an archived row keeps no further duplicate.
+            if (!keepMem) break;
           }
         } catch (e) {
           swallow.warn("surreal:consolidate-backfill", e);
@@ -4169,11 +4198,14 @@ export class SurrealStore {
               archived_at = time::now(),
               archive_reason = 'dedup_consolidate_pass3_reflection',
               superseded_by = type::record($kid)
-            WHERE active = true OR active IS NONE;`,
+            WHERE (active = true OR active IS NONE)
+              AND ${keeperStillCurrent(String(keep), "active = true OR active IS NONE")};`,
             { kid: String(keep) },
           );
           seen.add(String(drop));
           merged++;
+          // The same as in Pass 1: an archived row keeps no further duplicate.
+          if (!keepRef) break;
         }
       }
 
@@ -4264,11 +4296,14 @@ export class SurrealStore {
               archived_at = time::now(),
               archive_reason = 'dedup_consolidate_pass4_skill',
               superseded_by = type::record($kid)
-            WHERE active = true OR active IS NONE;`,
+            WHERE (active = true OR active IS NONE)
+              AND ${keeperStillCurrent(String(keep), "active = true OR active IS NONE")};`,
             { kid: String(keep) },
           );
           seen.add(String(drop));
           merged++;
+          // The same as in Pass 1: an archived row keeps no further duplicate.
+          if (!keepSk) break;
         }
       }
 

@@ -106,9 +106,11 @@ export declare function recoverProjectIdRows(store: SurrealStore): Promise<Proje
  *  - gem-source orphans (pre-v0.7.23 schema mismatch): match concept.source
  *    "gem:<X>" to artifact.path "<X>" and RELATE.
  *  - daemon-source orphans (taskId-empty extractions): traverse session
- *    to task, RELATE.
- *  - daemon-source orphans with no resolvable session: synthesize a
- *    placeholder task and RELATE. */
+ *    to task, RELATE. Of the conversation's session rows that have a
+ *    task, the one started most recently decides.
+ *  - daemon-source orphans whose conversation has no session row with a
+ *    task (or no session row at all): synthesize a placeholder task and
+ *    RELATE. */
 export declare function recoverDaemonOrphans(store: SurrealStore): Promise<DerivedFromRecoveryResult>;
 /** Top-level orchestrator: runs both recovery passes in the right order.
  *  Useful for periodic maintenance or post-import cleanup. */

@@ -340,6 +340,71 @@ describe("what is asked of the database", () => {
     const compared = sent.filter((x) => x.q.includes("FROM memory WHERE embedding <|48,96|> $vec"));
     expect(compared.map((x) => x.b?.mid)).toEqual(["memory:here"]);
   });
+
+  it("consolidation, in each of its four passes: a row archived in favour of a duplicate keeps no further duplicate, and a duplicate is archived only while its keeper is current", async () => {
+    // Each pass starts from one row that has two near duplicates. `own` is
+    // that row's rank (importance, or success count for a skill): the first
+    // duplicate has 9, the second 1.
+    const run = async (own: number) => {
+      const { store } = offline();
+      const exec: Array<{ q: string; kid?: unknown }> = [];
+      const s = store as unknown as {
+        queryFirst: (q: string, b?: Record<string, unknown>) => Promise<unknown[]>;
+        queryExec: (q: string, b?: Record<string, unknown>) => Promise<void>;
+      };
+      s.queryExec = async (q, b) => { exec.push({ q: q.replace(/\s+/g, " ").trim(), kid: b?.kid }); };
+      s.queryFirst = async (q, b) => {
+        const flat = q.replace(/\s+/g, " ");
+        const pair = (t: string, a: string, z: string, rank: string) => [{ id: `${t}:${a}`, [rank]: 9, access_count: 0, score: 1 }, { id: `${t}:${z}`, [rank]: 1, access_count: 0, score: 0.95 }];
+        if (flat.includes("count() AS count FROM memory")) return [{ count: 100 }];
+        if (flat.includes("FROM memory WHERE embedding != NONE")) return [{ id: "memory:own", text: "t", importance: own, category: "fact", access_count: 0, embedding: [1, 0] }];
+        if (flat.includes("FROM memory WHERE embedding IS NONE")) return [{ id: "memory:bare", text: "t", importance: own, category: "fact", access_count: 0, is_current: true }];
+        if (flat.includes("FROM memory WHERE embedding <|48,96|> $vec")) return b?.mid === "memory:own" ? pair("memory", "first", "second", "importance") : pair("memory", "third", "fourth", "importance");
+        if (flat.includes("FROM reflection WHERE embedding != NONE")) return [{ id: "reflection:own", text: "t", importance: own, category: "efficiency", embedding: [1, 0] }];
+        if (flat.includes("FROM reflection WHERE embedding <|48,96|> $vec")) return pair("reflection", "first", "second", "importance");
+        if (flat.includes("FROM skill WHERE embedding != NONE")) return [{ id: "skill:own", name: "n", success_count: own, embedding: [1, 0] }];
+        if (flat.includes("FROM skill WHERE embedding <|48,96|> $vec")) return pair("skill", "first", "second", "success_count");
+        return [];
+      };
+      const merged = await store.consolidateMemories(async () => [1, 0]);
+      const archiving = exec.filter((x) => x.q.includes("superseded_by = type::record($kid)"));
+      const archived = archiving.map((x) => `${/UPDATE ((?:memory|reflection|skill):\w+) SET (?:status = 'archived'|active = false)/.exec(x.q)?.[1]} for ${String(x.kid)}`);
+      return { merged, archived, archiving };
+    };
+
+    // The first duplicate outranks the pass's own row, which outranks the
+    // second. The own row is archived, and that is the end of it: until
+    // 0.9.4 the second duplicate was then archived in favour of the own row.
+    const lost = await run(5);
+    expect(lost.archived).toEqual([
+      "memory:own for memory:first",
+      "memory:bare for memory:third",
+      "reflection:own for reflection:first",
+      "skill:own for skill:first",
+    ]);
+    expect(lost.merged).toBe(4);
+
+    // Control: a row that outranks both of its duplicates still has both archived in its favour.
+    const won = await run(20);
+    expect(won.archived).toEqual([
+      "memory:first for memory:own", "memory:second for memory:own",
+      "memory:third for memory:bare", "memory:fourth for memory:bare",
+      "reflection:first for reflection:own", "reflection:second for reflection:own",
+      "skill:first for skill:own", "skill:second for skill:own",
+    ]);
+    expect(won.merged).toBe(8);
+
+    // Every archiving statement carries the condition that its keeper is
+    // current at that moment, and a memory's keeper is touched only if it is.
+    for (const x of [...lost.archiving, ...won.archiving]) {
+      const keeper = String(x.kid);
+      const live = keeper.startsWith("memory:") ? "status = 'active' OR status IS NONE" : "active = true OR active IS NONE";
+      expect(x.q, x.q).toContain(`WHERE (${live}) AND count(SELECT id FROM ${keeper} WHERE ${live}) > 0;`);
+      if (keeper.startsWith("memory:")) {
+        expect(x.q).toContain(`UPDATE ${keeper} SET access_count += 1, importance = math::max([importance, $imp]) WHERE ${live}; UPDATE `);
+      }
+    }
+  });
 });
 
 /** A stand-in store for the context assembly: three rows from the vector
@@ -496,6 +561,9 @@ async function withOwnDatabase(fn: (st: SurrealStore) => Promise<void>): Promise
 }
 /** A 1024-wide vector with a single 1: two of them are the same or at right angles. */
 const unit = (k: number): number[] => Array.from({ length: 1024 }, (_, i) => (i === k ? 1 : 0));
+/** A vector of length 1 whose cosine with unit(k) is `cos`; the rest of it lies along unit(j). */
+const mix = (k: number, j: number, cos: number): number[] =>
+  Array.from({ length: 1024 }, (_, i) => (i === k ? cos : i === j ? Math.sqrt(1 - cos * cos) : 0));
 /** A word no other row holds: letters only, so the analyzer keeps it whole. */
 const word = (): string => "zq" + Array.from({ length: 12 }, () => String.fromCharCode(97 + Math.floor(Math.random() * 26))).join("");
 async function makeIn(st: SurrealStore, table: string, data: Record<string, unknown>): Promise<string> {
@@ -792,6 +860,104 @@ describe("what comes back from a database", () => {
       for (const id of [older, newer, p2note]) expect((await row(id)).status, id).toBe("active");
       expect((await row(p2note)).n).toBe(1024);
       expect((await st.getLatestHandoff(pid))?.text).toBe("second pass, a handoff note, no embedding");
+    });
+  }, 90_000);
+
+  // Found by the validation of the whole change, and reproduced there for
+  // memories: three near duplicates, the pass starting from the one in the
+  // middle by rank. It was archived in favour of the better one, and the
+  // lesser one was then archived in favour of it. The same loop is in all
+  // four passes.
+  itDb("consolidation archives nothing in favour of a row it has just archived, in any of its four passes", async () => {
+    await withOwnDatabase(async (st) => {
+      const state = async (id: string) => {
+        const r = (await st.queryFirst<{ status?: string; active?: boolean; superseded_by?: unknown; archive_reason?: string }>(
+          `SELECT status, active, superseded_by, archive_reason FROM ${id}`))[0];
+        const current = id.startsWith("memory:") ? (r.status ?? "active") === "active" : r.active !== false;
+        return current ? "current" : `archived for ${String(r.superseded_by)} (${r.archive_reason})`;
+      };
+      // `own` is the oldest of its three, so its pass starts from it. `better`
+      // is the nearer and outranks it; `lesser` is ranked below it. The two
+      // are not near enough to each other to be duplicates themselves.
+      const trio = async (table: string, k: number, nearer: number, farther: number, row: (rank: number) => Record<string, unknown>) => {
+        const own = await makeIn(st, table, { ...row(5), embedding: unit(k), created_at: new Date("2020-01-01") });
+        const better = await makeIn(st, table, { ...row(9), embedding: mix(k, 500 + k, nearer), created_at: new Date("2020-01-02") });
+        const lesser = await makeIn(st, table, { ...row(1), embedding: mix(k, 600 + k, farther), created_at: new Date("2020-01-03") });
+        return { own, better, lesser };
+      };
+      const p1 = await trio("memory", 1, 0.95, 0.9, (rank) => ({ text: `first pass ${rank}`, category: "fact", importance: rank }));
+      // The second pass starts from a memory that has no embedding yet.
+      const p2own = await makeIn(st, "memory", { text: "second pass, no embedding yet", category: "preference", importance: 5 });
+      const p2better = await makeIn(st, "memory", { text: "second pass 9", category: "preference", importance: 9, embedding: mix(2, 502, 0.95) });
+      const p2lesser = await makeIn(st, "memory", { text: "second pass 1", category: "preference", importance: 1, embedding: mix(2, 602, 0.9) });
+      const p3 = await trio("reflection", 3, 0.95, 0.9, (rank) => ({ session_id: "s", text: `reflection ${rank}`, importance: rank }));
+      // Skills count as duplicates from 0.80.
+      const p4 = await trio("skill", 4, 0.9, 0.85, (rank) => ({ name: `skill-${rank}`, description: `skill ${rank}`, body: "steps", success_count: rank }));
+      for (let i = 0; i < 6; i++) await makeIn(st, "memory", { text: `filler ${i}`, category: "general", embedding: unit(100 + i) });
+
+      const merged = await st.consolidateMemories(async (text) => (text.startsWith("second pass, no embedding") ? unit(2) : unit(900)));
+
+      expect(merged).toBe(4);
+      for (const [name, t, reason] of [
+        ["memory, first pass", p1, "dedup_consolidate_pass1"],
+        ["memory, second pass", { own: p2own, better: p2better, lesser: p2lesser }, "dedup_consolidate_pass2"],
+        ["reflection", p3, "dedup_consolidate_pass3_reflection"],
+        ["skill", p4, "dedup_consolidate_pass4_skill"],
+      ] as const) {
+        expect([await state(t.own), await state(t.better), await state(t.lesser)], name).toEqual([`archived for ${t.better} (${reason})`, "current", "current"]);
+      }
+    });
+  }, 90_000);
+
+  // A tool call is not held up by the weekly job: the row a pass read as
+  // current can be superseded, forgotten or retired before the pass archives
+  // its duplicate in its favour.
+  itDb("consolidation archives no duplicate in favour of a row that stopped being current after the pass read it, in any of its four passes", async () => {
+    await withOwnDatabase(async (st) => {
+      const twin = async (table: string, k: number, row: (rank: number) => Record<string, unknown>) => ({
+        keeper: await makeIn(st, table, { ...row(9), embedding: unit(k), created_at: new Date("2020-01-01") }),
+        duplicate: await makeIn(st, table, { ...row(1), embedding: unit(k), created_at: new Date("2020-01-02") }),
+      });
+      const p1 = await twin("memory", 11, (rank) => ({ text: `first pass ${rank}`, category: "fact", importance: rank, access_count: 0 }));
+      const p2 = {
+        keeper: await makeIn(st, "memory", { text: "second pass, no embedding yet", category: "preference", importance: 9, access_count: 0 }),
+        duplicate: await makeIn(st, "memory", { text: "second pass 1", category: "preference", importance: 1, embedding: unit(12) }),
+      };
+      const p3 = await twin("reflection", 13, (rank) => ({ session_id: "s", text: `reflection ${rank}`, importance: rank }));
+      const p4 = await twin("skill", 14, (rank) => ({ name: `skill-${rank}`, description: `skill ${rank}`, body: "steps", success_count: rank }));
+      for (let i = 0; i < 8; i++) await makeIn(st, "memory", { text: `filler ${i}`, category: "general", embedding: unit(100 + i) });
+
+      // What a tool call does to each keeper, right after the pass has read that keeper's duplicates.
+      const retire: Record<string, string> = {
+        [p1.keeper]: `UPDATE ${p1.keeper} SET status = 'superseded'`,
+        [p2.keeper]: `UPDATE ${p2.keeper} SET status = 'archived', archived_at = time::now(), archive_reason = 'forget:test'`,
+        [p3.keeper]: `UPDATE ${p3.keeper} SET active = false`,
+        [p4.keeper]: `UPDATE ${p4.keeper} SET active = false`,
+      };
+      const retired: string[] = [];
+      const real = st.queryFirst.bind(st);
+      (st as unknown as { queryFirst: unknown }).queryFirst = async (q: string, b?: Record<string, unknown>) => {
+        const rows = await real(q, b);
+        if (q.includes("<|48,96|>")) {
+          const own = String(b?.mid ?? b?.rid ?? b?.sid);
+          if (retire[own] && !retired.includes(own)) { retired.push(own); await st.queryExec(retire[own]); }
+        }
+        return rows;
+      };
+      await st.consolidateMemories(async (text) => (text.startsWith("second pass, no embedding") ? unit(12) : unit(900)));
+      (st as unknown as { queryFirst: unknown }).queryFirst = real;
+
+      // The control of this test: each keeper was read by its pass and then retired.
+      expect(retired.sort()).toEqual([p1.keeper, p2.keeper, p3.keeper, p4.keeper].sort());
+      for (const [name, t] of [["memory, first pass", p1], ["memory, second pass", p2], ["reflection", p3], ["skill", p4]] as const) {
+        const d = (await st.queryFirst<{ status?: string; active?: boolean; superseded_by?: unknown }>(`SELECT status, active, superseded_by FROM ${t.duplicate}`))[0];
+        expect({ current: t.duplicate.startsWith("memory:") ? (d.status ?? "active") === "active" : d.active !== false, superseded_by: d.superseded_by ?? null }, name)
+          .toEqual({ current: true, superseded_by: null });
+      }
+      // A memory that is no longer current is not counted as used once more either.
+      for (const id of [p1.keeper, p2.keeper]) {
+        expect((await st.queryFirst<{ access_count?: number }>(`SELECT access_count FROM ${id}`))[0].access_count, id).toBe(0);
+      }
     });
   }, 90_000);
 

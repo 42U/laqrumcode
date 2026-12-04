@@ -57,20 +57,51 @@ export interface FullRecoveryResult {
 
 const CENTROID_THRESHOLD = 0.5;
 
+/**
+ * A project value as the text every other writer stores, or "" when it is
+ * not a project id. The database hands back what it holds: a record for a
+ * traversal that ends in `project[0].id`, and for the rest whatever the
+ * session or task row holds, which is text on a row the store wrote and a
+ * record on a row this repair wrote before 0.9.4. (The same form is checked
+ * by SurrealStore.projectOfSession and by orphanProject.)
+ */
+function projectIdText(value: unknown): string {
+  const id = value == null ? "" : String(value);
+  return /^project:[a-zA-Z0-9_]+$/.test(id) ? id : "";
+}
+
+/**
+ * The repair's writes are made some time after the select that chose their
+ * rows, and nothing holds a row in between: a hook or a tool call can give
+ * it a project meanwhile. Each write therefore applies only to a row that
+ * still has none, so a row is never re-pointed and a row that has a project
+ * is never marked as belonging to all of them.
+ */
+const STILL_WITHOUT_PROJECT = "WHERE project_id IS NONE";
+
 async function backfillTable(
   store: SurrealStore,
   selectSql: string,
 ): Promise<{ found: number; fixed: number }> {
-  const rows = await store.queryFirst<{ id: string; project_id: string }>(selectSql);
+  const rows = await store.queryFirst<{ id: unknown; project_id?: unknown }>(selectSql);
   let fixed = 0;
   for (const row of rows) {
     if (!row.project_id) continue;
     const id = String(row.id);
     if (!RECORD_ID_RE.test(id)) continue;
+    // Text, never the record the select returned. The project-scoped reads
+    // compare project_id with text, and a row holding a record is matched by
+    // none of them: until 0.9.4 the value was written as it came back, which
+    // left a repaired row outside its own project's reads.
+    const pid = projectIdText(row.project_id);
+    if (!pid) {
+      swallow.warn("recovery:backfillTable", new Error(`${id}: the value found for it is not a project id, row left as it is`));
+      continue;
+    }
     try {
       await store.queryExec(
-        `UPDATE ${id} SET project_id = $pid`,
-        { pid: row.project_id },
+        `UPDATE ${id} SET project_id = $pid ${STILL_WITHOUT_PROJECT}`,
+        { pid },
       );
       fixed++;
     } catch (e) {
@@ -88,9 +119,10 @@ async function backfillTable(
  * session row per start and not every row carries a project, so this takes,
  * of the session's rows that do carry one, the row started most recently —
  * the choice SurrealStore.projectOfSession makes for a live session. Unlike
- * that lookup it also finds the session by its record id, and it copies the
- * value as stored, without checking that it is a project id or that the
- * project still exists. (Until 0.9.4 it took
+ * that lookup it also finds the session by its record id, and it does not
+ * check that the project still exists. The value comes back as stored;
+ * backfillTable writes it as text, and only when it is a project id. (Until
+ * 0.9.4 it took
  * whichever row came back first, so a session whose first row had no project
  * had none of its rows repaired.)
  */
@@ -257,7 +289,7 @@ export async function recoverProjectIdRows(
             if (!RECORD_ID_RE.test(rid)) continue;
             try {
               await store.queryExec(
-                `UPDATE ${rid} SET project_id = $pid, scope = NONE`,
+                `UPDATE ${rid} SET project_id = $pid, scope = NONE ${STILL_WITHOUT_PROJECT}`,
                 { pid: match.projectId },
               );
               centroidAssigned++;
@@ -280,7 +312,7 @@ export async function recoverProjectIdRows(
         const rid = String(row.id);
         if (!RECORD_ID_RE.test(rid)) continue;
         try {
-          await store.queryExec(`UPDATE ${rid} SET scope = 'global'`);
+          await store.queryExec(`UPDATE ${rid} SET scope = 'global' ${STILL_WITHOUT_PROJECT}`);
           globalsTagged++;
         } catch (e) { swallow.warn("recovery:globalTag", e); }
       }
@@ -301,9 +333,11 @@ export async function recoverProjectIdRows(
  *  - gem-source orphans (pre-v0.7.23 schema mismatch): match concept.source
  *    "gem:<X>" to artifact.path "<X>" and RELATE.
  *  - daemon-source orphans (taskId-empty extractions): traverse session
- *    to task, RELATE.
- *  - daemon-source orphans with no resolvable session: synthesize a
- *    placeholder task and RELATE. */
+ *    to task, RELATE. Of the conversation's session rows that have a
+ *    task, the one started most recently decides.
+ *  - daemon-source orphans whose conversation has no session row with a
+ *    task (or no session row at all): synthesize a placeholder task and
+ *    RELATE. */
 export async function recoverDaemonOrphans(
   store: SurrealStore,
 ): Promise<DerivedFromRecoveryResult> {
@@ -348,9 +382,14 @@ export async function recoverDaemonOrphans(
 
   for (const o of daemonOrphans) {
     const sid = String(o.source).slice(7);
+    // A conversation has one session row per start, and a row has a task
+    // only when its start gave it one. Until 0.9.4 this took whichever row
+    // came back first, and made a placeholder task for a conversation whose
+    // first row had none although another had one.
     const taskRows = await store.queryFirst<{ task_id: string }>(
-      `SELECT (->session_task->task[0].id) AS task_id
-       FROM session WHERE kc_session_id = $sid LIMIT 1`,
+      `SELECT (->session_task->task[0].id) AS task_id, started_at
+       FROM session WHERE kc_session_id = $sid AND ->session_task->task[0] IS NOT NONE
+       ORDER BY started_at DESC LIMIT 1`,
       { sid },
     );
     let taskId = taskRows[0]?.task_id;

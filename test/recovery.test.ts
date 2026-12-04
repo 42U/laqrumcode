@@ -7,6 +7,8 @@ import {
   runFullRecovery,
 } from "../src/engine/recovery.js";
 import type { SurrealStore } from "../src/engine/surreal.js";
+import { RecordId } from "surrealdb";
+import { swallow } from "../src/engine/errors.js";
 
 /** Regression for v0.7.40 recovery helpers — extracted from
  *  introspect.ts migrate handlers so the recovery primitives are
@@ -125,6 +127,79 @@ describe("recoverProjectIdRows — return shape contract", () => {
     expect(updates[1][1]).toMatchObject({ pid: "project:bar" });
   });
 
+  // Until 0.9.4 the value was written as the database returned it. A
+  // traversal that ends in `project[0].id` returns a record, and a row
+  // holding a record is matched by none of the project-scoped reads, which
+  // compare with text.
+  it("writes the project as text, in whatever form the database returned it, and only to a row that still has none", async () => {
+    const queryFirst = vi.fn().mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM task WHERE project_id IS NONE")) {
+        return [
+          { id: new RecordId("task", "a1"), project_id: new RecordId("project", "foo") },
+          { id: "task:a2", project_id: "project:bar" },
+        ];
+      }
+      if (sql.includes("FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE")) {
+        // what a session row holds: text, or a record on a row repaired before 0.9.4
+        return [{ id: new RecordId("memory", "m1"), project_id: new RecordId("project", "baz") }];
+      }
+      return [];
+    });
+    const queryExec = vi.fn().mockResolvedValue(undefined);
+    const result = await recoverProjectIdRows({ queryFirst, queryExec } as unknown as SurrealStore);
+
+    expect(queryExec.mock.calls).toEqual([
+      ["UPDATE task:a1 SET project_id = $pid WHERE project_id IS NONE", { pid: "project:foo" }],
+      ["UPDATE task:a2 SET project_id = $pid WHERE project_id IS NONE", { pid: "project:bar" }],
+      ["UPDATE memory:m1 SET project_id = $pid WHERE project_id IS NONE", { pid: "project:baz" }],
+    ]);
+    for (const call of queryExec.mock.calls) expect(typeof (call[1] as { pid: unknown }).pid).toBe("string");
+    expect([result.tasks, result.memories]).toEqual([{ found: 2, fixed: 2 }, { found: 1, fixed: 1 }]);
+  });
+
+  it("a value that is not a project id is found, reported and not written", async () => {
+    const notProjects: unknown[] = [
+      "task:abc123", new RecordId("task", "abc123"), "project:bad-id", new RecordId("project", "bad-id"),
+      "project:", "project:a; REMOVE TABLE memory", "some text", 5, true, {}, ["project:foo", "project:bar"],
+    ];
+    const queryFirst = vi.fn().mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM task WHERE project_id IS NONE")) {
+        return [...notProjects.map((project_id, i) => ({ id: `task:n${i}`, project_id })), { id: "task:good", project_id: "project:foo" }];
+      }
+      return [];
+    });
+    const queryExec = vi.fn().mockResolvedValue(undefined);
+    const warned = vi.spyOn(swallow, "warn").mockImplementation(() => {});
+    try {
+      const result = await recoverProjectIdRows({ queryFirst, queryExec } as unknown as SurrealStore);
+      expect(result.tasks).toEqual({ found: notProjects.length + 1, fixed: 1 });
+      expect(queryExec.mock.calls).toEqual([["UPDATE task:good SET project_id = $pid WHERE project_id IS NONE", { pid: "project:foo" }]]);
+      // one line per row left as it was, naming the row and not the value
+      expect(warned.mock.calls.map((c) => [c[0], (c[1] as Error).message])).toEqual(
+        notProjects.map((_, i) => ["recovery:backfillTable", `task:n${i}: the value found for it is not a project id, row left as it is`]));
+    } finally { warned.mockRestore(); }
+  });
+
+  // The repair's other two writes choose their rows by a select as well, and
+  // are made after it: the guess by nearest project, and the mark that a row
+  // belongs to every project.
+  it("the nearest-project guess and the every-project mark are written only to a row that still has no project", async () => {
+    const queryFirst = vi.fn().mockImplementation(async (sql: string, binds?: { t?: string }) => {
+      if (sql.includes("SELECT id FROM project")) return [{ id: new RecordId("project", "p1") }];
+      if (sql.includes("SELECT embedding FROM concept")) return [{ embedding: [1, 0] }];
+      if (sql.includes("SELECT id, embedding FROM type::table($t)")) return binds?.t === "memory" ? [{ id: "memory:near", embedding: [1, 0] }, { id: "memory:far", embedding: [0, 1] }] : [];
+      if (sql.includes("(scope IS NONE OR scope != 'global')")) return binds?.t === "skill" ? [{ id: "skill:anywhere" }] : [];
+      return [];
+    });
+    const queryExec = vi.fn().mockResolvedValue(undefined);
+    const result = await recoverProjectIdRows({ queryFirst, queryExec } as unknown as SurrealStore);
+    expect(queryExec.mock.calls).toEqual([
+      ["UPDATE memory:near SET project_id = $pid, scope = NONE WHERE project_id IS NONE", { pid: "project:p1" }],
+      ["UPDATE skill:anywhere SET scope = 'global' WHERE project_id IS NONE"],
+    ]);
+    expect([result.centroidScanned, result.centroidAssigned, result.globalsTagged]).toEqual([2, 1, 1]);
+  });
+
   it("rejects malformed record ids (regex guard) — found but NOT fixed", async () => {
     // Rows whose id doesn't match the RECORD_ID_RE pattern should be counted
     // as 'found' but skipped from UPDATE. This is the injection guard.
@@ -217,6 +292,26 @@ describe("recoverDaemonOrphans — return shape contract", () => {
       missingTask: 0,
       relateFailed: 0,
     });
+  });
+});
+
+describe("recoverDaemonOrphans: which session row of the conversation gives the task", () => {
+  it("asks for the most recently started row that has a task, and makes a placeholder only when no row has one", async () => {
+    const queryFirst = vi.fn().mockImplementation(async (sql: string, b?: { sid?: string }) => {
+      if (sql.includes("string::starts_with(source, 'daemon:')")) return [{ id: "concept:c1", source: "daemon:conv-1" }, { id: "concept:c2", source: "daemon:conv-2" }];
+      if (sql.includes("FROM session")) return b?.sid === "conv-1" ? [{ task_id: new RecordId("task", "t9") }] : [];
+      return [];
+    });
+    const relate = vi.fn().mockResolvedValue(true);
+    const createTask = vi.fn().mockResolvedValue("task:placeholder1");
+    const result = await recoverDaemonOrphans({ queryFirst, relate, createTask } as unknown as SurrealStore);
+
+    const statement = "SELECT (->session_task->task[0].id) AS task_id, started_at FROM session WHERE kc_session_id = $sid AND ->session_task->task[0] IS NOT NONE ORDER BY started_at DESC LIMIT 1";
+    const asked = queryFirst.mock.calls.filter((c) => String(c[0]).includes("FROM session"));
+    expect(asked.map((c) => [String(c[0]).replace(/\s+/g, " ").trim(), c[1]])).toEqual([[statement, { sid: "conv-1" }], [statement, { sid: "conv-2" }]]);
+    expect(relate.mock.calls).toEqual([["concept:c1", "derived_from", "task:t9"], ["concept:c2", "derived_from", "task:placeholder1"]]);
+    expect(createTask.mock.calls).toEqual([["[pre-substrate import] session conv-2"]]);
+    expect(result).toMatchObject({ daemonOrphans: 2, daemonEdgesResolved: 1, daemonEdgesSynthesized: 1, synthesizedPlaceholders: 1, missingTask: 0, relateFailed: 0 });
   });
 });
 

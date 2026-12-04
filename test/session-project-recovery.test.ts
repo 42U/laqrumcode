@@ -34,7 +34,7 @@ import { handlePreCompact } from "../src/hook-handlers/pre-compact.js";
 import { registerHookHandler, startHttpApi, stopHttpApi } from "../src/http-api.js";
 import { orphanProject, runDeferredCleanup } from "../src/engine/deferred-cleanup.js";
 import { adoptSessionRowProject, handleFetchPendingWork, handleCommitWorkResults } from "../src/tools/pending-work.js";
-import { backfillSessionScopedProjectIds, recoverProjectIdRows } from "../src/engine/recovery.js";
+import { backfillSessionScopedProjectIds, recoverDaemonOrphans, recoverProjectIdRows } from "../src/engine/recovery.js";
 import { handleRestoreSuperseded, resetRestoreBudgets, NOT_FOUND_HERE } from "../src/tools/restore-superseded.js";
 import { handleRecordFinding } from "../src/tools/record-finding.js";
 import type { GlobalPluginState, SessionState } from "../src/engine/state.js";
@@ -3367,5 +3367,177 @@ describe("the session→project backfill uses the session's newest row that has 
     await recoverProjectIdRows(store!);
     expect(await projectOf("reflection:spr_bf_refl")).toBe(newer);
     expect(await projectOf("skill:spr_bf_skill")).toBe(newer);
+  });
+
+  /** How a row holds its project: as text or not, and which one. */
+  const held = async (id: string) => {
+    const r = (await store!.queryFirst<{ text: boolean; value: string }>(
+      `SELECT type::is_string(project_id) AS text, <string>project_id AS value FROM ${id}`))[0];
+    return { text: r.text, value: r.value };
+  };
+
+  // Found by the validation of the whole change. A traversal that ends in a
+  // project returns a record, and until 0.9.4 the repair wrote what came
+  // back. The project's reads compare with text, so the rows it had repaired
+  // were found by none of them.
+  itDb("against a database: every project the repair writes is text, and the project's own reads then find the rows", async () => {
+    const project = await liveSession("spr-bft-seed", dir("spr-t-"));
+    // A session whose project is known only through its task: the edges are there, no row holds the project.
+    await store!.queryExec(`CREATE task:spr_bft_task SET description = 'a task without a project', status = 'in_progress'`);
+    await store!.queryExec(`CREATE session:spr_bft_sess SET agent_id = 'agent:test', kc_session_id = 'spr-bft', started_at = time::now() - 10m`);
+    expect(await store!.relate("task:spr_bft_task", "task_part_of", project)).toBe(true);
+    expect(await store!.relate("session:spr_bft_sess", "session_task", "task:spr_bft_task")).toBe(true);
+    await store!.queryExec(`CREATE concept:spr_bft_concept SET content = 'a concept linked to the project and holding none'`);
+    expect(await store!.relate("concept:spr_bft_concept", "relevant_to", project)).toBe(true);
+    await store!.queryExec(`CREATE memory:spr_bft_note SET text = 'the handoff note of the session repaired through its task', category = 'handoff', importance = 8, session_id = 'spr-bft'`);
+    await store!.queryExec(`CREATE reflection:spr_bft_refl SET text = 'a reflection of that session', category = 'session_review', severity = 'minor', session_id = 'spr-bft'`);
+    await store!.queryExec(`CREATE skill:spr_bft_skill SET name = 'spr-bft-skill', description = 'a skill of that session', session_id = 'spr-bft'`);
+    await store!.queryExec(`CREATE skill:spr_bft_skill_task SET name = 'spr-bft-skill-task', description = 'a skill of that task'`);
+    expect(await store!.relate("skill:spr_bft_skill_task", "skill_from_task", "task:spr_bft_task")).toBe(true);
+    // A session row that an earlier version of the repair left holding a record.
+    await store!.queryExec(`CREATE session:spr_bft_old SET agent_id = 'agent:test', kc_session_id = 'spr-bft-old', project_id = type::record($p), started_at = time::now() - 10m`, { p: project });
+    await store!.queryExec(`CREATE memory:spr_bft_old_note SET text = 'a note of the session whose row holds a record', category = 'fact', importance = 5, session_id = 'spr-bft-old'`);
+    await store!.queryExec(`CREATE concept:spr_bft_old_gem SET content = 'a gem of that session', provenance = { source_kind: 'gem', session_id: 'spr-bft-old' }`);
+    expect(await held("session:spr_bft_old")).toEqual({ text: false, value: project });
+    // A session row whose project field holds something that is not a project id.
+    await store!.queryExec(`CREATE session:spr_bft_odd SET agent_id = 'agent:test', kc_session_id = 'spr-bft-odd', project_id = 'task:spr_bft_task', started_at = time::now() - 10m`);
+    await store!.queryExec(`CREATE memory:spr_bft_odd_note SET text = 'a note of the session whose row holds something else', category = 'fact', importance = 5, session_id = 'spr-bft-odd'`);
+
+    // The part of the repair that copies from session rows, on its own.
+    await backfillSessionScopedProjectIds(store!);
+    expect(await held("memory:spr_bft_old_note")).toEqual({ text: true, value: project });
+    expect(await held("concept:spr_bft_old_gem")).toEqual({ text: true, value: project });
+    // Nothing is copied from the row that holds something else.
+    expect((await store!.queryFirst<{ project_id?: unknown }>(`SELECT project_id FROM memory:spr_bft_odd_note`))[0].project_id ?? null).toBeNull();
+    // The handoff note's session has no project yet: there is nothing to read.
+    expect(await store!.getLatestHandoff(project)).toBeNull();
+
+    await recoverProjectIdRows(store!);
+    for (const id of [
+      "task:spr_bft_task", "session:spr_bft_sess", "concept:spr_bft_concept", "memory:spr_bft_note",
+      "reflection:spr_bft_refl", "skill:spr_bft_skill", "skill:spr_bft_skill_task",
+    ]) expect(await held(id), id).toEqual({ text: true, value: project });
+
+    // What that is for: the project's reads find the rows.
+    expect((await store!.getLatestHandoff(project))?.text).toBe("the handoff note of the session repaired through its task");
+    const sessions = await store!.queryFirst<{ id: unknown }>(
+      `SELECT id FROM session WHERE project_id = $pid AND kc_session_id IN ['spr-bft', 'spr-bft-old']`, { pid: project });
+    // The row that already held a record is not rewritten by the repair, and is still not found.
+    expect(sessions.map((r) => String(r.id))).toEqual(["session:spr_bft_sess"]);
+    expect(await held("session:spr_bft_old")).toEqual({ text: false, value: project });
+  });
+
+  // The repair chooses its rows by a select and writes to them afterwards,
+  // row by row, and nothing holds a row in between.
+  itDb("against a database: a row given a project while the repair runs keeps it, and is not marked as belonging to every project", async () => {
+    const mine = await liveSession("spr-bfr-mine", dir("spr-u-"));
+    const other = await liveSession("spr-bfr-other", dir("spr-v-"));
+    expect(mine).not.toBe(other);
+    const towards = Array.from({ length: 1024 }, (_, i) => (i === 7 ? 1 : 0));
+    // By its session: both memories would be given that session's project.
+    await store!.queryExec(`CREATE session:spr_bfr_sess SET agent_id = 'agent:test', kc_session_id = 'spr-bfr', project_id = $p, started_at = time::now() - 10m`, { p: other });
+    for (const id of ["spr_bfr_mem", "spr_bfr_mem_left"]) await store!.queryExec(`CREATE memory:${id} SET text = 'by its session: ${id}', category = 'fact', importance = 5, session_id = 'spr-bfr'`);
+    // By the nearest project: the guess reads the concepts that hold their project as a record.
+    await store!.queryExec(`CREATE concept:spr_bfr_centre SET content = 'the one concept that project is known by', project_id = type::record($p), embedding = $e`, { p: other, e: towards });
+    for (const id of ["spr_bfr_near", "spr_bfr_near_left"]) await store!.queryExec(`CREATE memory:${id} SET text = 'by the nearest project: ${id}', category = 'fact', importance = 5, embedding = $e`, { e: towards });
+    // By neither: such a row is marked as belonging to every project.
+    for (const id of ["spr_bfr_any", "spr_bfr_any_left"]) await store!.queryExec(`CREATE memory:${id} SET text = 'by neither: ${id}', category = 'fact', importance = 5`);
+
+    // What a hook or tool call does meanwhile: right after the repair has
+    // read the rows for one of its three writes, one of them gets a project.
+    const meanwhile: Array<[RegExp, string]> = [
+      [/FROM memory WHERE project_id IS NONE AND session_id IS NOT NONE/, "memory:spr_bfr_mem"],
+      [/SELECT id, embedding FROM type::table\(\$t\)/, "memory:spr_bfr_near"],
+      [/scope IS NONE OR scope != 'global'/, "memory:spr_bfr_any"],
+    ];
+    const given: string[] = [];
+    const real = store!.queryFirst.bind(store!);
+    const spy = vi.spyOn(store!, "queryFirst").mockImplementation((async (q: string, b?: Record<string, unknown>) => {
+      const rows = (await real(q, b)) as Array<{ id?: unknown }>;
+      for (const [select, id] of meanwhile) {
+        if (select.test(q.replace(/\s+/g, " ")) && rows.some((r) => String(r.id) === id) && !given.includes(id)) {
+          given.push(id);
+          await store!.queryExec(`UPDATE ${id} SET project_id = $p`, { p: mine });
+        }
+      }
+      return rows;
+    }) as never);
+    try { await recoverProjectIdRows(store!); } finally { spy.mockRestore(); }
+
+    // The control of this test: each of the three rows was among those the repair had read for that write.
+    expect(given).toEqual(meanwhile.map(([, id]) => id));
+    const row = async (id: string) => {
+      const r = (await store!.queryFirst<{ project_id?: unknown; scope?: unknown }>(`SELECT project_id, scope FROM ${id}`))[0];
+      return [r.project_id == null ? null : String(r.project_id), r.scope ?? null];
+    };
+    expect(await row("memory:spr_bfr_mem")).toEqual([mine, null]);
+    expect(await row("memory:spr_bfr_near")).toEqual([mine, null]);
+    expect(await row("memory:spr_bfr_any")).toEqual([mine, null]);
+    // And its other control: the rows nothing touched got what the repair gives.
+    expect(await row("memory:spr_bfr_mem_left")).toEqual([other, null]);
+    expect(await row("memory:spr_bfr_near_left")).toEqual([other, null]);
+    expect(await row("memory:spr_bfr_any_left")).toEqual([null, "global"]);
+  });
+});
+
+// ── The other two readers of "the conversation's session row" ────────────
+// A conversation has one session row per start. The project lookup and the
+// project repair take the most recently started row that has what they are
+// after; until 0.9.4 these two took whichever row the database returned
+// first.
+
+describe("a recreated session is put back on its conversation's most recent row", () => {
+  it("the lookup asks for the row started most recently", async () => {
+    const { store: st, queryFirst } = fakeStore({ queryFirst: (sql) => (sql.includes("FROM session") ? [{ id: "session:abc123" }] : []) });
+    expect(await st.ensureSessionRow("conv-1", "agent:test")).toBe("session:abc123");
+    expect(queryFirst.mock.calls.map((c) => [flat(c[0]), c[1]])).toEqual([
+      ["SELECT id, started_at FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1", { kc: "conv-1" }],
+    ]);
+  });
+
+  itDb("against a database: it is the row started most recently, whatever order the rows are stored or last touched in, and the one given the project", async () => {
+    const project = await liveSession("spr-row-seed", dir("spr-w-"));
+    // Explicit ids so the newest row is neither first nor last in id order,
+    // and the oldest row is the one touched last.
+    await store!.queryExec(`CREATE session:spr_row_a SET agent_id = 'agent:test', kc_session_id = 'spr-row', started_at = time::now() - 3h, last_active = time::now() + 10h`);
+    await store!.queryExec(`CREATE session:spr_row_m SET agent_id = 'agent:test', kc_session_id = 'spr-row', started_at = time::now() - 5m, last_active = time::now() - 5h`);
+    await store!.queryExec(`CREATE session:spr_row_z SET agent_id = 'agent:test', kc_session_id = 'spr-row', started_at = time::now() - 1h, last_active = time::now()`);
+    for (let i = 0; i < 3; i++) expect(await store!.ensureSessionRow("spr-row", "agent:test", project)).toBe("session:spr_row_m");
+    const rows = await store!.queryFirst<{ id: unknown; project_id?: unknown }>(`SELECT id, project_id FROM session WHERE kc_session_id = 'spr-row' ORDER BY id`);
+    expect(rows.map((r) => [String(r.id), r.project_id ?? null])).toEqual([["session:spr_row_a", null], ["session:spr_row_m", project], ["session:spr_row_z", null]]);
+    // A conversation with no row is given one, once, as before.
+    const made = await store!.ensureSessionRow("spr-row-new", "agent:test", project);
+    expect(made).toMatch(/^session:/);
+    expect(await store!.ensureSessionRow("spr-row-new", "agent:test", project)).toBe(made);
+    expect((await store!.queryFirst(`SELECT id FROM session WHERE kc_session_id = 'spr-row-new'`)).length).toBe(1);
+  });
+});
+
+describe("the provenance repair takes the task of the conversation's most recent row that has one", () => {
+  itDb("against a database: a concept without an edge gets that task, and a placeholder only when no row of its conversation has a task", async () => {
+    await store!.queryExec(`CREATE task:spr_do_old SET description = 'the task of an earlier start', status = 'in_progress'`);
+    await store!.queryExec(`CREATE task:spr_do_new SET description = 'the task of the latest start that had one', status = 'in_progress'`);
+    // First in id order: a row without a task. Newest of all: another one
+    // without. Of the two that have a task, the earlier start comes first in
+    // id order, so a read that takes the first row with a task is wrong too.
+    await store!.queryExec(`CREATE session:spr_do_a SET agent_id = 'agent:test', kc_session_id = 'spr-do', started_at = time::now() - 3h`);
+    await store!.queryExec(`CREATE session:spr_do_c SET agent_id = 'agent:test', kc_session_id = 'spr-do', started_at = time::now() - 5m`);
+    await store!.queryExec(`CREATE session:spr_do_m SET agent_id = 'agent:test', kc_session_id = 'spr-do', started_at = time::now() - 2h`);
+    await store!.queryExec(`CREATE session:spr_do_z SET agent_id = 'agent:test', kc_session_id = 'spr-do', started_at = time::now() - 20m`);
+    expect(await store!.relate("session:spr_do_m", "session_task", "task:spr_do_old")).toBe(true);
+    expect(await store!.relate("session:spr_do_z", "session_task", "task:spr_do_new")).toBe(true);
+    await store!.queryExec(`CREATE concept:spr_do_concept SET content = 'a concept extraction wrote without an edge', source = 'daemon:spr-do'`);
+    // A conversation none of whose rows has a task.
+    await store!.queryExec(`CREATE session:spr_do_bare SET agent_id = 'agent:test', kc_session_id = 'spr-do-bare', started_at = time::now() - 1h`);
+    await store!.queryExec(`CREATE concept:spr_do_concept_bare SET content = 'a concept of a conversation without a task', source = 'daemon:spr-do-bare'`);
+
+    await recoverDaemonOrphans(store!);
+
+    const target = async (concept: string) =>
+      (await store!.queryFirst<{ out: unknown; description?: string }>(`SELECT out, out.description AS description FROM derived_from WHERE in = ${concept}`))
+        .map((r) => [String(r.out).split(":")[0], r.description]);
+    expect(await target("concept:spr_do_concept")).toEqual([["task", "the task of the latest start that had one"]]);
+    expect(await target("concept:spr_do_concept_bare")).toEqual([["task", "[pre-substrate import] session spr-do-bare"]]);
+    expect((await store!.queryFirst(`SELECT id FROM task WHERE description = '[pre-substrate import] session spr-do'`)).length).toBe(0);
   });
 });
