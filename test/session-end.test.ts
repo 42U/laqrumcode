@@ -95,6 +95,8 @@ describe("handleSessionEnd — triggerDrainCheck ordering (Wave 2 Fix #2)", () =
       // the causal_graduate / soul_* enqueues proceed and these ordering tests
       // see the queryExec calls they expect.
       hasPendingWorkOfType: vi.fn(async () => false),
+      // No extraction is waiting for this conversation: the end queues its own.
+      hasPendingWorkFor: vi.fn(async () => false),
     } as unknown as GlobalPluginState["store"];
 
     const state = {

@@ -2931,6 +2931,7 @@ describe("extraction queued for an unfinished session row keeps the row's projec
       isAvailable: () => true,
       queryFirst: vi.fn(async () => []), // no soul, no soul state
       hasPendingWorkOfType: vi.fn(async () => opts.pairQueued ?? true),
+      hasPendingWorkFor: vi.fn(async () => false), // no extraction waiting for the conversation
       getOrphanedSessions: vi.fn(async () => orphans),
       claimSessionForCleanup: vi.fn(async () => true),
       countTurnsForSession: vi.fn(async () => opts.turns ?? 5),
@@ -2993,17 +2994,23 @@ describe("extraction queued for an unfinished session row keeps the row's projec
   });
 
   it("the orphan query returns the row's project", async () => {
-    const { store: st, queryFirst } = fakeStore({ queryFirst: () => [{ id: "session:abc", started_at: "x", kc_session_id: "k", project_id: "project:abc" }] });
+    // Its last statement lists the rows; the ones before it find the rows to
+    // leave alone (test/session-cleanup-liveness.test.ts), here none.
+    const { store: st, queryFirst } = fakeStore({ queryFirst: (sql) => (sql.includes("project_id") ? [{ id: "session:abc", started_at: "x", kc_session_id: "k", project_id: "project:abc" }] : []) });
     const rows = await st.getOrphanedSessions(7);
     expect(rows[0].project_id).toBe("project:abc");
-    expect(flat(queryFirst.mock.calls[0][0])).toBe("SELECT id, started_at, kc_session_id, project_id FROM session WHERE cleanup_completed != true AND started_at < time::now() - 2m ORDER BY started_at DESC LIMIT $lim");
-    expect(queryFirst.mock.calls[0][1]).toEqual({ lim: 7 });
+    const last = queryFirst.mock.calls[queryFirst.mock.calls.length - 1];
+    expect(flat(last[0])).toMatch(/^SELECT id, started_at, kc_session_id, project_id FROM session WHERE /);
+    expect(flat(last[0])).toMatch(/ ORDER BY started_at DESC LIMIT \$lim$/);
+    expect(last[1]).toEqual({ lim: 7, skip: [] });
   });
 
   itDb("end to end against a database: the queued row has the project, and a row without one has none", async () => {
     const project = await liveSession("spr-orphan-seed", dir("spr-m-"));
-    await store!.queryExec(`CREATE session:spr_orphan_p SET agent_id = 'agent:test', kc_session_id = 'spr-orphan-with', project_id = $p, started_at = time::now() - 10m`, { p: project });
-    await store!.queryExec(`CREATE session:spr_orphan_n SET agent_id = 'agent:test', kc_session_id = 'spr-orphan-without', started_at = time::now() - 10m`);
+    // Not used for three hours: a row used more recently may be a running
+    // session's, and the cleanup leaves it alone.
+    await store!.queryExec(`CREATE session:spr_orphan_p SET agent_id = 'agent:test', kc_session_id = 'spr-orphan-with', project_id = $p, started_at = time::now() - 4h, last_active = time::now() - 3h`, { p: project });
+    await store!.queryExec(`CREATE session:spr_orphan_n SET agent_id = 'agent:test', kc_session_id = 'spr-orphan-without', started_at = time::now() - 4h, last_active = time::now() - 3h`);
     for (const sid of ["spr-orphan-with", "spr-orphan-without"]) {
       for (const role of ["user", "assistant", "user"]) await store!.queryExec(`CREATE turn SET session_id = $sid, role = $role, text = 'a turn of the conversation'`, { sid, role });
     }
@@ -3537,7 +3544,7 @@ describe("a recreated session is put back on its conversation's most recent row"
     const { store: st, queryFirst } = fakeStore({ queryFirst: (sql) => (sql.includes("FROM session") ? [{ id: "session:abc123" }] : []) });
     expect(await st.ensureSessionRow("conv-1", "agent:test")).toBe("session:abc123");
     expect(queryFirst.mock.calls.map((c) => [flat(c[0]), c[1]])).toEqual([
-      ["SELECT id, started_at FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1", { kc: "conv-1" }],
+      ["SELECT id, started_at, cleanup_completed, cleanup_by FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1", { kc: "conv-1" }],
     ]);
   });
 

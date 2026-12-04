@@ -20,6 +20,7 @@ import { countActionablePendingWork } from "../tools/pending-work.js";
 import { autoDrainHandlesQueue } from "../daemon/auto-drain.js";
 import { EXTRA_PARTS, awaitTurnPart, buildHookParts, claimPrimaryTurn, legacySessionNote, settleWakeupDelivery, turnKeyOf } from "../engine/hook-parts.js";
 import { ensureSessionProject } from "../engine/project-identity.js";
+import { reopenRowTakenByCleanup } from "../engine/deferred-cleanup.js";
 import { supervisorDegradedNotice } from "../engine/bootstrap.js";
 
 /** The UserPromptSubmit note for queued work, used only when auto-drain is off
@@ -217,7 +218,8 @@ async function computeUserPromptContext(
   // available). Without a row its turns are ingested but belong to no
   // session (session.turn_count stays at 0, graduation thresholds
   // undercount, the X-close orphan pattern persists). ensureSessionRow
-  // returns the conversation's most recently started row or creates one, so
+  // returns the conversation's most recently started row when that row is
+  // open (or was closed by another session's start), or creates one, so
   // SessionStart still owns the first row and this does nothing for a
   // session that has one. (This used to say Claude Code does not fire
   // SessionStart on `claude --resume`. It does, with source "resume".)
@@ -249,6 +251,10 @@ async function computeUserPromptContext(
   if (state.store.isAvailable() && session.surrealSessionId) {
     state.store.bumpSessionTurn(session.surrealSessionId)
       .catch(e => swallow("userPromptSubmit:bumpTurn", e));
+    // The cleanup of another session's start may have closed this row while
+    // this session was running. A prompt shows that it is: open the row
+    // again, so that this session's end does its own work.
+    void reopenRowTakenByCleanup(state.store, session.surrealSessionId, "userPromptSubmit");
   }
 
   // Claude Code sends the user's text in `prompt`. Earlier code read

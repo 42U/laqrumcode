@@ -268,12 +268,13 @@ describe("duplicate-row defense — end-to-end", () => {
     // win the claim and queue work.
     const kcSid = `orphan-race-${Date.now()}`;
 
-    // Create the orphan: a session row with cleanup_completed != true and
-    // started_at > 2m ago so getOrphanedSessions picks it up.
+    // Create the orphan: a session row with cleanup_completed != true,
+    // started more than 2m ago and not used for more than two hours, so
+    // getOrphanedSessions picks it up. (A row used more recently is the
+    // current row of a session that may be running, and is left alone.)
     const surrealId = await store!.createSession("test-agent", kcSid, "project:test");
-    // Back-date started_at by 5 minutes so it qualifies as an orphan.
     await store!.queryExec(
-      `UPDATE ${surrealId} SET started_at = time::now() - 5m`,
+      `UPDATE ${surrealId} SET started_at = time::now() - 5h, last_active = time::now() - 3h`,
     );
     // Seed a few turns so countTurnsForSession returns >= 2 (queues coalesced).
     for (let i = 0; i < 3; i++) {
@@ -320,8 +321,10 @@ describe("duplicate-row defense — end-to-end", () => {
     // queueing.
     const kcSid = `mixed-race-${Date.now()}`;
     const surrealId = await store!.createSession("test-agent", kcSid, "project:test");
+    // Not used for three hours, and no session named as running: nothing
+    // holds the cleanup back from the row, so the race is a real one.
     await store!.queryExec(
-      `UPDATE ${surrealId} SET started_at = time::now() - 5m`,
+      `UPDATE ${surrealId} SET started_at = time::now() - 5h, last_active = time::now() - 3h`,
     );
     for (let i = 0; i < 3; i++) {
       await store!.queryExec(
@@ -354,5 +357,12 @@ describe("duplicate-row defense — end-to-end", () => {
     const soulGen = await countPending(kcSid, "soul_generate");
     const soulEvolve = await countPending(kcSid, "soul_evolve");
     expect(soulGen + soulEvolve).toBe(1);
+    // Whoever claimed first, the row ends up held by the session's own end:
+    // it takes over a claim the cleanup made (0.9.4), and the cleanup cannot
+    // take a row the end has closed.
+    const row = await store!.queryFirst<{ cleanup_completed: boolean; cleanup_by?: string }>(
+      `SELECT cleanup_completed, cleanup_by FROM ${surrealId}`,
+    );
+    expect(row[0]).toMatchObject({ cleanup_completed: true, cleanup_by: "session_end" });
   });
 });

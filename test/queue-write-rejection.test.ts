@@ -12,6 +12,13 @@
  * of the install where this was found, every one naming that index). A process
  * with no handler for it, as the single-process server is, exits.
  *
+ * What that code makes of a refusal changed later in 0.9.4. A write the
+ * unique index refuses is one whose item is already waiting, so the claim on
+ * the session row is kept; when every write fails for another reason the
+ * claim is given back. Until then a refusal gave it back too, and a row whose
+ * conversation had an item waiting was claimed and released at every session
+ * start. Both outcomes are tested here, with the same timing.
+ *
  * Each of four single reversions (the helper attaching nothing, either
  * caller sending its writes unmarked, session end sending only its last
  * write unmarked) fails the test written for it, on the count these tests
@@ -37,6 +44,7 @@ vi.mock("../src/engine/handoff-file.js", () => ({
 }));
 
 import { runDeferredCleanup } from "../src/engine/deferred-cleanup.js";
+import { triggerDrainCheck } from "../src/daemon/auto-drain.js";
 import { settledLater } from "../src/engine/errors.js";
 import { hasSoul } from "../src/engine/soul.js";
 import { ensureSoulConsolidationQueued } from "../src/engine/soul-v2.js";
@@ -46,6 +54,8 @@ import { handleSessionEnd } from "../src/hook-handlers/session-end.js";
 
 const REFUSAL =
   "Database index `pw_session_worktype_status_unique` already contains 'kc-1|coalesced_extraction|NONE'";
+/** A write that fails, and not because its item is already there. */
+const FAILURE = "The query was not executed due to a failed transaction";
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -62,9 +72,10 @@ function watchUnhandled() {
  * whose "is one already pending" reads take ten: each refusal arrives while
  * the caller is still waiting for a read, as it does against a database.
  */
-function refusingStore() {
+function refusingStore(message = REFUSAL) {
   const writes: string[] = [];
   const released: string[] = [];
+  const cleared: string[] = [];
   const store = {
     isAvailable: () => true,
     isConnected: () => true,
@@ -72,15 +83,19 @@ function refusingStore() {
     countTurnsForSession: async () => 5,
     claimSessionForCleanup: async () => true,
     releaseSessionClaim: async (id: string) => { released.push(id); },
-    clearSessionClaim: async () => {},
+    clearSessionClaim: async (id: string) => { cleared.push(id); },
     queryFirst: async () => [],
     queryExec: (_sql: string, bindings: { data: { work_type: string } }) => {
       writes.push(bindings.data.work_type);
-      return new Promise<void>((_, reject) => setTimeout(() => reject(new Error(REFUSAL)), 1));
+      return new Promise<void>((_, reject) => setTimeout(() => reject(new Error(message)), 1));
     },
     hasPendingWorkOfType: () => new Promise<boolean>((r) => setTimeout(() => r(false), 10)),
+    // "Is an extraction waiting for this conversation": none was when it was
+    // asked, and the write is refused all the same, as it is when another
+    // writer's item lands in between.
+    hasPendingWorkFor: () => new Promise<boolean>((r) => setTimeout(() => r(false), 10)),
   };
-  return { store: store as unknown as SurrealStore, writes, released };
+  return { store: store as unknown as SurrealStore, writes, released, cleared };
 }
 
 describe("a queue write the database refuses", () => {
@@ -90,11 +105,29 @@ describe("a queue write the database refuses", () => {
       const s = refusingStore();
       const queued = await runDeferredCleanup(s.store);
       await wait(30);
-      // All three writes went out, the first two before a read.
+      // All three writes went out, the first two each followed by a read.
       expect(s.writes).toEqual(["coalesced_extraction", "causal_graduate", "soul_generate"]);
-      // The refusals were read: nothing counted as queued, the claim given back.
+      // The refusals were read: nothing counted as queued. Each says its item
+      // is already waiting, so the claim is kept and finished.
+      expect(queued).toBe(0);
+      expect(s.released).toEqual([]);
+      expect(s.cleared).toEqual(["session:orphan1"]);
+      expect(watch.seen).toEqual([]);
+    } finally {
+      watch.stop();
+    }
+  });
+
+  it("at session start, writes that fail for another reason are read the same way, and the claim is given back", async () => {
+    const watch = watchUnhandled();
+    try {
+      const s = refusingStore(FAILURE);
+      const queued = await runDeferredCleanup(s.store);
+      await wait(30);
+      expect(s.writes).toEqual(["coalesced_extraction", "causal_graduate", "soul_generate"]);
       expect(queued).toBe(0);
       expect(s.released).toEqual(["session:orphan1"]);
+      expect(s.cleared).toEqual([]);
       expect(watch.seen).toEqual([]);
     } finally {
       watch.stop();
@@ -117,13 +150,50 @@ describe("a queue write the database refuses", () => {
         removeSession,
       } as unknown as GlobalPluginState;
 
+      vi.mocked(triggerDrainCheck).mockClear();
       const out = await handleSessionEnd(state, { session_id: "sess-queue", hook_event_name: "SessionEnd" });
       await wait(30);
       expect(out).toEqual({});
       expect(s.writes).toEqual(["coalesced_extraction", "causal_graduate", "soul_generate"]);
-      // The refusals were read: every write failed, so the claim was given back.
-      expect(s.released).toEqual(["session:ending1"]);
+      // The refusals were read: each item is already waiting, so the claim is
+      // kept and the end goes on to the rest of its work.
+      expect(s.released).toEqual([]);
+      expect(s.cleared).toEqual(["session:ending1"]);
+      expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
       expect(removeSession).toHaveBeenCalledWith("sess-queue");
+      expect(watch.seen).toEqual([]);
+    } finally {
+      watch.stop();
+    }
+  });
+
+  it("at session end, writes that fail for another reason are read the same way, and the claim is given back", async () => {
+    const watch = watchUnhandled();
+    try {
+      const s = refusingStore(FAILURE);
+      const session = new SessionState("sess-fail", "sess-fail");
+      (session as unknown as { surrealSessionId: string }).surrealSessionId = "session:ending3";
+      (session as unknown as { userTurnCount: number }).userTurnCount = 3;
+      const removeSession = vi.fn();
+      const state = {
+        store: s.store,
+        config: { paths: { cacheDir: "/tmp/laqrumcode-test-cache" } },
+        workspaceDir: "/tmp",
+        getSession: (k: string) => (k === "sess-fail" ? session : undefined),
+        removeSession,
+      } as unknown as GlobalPluginState;
+
+      vi.mocked(triggerDrainCheck).mockClear();
+      const out = await handleSessionEnd(state, { session_id: "sess-fail", hook_event_name: "SessionEnd" });
+      await wait(30);
+      expect(out).toEqual({});
+      expect(s.writes).toEqual(["coalesced_extraction", "causal_graduate", "soul_generate"]);
+      // Nothing was queued and nothing is waiting: a later session start
+      // tries again, and this end stops here.
+      expect(s.released).toEqual(["session:ending3"]);
+      expect(s.cleared).toEqual([]);
+      expect(vi.mocked(triggerDrainCheck)).not.toHaveBeenCalled();
+      expect(removeSession).toHaveBeenCalledWith("sess-fail");
       expect(watch.seen).toEqual([]);
     } finally {
       watch.stop();
@@ -157,7 +227,8 @@ describe("a queue write the database refuses", () => {
       expect(out).toEqual({});
       expect(s.writes).toEqual(["coalesced_extraction", "causal_graduate", "soul_evolve"]);
       expect(vi.mocked(ensureSoulConsolidationQueued)).toHaveBeenCalledTimes(1);
-      expect(s.released).toEqual(["session:ending2"]);
+      expect(s.released).toEqual([]);
+      expect(s.cleared).toEqual(["session:ending2"]);
       expect(removeSession).toHaveBeenCalledWith("sess-soul");
       expect(watch.seen).toEqual([]);
     } finally {

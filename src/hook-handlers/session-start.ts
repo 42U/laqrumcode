@@ -116,6 +116,8 @@ async function computeSessionStartBriefing(
 ): Promise<string | undefined> {
   const sessionId = (payload.session_id as string) ?? "default";
   const session = state.getOrCreateSession(sessionId, sessionId);
+  // A hook of this session: it is running (state.runningSessionRowIds).
+  session.lastSeenMs = Date.now();
 
   log.info(`Session start: ${sessionId}`);
 
@@ -192,7 +194,9 @@ async function computeSessionStartBriefing(
 
       // Run deferred cleanup for orphaned sessions (warn per the severity
       // contract: cleanup failure is "unexpected but recoverable")
-      await runDeferredCleanup(store).catch(e => swallow.warn("sessionStart:deferredCleanup", e));
+      // The rows of the sessions that are running are named, and left alone.
+      const runningRows = typeof state.runningSessionRowIds === "function" ? state.runningSessionRowIds() : [];
+      await runDeferredCleanup(store, runningRows).catch(e => swallow.warn("sessionStart:deferredCleanup", e));
 
       // Check for unacknowledged graduation events from previous sessions
       try {

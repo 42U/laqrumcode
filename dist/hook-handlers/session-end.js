@@ -16,7 +16,7 @@ import { isIgnoredProject, loadPrivacyConfig, redactSecrets } from "../engine/re
 import { hasSoul, checkStageTransition } from "../engine/soul.js";
 import { ensureSoulConsolidationQueued } from "../engine/soul-v2.js";
 import { writeHandoffFileSync } from "../engine/handoff-file.js";
-import { settledLater, swallow } from "../engine/errors.js";
+import { isUniqueViolation, settledLater, swallow } from "../engine/errors.js";
 import { log } from "../engine/log.js";
 import { triggerDrainCheck } from "../daemon/auto-drain.js";
 import { DRAIN_MAX_DAILY_DEFAULT } from "../engine/work-queue.js";
@@ -41,7 +41,11 @@ export async function handleSessionEnd(state, payload) {
         log.info(`Session end: ${sessionId} (drain session — closing row, skipping queue + drain re-trigger)`);
         if (session.surrealSessionId) {
             try {
-                await store.claimSessionForCleanup(session.surrealSessionId);
+                await store.claimSessionForCleanup(session.surrealSessionId, "session_end");
+                // Nothing follows this claim, so it is finished: without its token,
+                // or a later session start would read it as stranded and queue an
+                // extraction of the extractor's own session.
+                await store.clearSessionClaim(session.surrealSessionId, "session_end");
             }
             catch (e) {
                 swallow.warn("sessionEnd:drainClaim", e);
@@ -57,9 +61,13 @@ export async function handleSessionEnd(state, payload) {
         state.removeSession(sessionId);
         return {};
     }
+    // A session's own end also holds a row that the cleanup of another
+    // session's start had closed while this session was still running
+    // (claimSessionForCleanup): that cleanup wrote no handoff file and started
+    // no drain, and what the session said afterwards has to be queued here.
     let won = false;
     try {
-        won = await store.claimSessionForCleanup(session.surrealSessionId);
+        won = await store.claimSessionForCleanup(session.surrealSessionId, "session_end");
     }
     catch (e) {
         swallow.warn("sessionEnd:claim", e);
@@ -69,9 +77,8 @@ export async function handleSessionEnd(state, payload) {
         return {};
     }
     if (!won) {
-        // A sibling (deferredCleanup, or a duplicate SessionEnd event) already
-        // claimed this session. They will queue the work and write the handoff
-        // file; we just drop our in-memory state.
+        // A duplicate SessionEnd event already claimed this session: it queues
+        // the work and writes the handoff file; we just drop our in-memory state.
         log.info(`Session end: ${sessionId} already claimed; skipping`);
         state.removeSession(sessionId);
         return {};
@@ -88,7 +95,14 @@ export async function handleSessionEnd(state, payload) {
         queueOps.push(settledLater(write));
     };
     // Coalesced extraction — combines extraction + handoff + reflection + skills
-    if (session.userTurnCount >= 2) {
+    //
+    // An extraction reads its conversation's turns when it is fetched, not when
+    // it is queued, so one already waiting (queued when an earlier row of this
+    // conversation was cleaned up) covers this session too: no second one is
+    // written, and the rest of the end's work goes on.
+    const wantsExtraction = session.userTurnCount >= 2;
+    const covered = wantsExtraction && await store.hasPendingWorkFor(session.sessionId, "coalesced_extraction");
+    if (wantsExtraction && !covered) {
         queue(store.queryExec(`CREATE pending_work CONTENT $data`, {
             data: {
                 work_type: "coalesced_extraction",
@@ -158,19 +172,21 @@ export async function handleSessionEnd(state, payload) {
         await ensureSoulConsolidationQueued(store).catch(e => swallow.warn("sessionEnd:soulConsolidate", e));
     }
     const results = await Promise.allSettled(queueOps);
-    const failures = results.filter(r => r.status === "rejected");
-    for (const f of failures) {
-        if (f.status === "rejected")
-            swallow.warn("sessionEnd:queue", f.reason);
-    }
-    // If every CREATE failed (e.g. all rejected by Agent 1's UNIQUE index
-    // because a sibling already queued them), our claim is unhelpful — release
-    // so the next boot's deferredCleanup can re-attempt. If at least one
-    // landed, treat the claim as honored: the survivors will run, and a
-    // partial repeat next boot would itself hit the same UNIQUE index.
-    if (failures.length === results.length && results.length > 0) {
-        await store.releaseSessionClaim(session.surrealSessionId).catch(e => swallow("sessionEnd:release", e));
-        log.info(`Session end: all ${results.length} CREATEs rejected for ${sessionId}; released claim`);
+    const failures = results.filter((r) => r.status === "rejected");
+    // A write the queue's unique index refuses is one whose item is already
+    // waiting (written between the check above and this write): covered, not
+    // failed, and no warning.
+    const failed = failures.filter(f => !isUniqueViolation(f.reason));
+    for (const f of failed)
+        swallow.warn("sessionEnd:queue", f.reason);
+    // If every CREATE failed for a reason of its own, our claim is unhelpful:
+    // release it so a later session start's cleanup can re-attempt. One that
+    // landed, or one refused as a duplicate, keeps the claim. (Until 0.9.4 a
+    // refusal counted as a failure, and the row was then claimed and released
+    // by the cleanup at every session start for as long as the item waited.)
+    if (failed.length === results.length && results.length > 0) {
+        await store.releaseSessionClaim(session.surrealSessionId, "session_end").catch(e => swallow("sessionEnd:release", e));
+        log.info(`Session end: all ${results.length} CREATEs failed for ${sessionId}; released claim`);
         state.removeSession(sessionId);
         return {};
     }
@@ -240,9 +256,9 @@ export async function handleSessionEnd(state, payload) {
     // path — a transient SurrealDB blip shouldn't leave the cleanup_claim_token
     // stranded on the row when one quick retry would clear it. swallow.warn
     // fires only after both attempts fail.
-    await store.clearSessionClaim(session.surrealSessionId).catch(async (e1) => {
+    await store.clearSessionClaim(session.surrealSessionId, "session_end").catch(async (e1) => {
         await new Promise(r => setTimeout(r, 1000));
-        await store.clearSessionClaim(session.surrealSessionId).catch(e2 => {
+        await store.clearSessionClaim(session.surrealSessionId, "session_end").catch(e2 => {
             // swallow.warn does String(err) for non-Error → "[object Object]".
             // Build a synthetic Error so both attempts surface in the warn line.
             const combined = new Error(`first=${e1 instanceof Error ? e1.message : String(e1)} | retry=${e2 instanceof Error ? e2.message : String(e2)}`);

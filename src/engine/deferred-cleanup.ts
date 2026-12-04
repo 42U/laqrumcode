@@ -8,6 +8,24 @@
  *
  * No LLM calls — all intelligence runs through Claude subagents via pending_work.
  *
+ * A session start runs this while other sessions are still running, and a row
+ * that is not marked cleaned up is not by that an orphan. Until 0.9.4 every
+ * such row older than two minutes was taken, the current row of each running
+ * session included; that session's own end then found its row claimed and
+ * queued nothing. Now:
+ *   - a row is left alone while its session shows signs of running
+ *     (GlobalPluginState.runningSessionRowIds, SurrealStore.getOrphanedSessions);
+ *   - one taken all the same is given back: its session's next prompt or Stop
+ *     opens it again (reopenRowTakenByCleanup below), and its own end takes
+ *     the claim over (SurrealStore.claimSessionForCleanup);
+ *   - a conversation that already has an extraction waiting gets no second
+ *     one, and the row's claim is kept. Until 0.9.4 the write was sent,
+ *     refused by the queue's unique index, and the claim given back, at every
+ *     session start for as long as the first one waited;
+ *   - a claim that was never finished (the daemon exited between the claim
+ *     and the queue writes) is taken again, by this cleanup, a quarter of an
+ *     hour later (SurrealStore.claimSessionForCleanup).
+ *
  * Concurrency: the atomic `claimSessionForCleanup(id)` UPDATE is the sole
  * arbiter for "who handles this orphan" — the prior per-process Symbol-keyed
  * Set was misleading (didn't survive daemon restart, and lost races against
@@ -16,8 +34,9 @@
 import type { SurrealStore } from "./surreal.js";
 import { hasSoul } from "./soul.js";
 import { ensureSoulConsolidationQueued } from "./soul-v2.js";
-import { settledLater, swallow } from "./errors.js";
+import { isUniqueViolation, settledLater, swallow } from "./errors.js";
 import { log } from "./log.js";
+import { SESSION_RUNNING_GRACE_MS } from "./state.js";
 
 const ORPHAN_LIMIT = 20;
 
@@ -28,8 +47,28 @@ export function orphanProject(value: unknown): string {
   return /^project:[a-zA-Z0-9_]+$/.test(id) ? id : "";
 }
 
+/**
+ * A session that is still running says so with every prompt and every Stop.
+ * If the cleanup of another session's start closed its row in the meantime,
+ * open the row again. Never throws; callers do not wait for it.
+ */
+export async function reopenRowTakenByCleanup(store: SurrealStore, rowId: string, where: string): Promise<void> {
+  try {
+    if (await store.reopenSessionTakenByCleanup(rowId)) {
+      log.info(`[deferred] ${where}: ${rowId} was closed by another session's start while its session was running; reopened`);
+    }
+  } catch (e) {
+    swallow(`${where}:reopenRow`, e);
+  }
+}
+
+/**
+ * @param runningRows current rows of the sessions the caller knows to be
+ *   running (GlobalPluginState.runningSessionRowIds); never taken.
+ */
 export async function runDeferredCleanup(
   store: SurrealStore,
+  runningRows: readonly string[] = [],
 ): Promise<number> {
   if (!store.isAvailable()) return 0;
 
@@ -40,7 +79,7 @@ export async function runDeferredCleanup(
 
   let orphans;
   try {
-    orphans = await store.getOrphanedSessions(ORPHAN_LIMIT);
+    orphans = await store.getOrphanedSessions(ORPHAN_LIMIT, runningRows, SESSION_RUNNING_GRACE_MS);
   } catch (e) {
     swallow.warn("deferredCleanup:fetch", e);
     return 0;
@@ -57,7 +96,7 @@ export async function runDeferredCleanup(
     const sessionIdStr = String(session.id);
     let won = false;
     try {
-      won = await store.claimSessionForCleanup(sessionIdStr);
+      won = await store.claimSessionForCleanup(sessionIdStr, "deferred");
     } catch (e) {
       swallow.warn("deferredCleanup:claim", e);
       continue;
@@ -89,7 +128,13 @@ export async function runDeferredCleanup(
 
       // Coalesced extraction — mirrors SessionEnd's coalesced approach.
       // If we don't have a kc_session_id (older row), skip to unconditional pair.
-      if (kcSid && turnCount >= 2) {
+      //
+      // An extraction reads its conversation's turns when it is fetched, not
+      // when it is queued, so one already waiting covers this row too: no
+      // second one is written, and the claim is kept.
+      const wantsExtraction = !!kcSid && turnCount >= 2;
+      const covered = wantsExtraction && await store.hasPendingWorkFor(kcSid, "coalesced_extraction");
+      if (wantsExtraction && !covered) {
         queue({
           work_type: "coalesced_extraction",
           session_id: kcSid,
@@ -126,27 +171,28 @@ export async function runDeferredCleanup(
       // work_type+session_id) so we can roll back the claim and let next boot
       // retry. Promise.allSettled would silently swallow them.
       const results = await Promise.allSettled(ops);
-      const failures = results.filter(r => r.status === "rejected");
-      if (failures.length > 0) {
-        for (const f of failures) {
-          if (f.status === "rejected") swallow.warn("deferred:queue", f.reason);
-        }
-        // Partial-success is acceptable here only if at least one row landed;
-        // total failure (e.g. all dupes because a sibling already queued them)
-        // means we wrongly hold the claim. Roll it back so the next boot's
-        // SessionStart pass can re-attempt — but only if EVERY CREATE failed.
-        // If some landed, treat the claim as honored: the survivors will run.
-        if (failures.length === results.length) {
-          await store.releaseSessionClaim(sessionIdStr).catch(e => swallow("deferred:release", e));
-          log.info(`[deferred] all ${ops.length} CREATEs rejected for ${sessionIdStr}; released claim`);
-          continue;
-        }
+      const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      // A write the queue's unique index refuses is one whose item is already
+      // waiting (it was written between the check above and this write):
+      // that is covered, not failed, and is no warning.
+      const failed = failures.filter(f => !isUniqueViolation(f.reason));
+      for (const f of failed) swallow.warn("deferred:queue", f.reason);
+      // Every write failed for a reason of its own: the claim is wrongly
+      // held, so give it back and let a later session start try again. One
+      // that landed, or one refused as a duplicate, keeps it. (Until 0.9.4 a
+      // refusal counted as a failure: a row whose conversation had an item
+      // waiting was claimed and released at every session start.)
+      if (results.length > 0 && failed.length === results.length) {
+        await store.releaseSessionClaim(sessionIdStr, "deferred").catch(e => swallow("deferred:release", e));
+        log.info(`[deferred] all ${ops.length} CREATEs failed for ${sessionIdStr}; released claim`);
+        continue;
       }
 
       // Claim already set cleanup_completed = true + ended_at; no separate
       // markSessionEnded call needed (it would just be a redundant UPDATE).
-      log.info(`[deferred] queued ${ops.length - failures.length}/${ops.length} items for orphan ${sessionIdStr} (turns=${turnCount})`);
-      queued += ops.length - failures.length;
+      const landed = results.length - failures.length;
+      log.info(`[deferred] queued ${landed}/${ops.length} items for orphan ${sessionIdStr} (turns=${turnCount}${covered ? ", an extraction is already waiting" : ""})`);
+      queued += landed;
       // Clear the cleanup_claim_token now that the work is queued. The token
       // is only useful between claim and completion; leaving it on the row
       // makes every successful cleanup add a UUID-sized field that never gets
@@ -159,9 +205,9 @@ export async function runDeferredCleanup(
       // bug) but a transient SurrealDB hiccup shouldn't leak the token
       // permanently. One quick retry catches most network/lock blips;
       // swallow.warn only after both attempts fail.
-      await store.clearSessionClaim(sessionIdStr).catch(async (e1) => {
+      await store.clearSessionClaim(sessionIdStr, "deferred").catch(async (e1) => {
         await new Promise(r => setTimeout(r, 1000));
-        await store.clearSessionClaim(sessionIdStr).catch(e2 => {
+        await store.clearSessionClaim(sessionIdStr, "deferred").catch(e2 => {
           // swallow.warn does String(err) for non-Error → "[object Object]".
           // Build a synthetic Error so both attempts surface in the warn line.
           const combined = new Error(
@@ -173,7 +219,7 @@ export async function runDeferredCleanup(
     } catch (e) {
       swallow.warn("deferredCleanup:session", e);
       // Unexpected error post-claim — release so we retry next boot.
-      await store.releaseSessionClaim(sessionIdStr).catch(rel => swallow("deferred:release", rel));
+      await store.releaseSessionClaim(sessionIdStr, "deferred").catch(rel => swallow("deferred:release", rel));
     }
   }
 

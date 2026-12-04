@@ -16,6 +16,7 @@ import { readLatestAssistantText, readTurnTokenUsage } from "../engine/transcrip
 import { rollupDailyMetrics, pruneRawMetrics } from "../engine/observability.js";
 import { todayUtc } from "../daemon/auto-drain.js";
 import { restoreSessionCwd } from "../engine/project-identity.js";
+import { reopenRowTakenByCleanup } from "../engine/deferred-cleanup.js";
 
 // K49: the day the daily rollup is CURRENTLY in flight for. Guards against the
 // concurrent double-fire — many Stop hooks can land in the window between the
@@ -136,6 +137,10 @@ export async function handleStop(
     const tokensOut = Math.max(0, session._pendingOutputTokens - session._turnTokensOutStart);
     store.addSessionTokens(session.surrealSessionId, tokensIn, tokensOut)
       .catch(e => swallow("stop:sessionTokens", e));
+    // As at a prompt: a row the cleanup of another session's start closed
+    // while this session was running is opened again. Not tied to the token
+    // counts, which are often zero.
+    void reopenRowTakenByCleanup(store, session.surrealSessionId, "stop");
   }
 
   // Daily rollup trigger — turn-driven (no setInterval drift). On the

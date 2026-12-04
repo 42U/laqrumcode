@@ -514,6 +514,11 @@ export function patchOrderByFields(sql) {
     const insertAt = lead + selIdx[1];
     return `${sql.slice(0, insertAt)}, ${missing.join(", ")}${sql.slice(insertAt)}`;
 }
+/** A claim still carries its token this long after it was made: whoever made
+ *  it never finished (the daemon exited between the claim and the queue
+ *  writes, which take seconds). The row is then taken again. SurrealQL
+ *  duration; only claims made by 0.9.4 or later are read this way. */
+const STRANDED_CLAIM_AFTER = "15m";
 /**
  * SurrealDB store — wraps all database operations for the LaqrumCode plugin.
  * Replaces the module-level singleton pattern from standalone LaqrumCode.
@@ -1639,18 +1644,27 @@ export class SurrealStore {
         // can have several. The one started most recently is the row its current
         // run is on, and the row a session recreated after the daemon lost its
         // state is put back on. (Until 0.9.4 this took whichever row came back
-        // first.) When this run's SessionStart wrote no row, the most recent one
-        // is an earlier run's, cleaned up or not: the session goes on it all the
-        // same, as a live session stays on its row after another session's start
-        // has cleaned that row up.
-        const existing = await this.queryFirst(`SELECT id, started_at FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1`, { kc: kcSessionId });
+        // first.)
+        //
+        // Unless that row is closed. A row the cleanup of another session's
+        // start closed is opened again and used: the session was running all
+        // along. A row closed by a session's own end is an earlier run's, whose
+        // SessionStart for this run wrote no row: this run gets a new one, as
+        // that SessionStart would have given it. So does a row closed before
+        // 0.9.4, which does not say who closed it. A session put on a closed row
+        // could not claim it at its own end, and would queue nothing.
+        const existing = await this.queryFirst(`SELECT id, started_at, cleanup_completed, cleanup_by FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1`, { kc: kcSessionId });
         if (existing[0]?.id) {
             const id = String(existing[0].id);
             assertRecordId(id);
-            if (projectId) {
-                await this.queryExec(`UPDATE ${id} SET project_id = IF project_id IS NONE THEN $pid ELSE project_id END`, { pid: projectId }).catch(() => { });
+            const open = existing[0].cleanup_completed !== true
+                || (existing[0].cleanup_by === "deferred" && await this.reopenSessionTakenByCleanup(id).catch(() => false));
+            if (open) {
+                if (projectId) {
+                    await this.queryExec(`UPDATE ${id} SET project_id = IF project_id IS NONE THEN $pid ELSE project_id END`, { pid: projectId }).catch(() => { });
+                }
+                return id;
             }
-            return id;
         }
         return this.createSession(agentId, kcSessionId, projectId);
     }
@@ -1692,6 +1706,18 @@ export class SurrealStore {
      * was matched and updated), false when another worker already claimed it
      * (or the record does not exist).
      *
+     * `by` says who is claiming, and is kept on the row as cleanup_by: the
+     * session's own end ("session_end") or the cleanup that another session's
+     * start runs ("deferred"). The one claim that succeeds on a row already
+     * closed is a session's own end on a row the cleanup closed: that cleanup
+     * can only guess that a session is over, the session's end knows it, and
+     * its work (the handoff file, the drain) is done by nobody else.
+     *
+     * And a stranded claim: one that still carries its token
+     * STRANDED_CLAIM_AFTER after it was made. Whoever finishes its work clears
+     * the token (clearSessionClaim), so that one never did, and what the
+     * session said would be queued by nobody.
+     *
      * Callers MUST roll back via releaseSessionClaim() if the follow-up work
      * (e.g. CREATEing pending_work rows) fails, otherwise the session will
      * never be retried by deferred cleanup. On successful cleanup completion,
@@ -1709,7 +1735,7 @@ export class SurrealStore {
      * (Agent F3 owns the schema patch), but SCHEMALESS accepts the field
      * without a definition, so the runtime path can land ahead of schema.
      */
-    async claimSessionForCleanup(sessionId) {
+    async claimSessionForCleanup(sessionId, by) {
         assertRecordId(sessionId);
         const myToken = randomUUID();
         // Single conditional UPDATE that's idempotent on retry. The WHERE clause
@@ -1724,27 +1750,38 @@ export class SurrealStore {
         //    cleanup_claim_token == myToken (and cleanup_completed == true).
         // Either way the caller should treat us as the winner.
         //
+        // Two more branches (0.9.4) hold a row that someone else closed: the
+        // session's own end over the cleanup's claim, and anyone over a claim
+        // that was never finished. The comment above the method says why.
+        //
         // myToken is parameter-bound (not interpolated) so the SurrealQL parser
         // doesn't have to handle the UUID's hyphens. The session record id is
         // assertRecordId-validated above, so direct interpolation is safe.
         const sql = `UPDATE ${sessionId}
        SET cleanup_completed = true, ended_at = time::now(),
-           cleanup_claim_token = $myToken
+           cleanup_claim_token = $myToken, cleanup_by = $by
        WHERE cleanup_completed != true OR cleanup_claim_token = $myToken
+          OR ($by = "session_end" AND cleanup_by = "deferred")
+          OR (cleanup_by IS NOT NONE AND cleanup_claim_token IS NOT NONE
+              AND ended_at < time::now() - ${STRANDED_CLAIM_AFTER})
        RETURN BEFORE`;
-        const rows = await this.queryFirst(sql, { myToken });
+        const rows = await this.queryFirst(sql, { myToken, by });
         if (rows.length === 0) {
-            // No row matched the predicate — either record missing, or someone
-            // else's token is on the row already. Loser path.
+            // No row matched the predicate: the record is missing, or the row is
+            // closed and no branch lets this caller have it. Loser path.
             return false;
         }
         const before = rows[0];
         // Either we just won (cleanup_completed != true in BEFORE) or we already
         // won on a prior attempt (token matches ours). Both are winner paths.
         if (before.cleanup_completed === true && before.cleanup_claim_token !== myToken) {
-            // Defensive: predicate should preclude this, but if a future schema
-            // change rewrites cleanup_completed semantics, fall back to false.
-            return false;
+            // A row that was already closed, and not by an earlier attempt of this
+            // call: held by a session's own end taking over the cleanup's claim,
+            // or as a stranded claim (a claimant and a token; its age was judged
+            // by the statement, on the database's clock). Anything else the
+            // predicate precludes; false if it ever shows.
+            return (by === "session_end" && before.cleanup_by === "deferred")
+                || (!!before.cleanup_by && !!before.cleanup_claim_token);
         }
         return true;
     }
@@ -1753,27 +1790,108 @@ export class SurrealStore {
      * Resets cleanup_completed = false and clears ended_at so deferredCleanup
      * picks the session up again on next boot. Also clears the claim token so
      * a fresh claim attempt starts from a clean slate.
+     *
+     * Only the claim `by` made is given back: when the session's own end has
+     * taken the cleanup's claim over in the meantime, the cleanup's release
+     * changes nothing.
      */
-    async releaseSessionClaim(sessionId) {
+    async releaseSessionClaim(sessionId, by) {
         assertRecordId(sessionId);
         await this.queryExec(`UPDATE ${sessionId} SET cleanup_completed = false, ended_at = NONE,
-       cleanup_claim_token = NONE`);
+       cleanup_claim_token = NONE, cleanup_by = NONE
+       WHERE cleanup_by = $by`, { by });
+    }
+    /**
+     * Open again a row that the cleanup of another session's start closed
+     * while this row's session was still running. Called at that session's
+     * prompts and Stops. True when the row was reopened.
+     *
+     * Only a row the cleanup closed (never one the session's own end closed,
+     * so a write that arrives after the end changes nothing), and only the
+     * newest row of its conversation: a row the conversation has left behind
+     * (it compacted or was resumed) was rightly closed. The row's own values
+     * are read first because a subquery in an UPDATE's WHERE does not see the
+     * row being updated ($parent and $this are empty there, SurrealDB 3.1.4).
+     */
+    async reopenSessionTakenByCleanup(sessionId) {
+        assertRecordId(sessionId);
+        // Asked at every prompt and Stop, and nearly always there is nothing to
+        // reopen: one read by id says so (0.2 ms, where the statement below took
+        // 6 on 3,000 rows). The statement checks again for itself.
+        const state = await this.queryFirst(`SELECT cleanup_by FROM ${sessionId}`);
+        if (state[0]?.cleanup_by !== "deferred")
+            return false;
+        const rows = await this.queryFirst(`LET $me = (SELECT kc_session_id, started_at FROM ${sessionId})[0];
+       LET $newer = (SELECT VALUE id FROM session
+         WHERE kc_session_id = $me.kc_session_id AND started_at > $me.started_at LIMIT 1);
+       UPDATE ${sessionId}
+         SET cleanup_completed = false, ended_at = NONE, cleanup_claim_token = NONE,
+             cleanup_by = NONE, reopen_count += 1
+         WHERE cleanup_by = "deferred" AND $me.kc_session_id IS NOT NONE AND array::len($newer) = 0
+         RETURN AFTER`);
+        return rows.length > 0;
     }
     /**
      * Clear the cleanup_claim_token after successful cleanup completion. Leaves
      * cleanup_completed = true so the session stays "done"; only the token is
      * reset so it does not accumulate across re-runs on the same record. Safe
      * to call multiple times (idempotent on the NONE write).
+     *
+     * A claim without its token is a finished one; a token left on is read,
+     * STRANDED_CLAIM_AFTER later, as a claim nobody finished. So only the
+     * claim `by` made is cleared: the cleanup that finishes after the
+     * session's own end took its claim over leaves that end's token alone.
      */
-    async clearSessionClaim(sessionId) {
+    async clearSessionClaim(sessionId, by) {
         assertRecordId(sessionId);
-        await this.queryExec(`UPDATE ${sessionId} SET cleanup_claim_token = NONE`);
+        await this.queryExec(`UPDATE ${sessionId} SET cleanup_claim_token = NONE WHERE cleanup_by = $by`, { by });
     }
-    async getOrphanedSessions(limit = 20) {
+    /**
+     * The session rows the cleanup of a session start may take: not marked
+     * cleaned up, or marked by a claim that was never finished (a stranded
+     * claim, see claimSessionForCleanup); started more than two minutes ago;
+     * and not the current row of a session that shows signs of running. Two
+     * things say that it does:
+     *
+     *  - `running`: row ids the caller knows to be current rows of running
+     *    sessions (GlobalPluginState.runningSessionRowIds);
+     *  - the row itself: it was used within `recentMs` and is the newest row
+     *    of its conversation. This is all that is known after a daemon restart,
+     *    and all the in-process server knows of other processes' sessions.
+     *
+     * A row its conversation has left behind (a newer row exists: it compacted
+     * or was resumed) is not held back however recently it was used, and
+     * neither is a row with no conversation id.
+     *
+     * Three plain statements. As one statement, with the newest-row test as a
+     * subquery per row, it read the whole table and took 105 ms on 3,000 rows
+     * where these take 15 (SurrealDB 3.1.4).
+     */
+    async getOrphanedSessions(limit = 20, running = [], recentMs = 2 * 60 * 60_000) {
+        const skip = new Set(running);
+        const recent = await this.queryFirst(`SELECT <string>id AS id, kc_session_id FROM session
+       WHERE last_active >= time::now() - duration::from_millis($recentMs)
+         AND kc_session_id IS NOT NONE`, { recentMs: Math.max(0, Math.floor(recentMs)) });
+        if (recent.length > 0) {
+            // The database orders the rows, so that two started within the same
+            // millisecond are told apart as it tells them apart.
+            const ordered = await this.queryFirst(`SELECT <string>id AS id, kc_session_id, started_at FROM session
+         WHERE kc_session_id IN $convs ORDER BY started_at DESC`, { convs: [...new Set(recent.map(r => r.kc_session_id))] });
+            const newest = new Map();
+            for (const r of ordered)
+                if (!newest.has(r.kc_session_id))
+                    newest.set(r.kc_session_id, r.id);
+            for (const r of recent)
+                if (newest.get(r.kc_session_id) === r.id)
+                    skip.add(r.id);
+        }
         return this.queryFirst(`SELECT id, started_at, kc_session_id, project_id FROM session
-       WHERE cleanup_completed != true
+       WHERE (cleanup_completed != true
+              OR (cleanup_by IS NOT NONE AND cleanup_claim_token IS NOT NONE
+                  AND ended_at < time::now() - ${STRANDED_CLAIM_AFTER}))
          AND started_at < time::now() - 2m
-       ORDER BY started_at DESC LIMIT $lim`, { lim: limit });
+         AND <string>id NOT IN $skip
+       ORDER BY started_at DESC LIMIT $lim`, { lim: limit, skip: [...skip] });
     }
     async countTurnsForSession(kcSessionId) {
         if (!kcSessionId)
@@ -3173,6 +3291,30 @@ export class SurrealStore {
         try {
             const rows = await this.queryFirst(`SELECT count() AS n FROM pending_work
            WHERE work_type = $wt AND status = "pending" AND (active = true OR active IS NONE) GROUP ALL`, { wt: workType });
+            return (rows[0]?.n ?? 0) > 0;
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
+     * True when an item of this type is waiting for this conversation.
+     *
+     * An extraction reads its conversation's turns when it is fetched, not when
+     * it is queued, so one that is waiting covers whatever the conversation has
+     * said by then: session end and the cleanup of a session start write no
+     * second one. By status, as above, and not by the queue's unique key: a
+     * new item's key ends in "NONE" until the item is next written, so the
+     * index refuses a second item only for as long as the first was never
+     * touched. "pending" only: an item being processed has read its turns.
+     */
+    async hasPendingWorkFor(conversationId, workType) {
+        if (!conversationId)
+            return false;
+        try {
+            const rows = await this.queryFirst(`SELECT count() AS n FROM pending_work
+           WHERE session_id = $sid AND work_type = $wt AND status = "pending"
+             AND (active = true OR active IS NONE) GROUP ALL`, { sid: conversationId, wt: workType });
             return (rows[0]?.n ?? 0) > 0;
         }
         catch {

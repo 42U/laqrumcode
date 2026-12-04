@@ -1,4 +1,8 @@
 import { makeCooldownState } from "./observability.js";
+/** How long after it was last heard from a session still counts as running
+ *  for the cleanup that a session start runs (deferred-cleanup.ts): that
+ *  long its current row is left alone. The stale-session reaper's span. */
+export const SESSION_RUNNING_GRACE_MS = 2 * 60 * 60_000;
 // --- Per-session mutable state ---
 const DEFAULT_TOOL_LIMIT = 10;
 /** Per-session mutable state: turn counters, daemon refs, 5-pillar IDs, and adaptive config. */
@@ -17,6 +21,12 @@ export class SessionState {
     toolCallsSinceLastText = 0;
     softInterrupted = false;
     turnStartMs = Date.now();
+    /** When a hook of this session last arrived (GlobalPluginState.getSession
+     *  sets it, and the session-start hook). Unlike turnStartMs it moves during
+     *  a turn, with every tool call's hooks. A tool call itself does not set
+     *  it: that arrives under the id its client had when the client started,
+     *  which a /clear or a resume in the same client leaves behind. */
+    lastSeenMs = Date.now();
     userTurnCount = 0;
     /** Monotonic count of UserPromptSubmit events handled for this session.
      *  Unlike userTurnCount (bumped asynchronously after the turn row lands) this
@@ -302,8 +312,29 @@ export class GlobalPluginState {
             // embeddings.ts's L1 cache.
             this.sessions.delete(sessionKey);
             this.sessions.set(sessionKey, session);
+            session.lastSeenMs = Date.now();
         }
         return session;
+    }
+    /**
+     * The current session row of each session that is running, as far as this
+     * process can tell: a hook of it arrived within SESSION_RUNNING_GRACE_MS.
+     * The cleanup that a session start runs leaves these rows alone.
+     *
+     * Empty after a daemon restart, and a session is not known here again
+     * before its next prompt; the store's own test (getOrphanedSessions) covers
+     * that time. In the in-process server only this process's session can be
+     * listed. A session left open and silent for longer is not listed: its row
+     * is cleaned up, and its next prompt opens the row again.
+     */
+    runningSessionRowIds(now = Date.now()) {
+        const rows = [];
+        for (const session of this.sessions.values()) {
+            if (session.surrealSessionId && now - session.lastSeenMs <= SESSION_RUNNING_GRACE_MS) {
+                rows.push(session.surrealSessionId);
+            }
+        }
+        return rows;
     }
     /**
      * Register a callback to run when a session is removed (via SessionEnd

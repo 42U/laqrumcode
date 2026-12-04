@@ -207,6 +207,13 @@ DEFINE FIELD IF NOT EXISTS cleanup_completed ON session TYPE bool DEFAULT false;
 -- explicitly (not relying on SCHEMALESS) so INFO FOR TABLE session shows it
 -- and introspect/audit queries can rely on a typed column.
 DEFINE FIELD IF NOT EXISTS cleanup_claim_token ON session TYPE option<string>;
+-- 0.9.4: who closed the row. "session_end" is the session's own end,
+-- "deferred" the cleanup that another session's start runs. A row that
+-- cleanup closed while its session was still running is opened again by that
+-- session's next prompt or Stop (reopen_count counts those), and the
+-- session's own end takes the claim over. Absent on rows closed before 0.9.4.
+DEFINE FIELD IF NOT EXISTS cleanup_by ON session TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS reopen_count ON session TYPE option<int>;
 
 -- Long-term memory (episodic → consolidated)
 DEFINE TABLE IF NOT EXISTS memory SCHEMALESS;

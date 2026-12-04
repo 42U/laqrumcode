@@ -1,0 +1,1070 @@
+/**
+ * A session start cleans up after sessions that are over, and leaves the
+ * sessions that are running alone.
+ *
+ * Every session start runs runDeferredCleanup, which queues the extraction of
+ * session rows that never ended cleanly. Until 0.9.4 it took every row not
+ * marked cleaned up that had been started more than two minutes before, and
+ * the current row of a running session is such a row. That session's own end
+ * then found its row claimed, logged "already claimed" and did none of its
+ * work: no extraction queued for what it had said since, no handoff file, no
+ * drain. On the install where this was found 209 of 2,860 session rows had
+ * been used after they were closed.
+ *
+ * The same code had a second fault. A row whose conversation already had an
+ * extraction waiting was claimed, its write refused by the queue's unique
+ * index, and the claim given back, at every session start for as long as the
+ * item waited (1,035 warnings in that install's log). The 20 rows a start
+ * looks at were all such rows, so an older row was never reached.
+ *
+ * What is tested here:
+ *   - which sessions count as running in memory, and what the store asks the
+ *     database (the statements, word for word);
+ *   - a running session's row is left alone, by its name or, after a daemon
+ *     restart, by what the row itself says;
+ *   - a row taken all the same is given back: the next prompt or Stop opens
+ *     it again, and the session's own end takes the claim over;
+ *   - a conversation with an extraction waiting gets no second one, and its
+ *     rows are closed for good;
+ *   - a claim nobody finished is taken again;
+ *   - a session is not put on a row its own earlier end closed;
+ *   - rows from before the upgrade.
+ *
+ * The database tests need a SurrealDB (SURREAL_URL) and skip without one.
+ */
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Never a real drain, never a real handoff file: both are only counted.
+vi.mock("../src/daemon/auto-drain.js", async (original) => ({
+  ...(await original<typeof import("../src/daemon/auto-drain.js")>()),
+  triggerDrainCheck: vi.fn(),
+}));
+vi.mock("../src/engine/handoff-file.js", async (original) => ({
+  ...(await original<typeof import("../src/engine/handoff-file.js")>()),
+  writeHandoffFileSync: vi.fn(),
+}));
+// Not under test: maintenance would start timers against a stand-in store.
+vi.mock("../src/engine/maintenance.js", () => ({ runBootstrapMaintenance: vi.fn() }));
+
+import { SurrealStore } from "../src/engine/surreal.js";
+import { GlobalPluginState, SessionState, SESSION_RUNNING_GRACE_MS } from "../src/engine/state.js";
+import { runDeferredCleanup, reopenRowTakenByCleanup } from "../src/engine/deferred-cleanup.js";
+import { handleSessionEnd } from "../src/hook-handlers/session-end.js";
+import { triggerDrainCheck } from "../src/daemon/auto-drain.js";
+import { writeHandoffFileSync } from "../src/engine/handoff-file.js";
+import { swallow } from "../src/engine/errors.js";
+import type { EmbeddingService } from "../src/engine/embeddings.js";
+import type { MemoryConfig } from "../src/engine/config.js";
+
+process.env.LAQRUMCODE_AUTO_DRAIN = "0";
+
+const SURREAL_URL = process.env.SURREAL_URL ?? "ws://127.0.0.1:8000/rpc";
+const SURREAL_USER = process.env.SURREAL_USER ?? "root";
+const SURREAL_PASS = process.env.SURREAL_PASS ?? "root";
+const TEST_NS = `kctest_cleanup_live_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+const SCHEMA = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "src", "engine", "schema.surql");
+
+const TWO_HOURS = 2 * 60 * 60_000;
+const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const flat = (sql: unknown) => String(sql).replace(/\s+/g, " ").trim();
+const uniq = () => Math.random().toString(36).slice(2, 10);
+
+let cache = "";
+beforeAll(() => { cache = mkdtempSync(join(tmpdir(), "cleanup-live-")); });
+afterAll(() => { rmSync(cache, { recursive: true, force: true }); });
+
+// ═════════════════════════════════════════════════════════════════════════
+// In memory: which sessions count as running
+// ═════════════════════════════════════════════════════════════════════════
+
+function plainState(): GlobalPluginState {
+  const config = { thresholds: { midSessionCleanupThreshold: 25_000 }, paths: { cacheDir: "/tmp" } } as unknown as MemoryConfig;
+  return new GlobalPluginState(config, { isAvailable: () => false } as never, { isAvailable: () => false } as never);
+}
+
+describe("which sessions count as running (GlobalPluginState.runningSessionRowIds)", () => {
+  it("the grace is two hours, the stale-session reaper's span", () => {
+    expect(SESSION_RUNNING_GRACE_MS).toBe(TWO_HOURS);
+  });
+
+  it("a session is listed by its current row; one that has no row yet is not", () => {
+    const state = plainState();
+    const a = state.getOrCreateSession("a", "a");
+    a.surrealSessionId = "session:a1";
+    state.getOrCreateSession("b", "b");
+    expect(state.runningSessionRowIds()).toEqual(["session:a1"]);
+    // The row it has left behind (it compacted) is no longer named.
+    a.surrealSessionId = "session:a2";
+    expect(state.runningSessionRowIds()).toEqual(["session:a2"]);
+    state.removeSession("a");
+    expect(state.runningSessionRowIds()).toEqual([]);
+  });
+
+  it("silent for longer than the grace it is not listed, and any hook of it lists it again", () => {
+    const state = plainState();
+    const a = state.getOrCreateSession("a", "a");
+    a.surrealSessionId = "session:a1";
+    const now = Date.now();
+    a.lastSeenMs = now - TWO_HOURS;
+    expect(state.runningSessionRowIds(now)).toEqual(["session:a1"]);
+    a.lastSeenMs = now - TWO_HOURS - 1;
+    expect(state.runningSessionRowIds(now)).toEqual([]);
+    // Every hook but the first looks its session up with getSession.
+    expect(state.getSession("a")).toBe(a);
+    expect(a.lastSeenMs).toBeGreaterThanOrEqual(now);
+    expect(state.runningSessionRowIds()).toEqual(["session:a1"]);
+  });
+
+  it("it is the last hook that counts, not the start of the turn: a session in a long turn stays listed", () => {
+    const state = plainState();
+    const a = state.getOrCreateSession("a", "a");
+    a.surrealSessionId = "session:a1";
+    a.turnStartMs = Date.now() - 5 * TWO_HOURS;
+    state.getSession("a");
+    expect(state.runningSessionRowIds()).toEqual(["session:a1"]);
+  });
+
+  it("a tool call does not count: it arrives under the id its client started with, which may be a session that is over", () => {
+    const state = plainState();
+    const a = state.getOrCreateSession("a", "a");
+    a.surrealSessionId = "session:a1";
+    a.lastSeenMs = 0;
+    // The tool wrapper finds or creates its session this way.
+    expect(state.getOrCreateSession("a", "a")).toBe(a);
+    expect(a.lastSeenMs).toBe(0);
+    expect(state.runningSessionRowIds()).toEqual([]);
+    // A session it creates is new, and has no row to name.
+    const b = state.getOrCreateSession("b", "b");
+    expect(Date.now() - b.lastSeenMs).toBeLessThan(5_000);
+    expect(state.runningSessionRowIds()).toEqual([]);
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════
+// The store: what it asks the database
+// ═════════════════════════════════════════════════════════════════════════
+
+/** A real store that is never connected: its statements go to `answer`. */
+function offlineStore(answer: (sql: string, b?: Record<string, unknown>) => unknown[] | Promise<unknown[]> = () => []) {
+  const real = new SurrealStore({ url: "ws://127.0.0.1:0/rpc", ns: "t", db: "t", user: "u", pass: "p" } as never, { skipSupervisorRegister: true });
+  const queryFirst = vi.fn(async (sql: string, b?: Record<string, unknown>) => answer(flat(sql), b));
+  const queryExec = vi.fn(async (_sql: string, _b?: Record<string, unknown>) => undefined);
+  const s = real as unknown as Record<string, unknown>;
+  s.queryFirst = queryFirst;
+  s.queryExec = queryExec;
+  s.isAvailable = () => true;
+  return { store: real, queryFirst, queryExec, sent: () => queryFirst.mock.calls.map((c) => [flat(c[0]), c[1]]) };
+}
+
+const RECENT = "SELECT <string>id AS id, kc_session_id FROM session WHERE last_active >= time::now() - duration::from_millis($recentMs) AND kc_session_id IS NOT NONE";
+const NEWEST = "SELECT <string>id AS id, kc_session_id, started_at FROM session WHERE kc_session_id IN $convs ORDER BY started_at DESC";
+const ORPHANS = "SELECT id, started_at, kc_session_id, project_id FROM session WHERE (cleanup_completed != true OR (cleanup_by IS NOT NONE AND cleanup_claim_token IS NOT NONE AND ended_at < time::now() - 15m)) AND started_at < time::now() - 2m AND <string>id NOT IN $skip ORDER BY started_at DESC LIMIT $lim";
+const CLAIM = 'UPDATE session:r1 SET cleanup_completed = true, ended_at = time::now(), cleanup_claim_token = $myToken, cleanup_by = $by WHERE cleanup_completed != true OR cleanup_claim_token = $myToken OR ($by = "session_end" AND cleanup_by = "deferred") OR (cleanup_by IS NOT NONE AND cleanup_claim_token IS NOT NONE AND ended_at < time::now() - 15m) RETURN BEFORE';
+const REOPEN = 'LET $me = (SELECT kc_session_id, started_at FROM session:r1)[0]; LET $newer = (SELECT VALUE id FROM session WHERE kc_session_id = $me.kc_session_id AND started_at > $me.started_at LIMIT 1); UPDATE session:r1 SET cleanup_completed = false, ended_at = NONE, cleanup_claim_token = NONE, cleanup_by = NONE, reopen_count += 1 WHERE cleanup_by = "deferred" AND $me.kc_session_id IS NOT NONE AND array::len($newer) = 0 RETURN AFTER';
+const ROW_OF = "SELECT id, started_at, cleanup_completed, cleanup_by FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1";
+
+describe("getOrphanedSessions: the rows a session start may take", () => {
+  it("asks which rows were used lately, which of them is the newest of its conversation, and lists the rest", async () => {
+    const { store, sent } = offlineStore((sql) => {
+      // Used within the window: two rows of one conversation and a row of another.
+      if (sql === RECENT) return [{ id: "session:old", kc_session_id: "k" }, { id: "session:new", kc_session_id: "k" }, { id: "session:solo", kc_session_id: "s" }];
+      // The database's own order: the newest row of each conversation comes first.
+      if (sql === NEWEST) return [{ id: "session:new", kc_session_id: "k" }, { id: "session:solo", kc_session_id: "s" }, { id: "session:old", kc_session_id: "k" }];
+      return [{ id: "session:x", started_at: "t", kc_session_id: "x" }];
+    });
+    const rows = await store.getOrphanedSessions(20, ["session:run1"]);
+    expect(rows).toEqual([{ id: "session:x", started_at: "t", kc_session_id: "x" }]);
+    expect(sent()).toEqual([
+      [RECENT, { recentMs: TWO_HOURS }],
+      [NEWEST, { convs: ["k", "s"] }],
+      // Held back: the row named as running, and the newest row of each
+      // conversation used lately. Not session:old, which its conversation
+      // has left behind, however lately it was used.
+      [ORPHANS, { lim: 20, skip: ["session:run1", "session:new", "session:solo"] }],
+    ]);
+  });
+
+  it("with no row used lately it does not ask for the newest rows, and holds back only the rows named", async () => {
+    const { store, sent } = offlineStore(() => []);
+    await store.getOrphanedSessions(7, ["session:run1", "session:run2"]);
+    expect(sent()).toEqual([[RECENT, { recentMs: TWO_HOURS }], [ORPHANS, { lim: 7, skip: ["session:run1", "session:run2"] }]]);
+    const bare = offlineStore(() => []);
+    await bare.store.getOrphanedSessions();
+    expect(bare.sent()).toEqual([[RECENT, { recentMs: TWO_HOURS }], [ORPHANS, { lim: 20, skip: [] }]]);
+  });
+
+  it("the window is the caller's, as whole milliseconds and never negative", async () => {
+    for (const [given, bound] of [[90_000.7, 90_000], [0, 0], [-5, 0]] as const) {
+      const { store, sent } = offlineStore(() => []);
+      await store.getOrphanedSessions(20, [], given);
+      expect(sent()[0]).toEqual([RECENT, { recentMs: bound }]);
+    }
+  });
+
+  it("when it cannot tell which rows are in use it lists none: the error is the caller's, and no row is asked for", async () => {
+    for (const failing of [RECENT, NEWEST]) {
+      const { store, sent } = offlineStore((sql) => {
+        if (sql === failing) throw new Error("no answer");
+        return sql === RECENT ? [{ id: "session:new", kc_session_id: "k" }] : [];
+      });
+      await expect(store.getOrphanedSessions(20, [])).rejects.toThrow("no answer");
+      expect(sent().some(([sql]) => sql === ORPHANS)).toBe(false);
+    }
+  });
+});
+
+describe("claimSessionForCleanup: who may hold a row", () => {
+  /** The claim, answered with the row as it was before (RETURN BEFORE). */
+  const claim = async (by: "session_end" | "deferred", before: (token: string) => Record<string, unknown> | null) => {
+    const { store, queryFirst } = offlineStore((_sql, b) => { const row = before(String(b?.myToken)); return row ? [row] : []; });
+    const won = await store.claimSessionForCleanup("session:r1", by);
+    return { won, queryFirst };
+  };
+
+  it("sends one statement, with the claimant and a token of its own", async () => {
+    const { queryFirst } = await claim("deferred", () => null);
+    expect(queryFirst).toHaveBeenCalledTimes(1);
+    expect(flat(queryFirst.mock.calls[0][0])).toBe(CLAIM);
+    const bindings = queryFirst.mock.calls[0][1] as { myToken: string; by: string };
+    expect(Object.keys(bindings).sort()).toEqual(["by", "myToken"]);
+    expect(bindings.by).toBe("deferred");
+    expect(bindings.myToken).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it("reads the row as it was before", async () => {
+    const cases: Array<[string, "session_end" | "deferred", (t: string) => Record<string, unknown> | null, boolean]> = [
+      ["no row matched", "deferred", () => null, false],
+      ["an open row", "deferred", () => ({ cleanup_completed: false }), true],
+      ["a row from before the column existed", "session_end", () => ({}), true],
+      ["closed by this same call, sent twice", "deferred", (t) => ({ cleanup_completed: true, cleanup_claim_token: t, cleanup_by: "deferred" }), true],
+      ["closed by the cleanup, claimed by the session's own end", "session_end", () => ({ cleanup_completed: true, cleanup_by: "deferred" }), true],
+      ["closed by the cleanup, claimed by the cleanup again", "deferred", () => ({ cleanup_completed: true, cleanup_by: "deferred" }), false],
+      ["a claim nobody finished (the statement judged its age)", "deferred", () => ({ cleanup_completed: true, cleanup_by: "session_end", cleanup_claim_token: "other" }), true],
+      ["closed and finished by the session's own end", "deferred", () => ({ cleanup_completed: true, cleanup_by: "session_end" }), false],
+      ["closed and finished by the session's own end, a second end", "session_end", () => ({ cleanup_completed: true, cleanup_by: "session_end" }), false],
+      ["closed before 0.9.4 with its token left on", "deferred", () => ({ cleanup_completed: true, cleanup_claim_token: "other" }), false],
+      ["closed before 0.9.4 with its token left on, the session's own end", "session_end", () => ({ cleanup_completed: true, cleanup_claim_token: "other" }), false],
+    ];
+    for (const [what, by, before, expected] of cases) expect((await claim(by, before)).won, what).toBe(expected);
+  });
+
+  it("the release and the clear give back only the claim their caller made", async () => {
+    const { store, queryExec } = offlineStore();
+    await store.releaseSessionClaim("session:r1", "deferred");
+    await store.clearSessionClaim("session:r1", "session_end");
+    expect(queryExec.mock.calls.map((c) => [flat(c[0]), c[1]])).toEqual([
+      ["UPDATE session:r1 SET cleanup_completed = false, ended_at = NONE, cleanup_claim_token = NONE, cleanup_by = NONE WHERE cleanup_by = $by", { by: "deferred" }],
+      ["UPDATE session:r1 SET cleanup_claim_token = NONE WHERE cleanup_by = $by", { by: "session_end" }],
+    ]);
+  });
+
+  it("none of them puts anything but a record id into a statement", async () => {
+    const { store, queryFirst, queryExec } = offlineStore();
+    for (const bad of ["", "not-a-record-id", "session:a b", "session:a; DELETE session"]) {
+      await expect(store.claimSessionForCleanup(bad, "deferred")).rejects.toThrow();
+      await expect(store.releaseSessionClaim(bad, "deferred")).rejects.toThrow();
+      await expect(store.clearSessionClaim(bad, "deferred")).rejects.toThrow();
+      await expect(store.reopenSessionTakenByCleanup(bad)).rejects.toThrow();
+    }
+    expect(queryFirst).not.toHaveBeenCalled();
+    expect(queryExec).not.toHaveBeenCalled();
+  });
+});
+
+describe("reopenSessionTakenByCleanup: a running session's row is opened again", () => {
+  it("one read by id says there is nothing to reopen, as there nearly always is not", async () => {
+    for (const row of [[{ cleanup_by: "session_end" }], [{}], [{ cleanup_by: null }], []]) {
+      const { store, sent } = offlineStore(() => row);
+      expect(await store.reopenSessionTakenByCleanup("session:r1")).toBe(false);
+      expect(sent()).toEqual([["SELECT cleanup_by FROM session:r1", undefined]]);
+    }
+  });
+
+  it("a row the cleanup closed is reopened by a statement that checks for itself", async () => {
+    for (const [after, expected] of [[[{ id: "session:r1" }], true], [[], false]] as const) {
+      const { store, sent } = offlineStore((sql) => (sql === "SELECT cleanup_by FROM session:r1" ? [{ cleanup_by: "deferred" }] : [...after]));
+      expect(await store.reopenSessionTakenByCleanup("session:r1")).toBe(expected);
+      expect(sent()).toEqual([["SELECT cleanup_by FROM session:r1", undefined], [REOPEN, undefined]]);
+    }
+  });
+});
+
+describe("ensureSessionRow: a session is not put on a closed row", () => {
+  /** The conversation's newest row as given; whether the reopen works. */
+  const lookup = (newest: Record<string, unknown> | null, reopen: boolean | "throws" = false) => offlineStore((sql) => {
+    if (sql === ROW_OF) return newest ? [newest] : [];
+    if (sql === "SELECT cleanup_by FROM session:old1") return [{ cleanup_by: newest?.cleanup_by }];
+    if (sql.includes("LET $me")) { if (reopen === "throws") throw new Error("no answer"); return reopen ? [{ id: "session:old1" }] : []; }
+    if (sql.includes("CREATE session CONTENT")) return [{ id: "session:made1" }];
+    return [];
+  });
+  const made = (s: ReturnType<typeof offlineStore>) => s.sent().some(([sql]) => String(sql).includes("CREATE session CONTENT"));
+
+  it("an open row is the session's row", async () => {
+    for (const row of [{ id: "session:old1" }, { id: "session:old1", cleanup_completed: false }, { id: "session:old1", cleanup_completed: false, cleanup_by: "deferred" }]) {
+      const s = lookup(row);
+      expect(await s.store.ensureSessionRow("conv-1", "agent:test")).toBe("session:old1");
+      expect(s.sent()).toEqual([[ROW_OF, { kc: "conv-1" }]]);
+    }
+  });
+
+  it("a row the cleanup closed is opened again and used", async () => {
+    const s = lookup({ id: "session:old1", cleanup_completed: true, cleanup_by: "deferred" }, true);
+    expect(await s.store.ensureSessionRow("conv-1", "agent:test")).toBe("session:old1");
+    expect(made(s)).toBe(false);
+  });
+
+  it("a row that cannot be opened again is not used: the session gets a new one", async () => {
+    for (const reopen of [false, "throws"] as const) {
+      const s = lookup({ id: "session:old1", cleanup_completed: true, cleanup_by: "deferred" }, reopen);
+      expect(await s.store.ensureSessionRow("conv-1", "agent:test")).toBe("session:made1");
+      expect(made(s)).toBe(true);
+    }
+  });
+
+  it("a row closed by a session's own end, or before 0.9.4, is an earlier run's: the session gets a new one", async () => {
+    for (const closed of [{ cleanup_by: "session_end" }, {}, { cleanup_by: null }, { cleanup_by: "someone" }]) {
+      const s = lookup({ id: "session:old1", cleanup_completed: true, ...closed });
+      expect(await s.store.ensureSessionRow("conv-1", "agent:test", "project:p1"), JSON.stringify(closed)).toBe("session:made1");
+      // Nothing is asked of the closed row, and nothing written to it.
+      expect(s.sent().map(([sql]) => sql)).toEqual([ROW_OF, "CREATE session CONTENT $data RETURN id"]);
+      expect(s.queryExec).not.toHaveBeenCalled();
+    }
+  });
+
+  it("the project is given to the row that is used", async () => {
+    const s = lookup({ id: "session:old1" });
+    await s.store.ensureSessionRow("conv-1", "agent:test", "project:p1");
+    expect(s.queryExec.mock.calls.map((c) => [flat(c[0]), c[1]])).toEqual([
+      ["UPDATE session:old1 SET project_id = IF project_id IS NONE THEN $pid ELSE project_id END", { pid: "project:p1" }],
+    ]);
+  });
+});
+
+describe("hasPendingWorkFor: is an item of this kind waiting for this conversation", () => {
+  const WAITING = 'SELECT count() AS n FROM pending_work WHERE session_id = $sid AND work_type = $wt AND status = "pending" AND (active = true OR active IS NONE) GROUP ALL';
+
+  it("asks by status, with the conversation and the kind as bound values", async () => {
+    const hostile = "x' OR true; DELETE pending_work; --";
+    const { store, sent } = offlineStore(() => [{ n: 1 }]);
+    expect(await store.hasPendingWorkFor(hostile, "coalesced_extraction")).toBe(true);
+    expect(sent()).toEqual([[WAITING, { sid: hostile, wt: "coalesced_extraction" }]]);
+  });
+
+  it("none counted, no answer, a failed read, no conversation id: false", async () => {
+    for (const rows of [[{ n: 0 }], [], [{}]]) {
+      expect(await offlineStore(() => rows).store.hasPendingWorkFor("conv-1", "coalesced_extraction")).toBe(false);
+    }
+    expect(await offlineStore(() => { throw new Error("no answer"); }).store.hasPendingWorkFor("conv-1", "coalesced_extraction")).toBe(false);
+    const none = offlineStore(() => [{ n: 1 }]);
+    expect(await none.store.hasPendingWorkFor("", "coalesced_extraction")).toBe(false);
+    expect(none.queryFirst).not.toHaveBeenCalled();
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════
+// The cleanup and the hooks, on a stand-in store
+// ═════════════════════════════════════════════════════════════════════════
+
+const DUPLICATE = "Database index `pw_session_worktype_status_unique` already contains 'conv-1|coalesced_extraction|NONE'";
+const FAILURE = "The query was not executed due to a failed transaction";
+
+/** The store as runDeferredCleanup and handleSessionEnd use it, recording what they do. */
+function standIn(opts: {
+  orphans?: Array<Record<string, unknown>> | Error;
+  turns?: number;
+  waiting?: boolean;
+  pairQueued?: boolean;
+  write?: (data: Record<string, unknown>) => void;
+} = {}) {
+  const created: Array<Record<string, unknown>> = [];
+  const calls: Record<string, unknown[][]> = { orphans: [], claim: [], release: [], clear: [], waitingFor: [] };
+  const st = {
+    isAvailable: () => true,
+    queryFirst: vi.fn(async () => []), // no soul, no soul state
+    hasPendingWorkOfType: vi.fn(async () => opts.pairQueued ?? true),
+    hasPendingWorkFor: vi.fn(async (...a: unknown[]) => { calls.waitingFor.push(a); return opts.waiting ?? false; }),
+    getOrphanedSessions: vi.fn(async (...a: unknown[]) => {
+      calls.orphans.push(a);
+      if (opts.orphans instanceof Error) throw opts.orphans;
+      return opts.orphans ?? [{ id: "session:abc", started_at: "2026-12-01T00:00:00Z", kc_session_id: "conv-1" }];
+    }),
+    claimSessionForCleanup: vi.fn(async (...a: unknown[]) => { calls.claim.push(a); return true; }),
+    countTurnsForSession: vi.fn(async () => opts.turns ?? 5),
+    queryExec: vi.fn(async (sql: string, b?: { data?: Record<string, unknown> }) => {
+      if (!sql.includes("CREATE pending_work")) return;
+      opts.write?.(b!.data!);
+      created.push(b!.data!);
+    }),
+    clearSessionClaim: vi.fn(async (...a: unknown[]) => { calls.clear.push(a); }),
+    releaseSessionClaim: vi.fn(async (...a: unknown[]) => { calls.release.push(a); }),
+  };
+  return { st: st as never as SurrealStore, created, calls, kinds: () => created.map((c) => c.work_type) };
+}
+const refuse = (message: string, extra: Record<string, unknown> = {}) => () => { throw Object.assign(new Error(message), extra); };
+/** The warnings the queue writes of the cleanup or of session end leave. */
+function queueWarnings(tag: string) {
+  const spy = vi.spyOn(swallow, "warn").mockImplementation(() => undefined);
+  return { count: () => spy.mock.calls.filter((c) => c[0] === tag).length, stop: () => spy.mockRestore() };
+}
+
+describe("the cleanup of a session start (runDeferredCleanup)", () => {
+  it("names the running sessions' rows to the store, with the window, and claims as the cleanup", async () => {
+    const named = standIn();
+    await runDeferredCleanup(named.st, ["session:run1", "session:run2"]);
+    expect(named.calls.orphans).toEqual([[20, ["session:run1", "session:run2"], SESSION_RUNNING_GRACE_MS]]);
+    expect(named.calls.claim).toEqual([["session:abc", "deferred"]]);
+    expect(named.calls.clear).toEqual([["session:abc", "deferred"]]);
+    const bare = standIn();
+    await runDeferredCleanup(bare.st);
+    expect(bare.calls.orphans).toEqual([[20, [], SESSION_RUNNING_GRACE_MS]]);
+  });
+
+  it("when the store cannot say which rows may be taken, it takes none", async () => {
+    const warn = queueWarnings("deferredCleanup:fetch");
+    try {
+      const s = standIn({ orphans: new Error("no answer") });
+      expect(await runDeferredCleanup(s.st, [])).toBe(0);
+      expect(s.calls.claim).toEqual([]);
+      expect(warn.count()).toBe(1);
+    } finally { warn.stop(); }
+  });
+
+  it("a conversation with an extraction waiting gets no second one, and its row stays closed", async () => {
+    const s = standIn({ waiting: true });
+    expect(await runDeferredCleanup(s.st, [])).toBe(0);
+    expect(s.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
+    expect(s.created).toEqual([]);
+    expect(s.calls.release).toEqual([]);
+    expect(s.calls.clear).toEqual([["session:abc", "deferred"]]);
+    // The other two items are queued as before when none is waiting.
+    const pair = standIn({ waiting: true, pairQueued: false });
+    expect(await runDeferredCleanup(pair.st, [])).toBe(2);
+    expect(pair.kinds()).toEqual(["causal_graduate", "soul_generate"]);
+    expect(pair.calls.release).toEqual([]);
+  });
+
+  it("with none waiting it queues one, as before; fewer than two turns or no conversation id, and it does not ask", async () => {
+    const s = standIn();
+    expect(await runDeferredCleanup(s.st, [])).toBe(1);
+    expect(s.kinds()).toEqual(["coalesced_extraction"]);
+    expect(s.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
+    const short = standIn({ turns: 1 });
+    expect(await runDeferredCleanup(short.st, [])).toBe(0);
+    expect(short.calls.waitingFor).toEqual([]);
+    expect(short.calls.clear).toEqual([["session:abc", "deferred"]]);
+    const anonymous = standIn({ orphans: [{ id: "session:abc", started_at: "x", kc_session_id: null }] });
+    expect(await runDeferredCleanup(anonymous.st, [])).toBe(0);
+    expect(anonymous.calls.waitingFor).toEqual([]);
+  });
+
+  it("a write the unique index refuses is an item already waiting: the claim is kept, and it is no warning", async () => {
+    const refusals: Array<[string, () => void]> = [
+      ["by its message", refuse(DUPLICATE)],
+      ["by its kind", refuse("refused", { kind: "AlreadyExists" })],
+      ["by its name", refuse("refused", { name: "AlreadyExistsError" })],
+    ];
+    for (const [how, write] of refusals) {
+      const warn = queueWarnings("deferred:queue");
+      try {
+        const s = standIn({ write, pairQueued: false });
+        expect(await runDeferredCleanup(s.st, []), how).toBe(0);
+        expect(s.calls.release, how).toEqual([]);
+        expect(s.calls.clear, how).toEqual([["session:abc", "deferred"]]);
+        expect(warn.count(), how).toBe(0);
+      } finally { warn.stop(); }
+    }
+  });
+
+  it("when every write fails for another reason the claim is given back, by the cleanup's name, and each failure is a warning", async () => {
+    const warn = queueWarnings("deferred:queue");
+    try {
+      const s = standIn({ write: refuse(FAILURE), pairQueued: false });
+      expect(await runDeferredCleanup(s.st, [])).toBe(0);
+      expect(s.calls.release).toEqual([["session:abc", "deferred"]]);
+      expect(s.calls.clear).toEqual([]);
+      expect(warn.count()).toBe(3);
+    } finally { warn.stop(); }
+  });
+
+  it("some written, or some refused as waiting: the claim is kept, and only the real failures are warnings", async () => {
+    const warn = queueWarnings("deferred:queue");
+    try {
+      // The extraction lands, the other two fail.
+      const landed = standIn({ pairQueued: false, write: (d) => { if (d.work_type !== "coalesced_extraction") throw new Error(FAILURE); } });
+      expect(await runDeferredCleanup(landed.st, [])).toBe(1);
+      expect(landed.calls.release).toEqual([]);
+      expect(warn.count()).toBe(2);
+      // The extraction is refused as waiting, the other two fail: not every write failed.
+      const mixed = standIn({ pairQueued: false, write: (d) => { throw new Error(d.work_type === "coalesced_extraction" ? DUPLICATE : FAILURE); } });
+      expect(await runDeferredCleanup(mixed.st, [])).toBe(0);
+      expect(mixed.calls.release).toEqual([]);
+      expect(mixed.calls.clear).toEqual([["session:abc", "deferred"]]);
+      expect(warn.count()).toBe(4);
+    } finally { warn.stop(); }
+  });
+});
+
+/** A session and the state handleSessionEnd needs, on a stand-in store. */
+function endingSession(st: SurrealStore, turns = 3) {
+  const session = new SessionState("conv-1", "conv-1");
+  Object.assign(session, { surrealSessionId: "session:abc", userTurnCount: turns, cwd: cache, projectId: "project:p1" });
+  const removeSession = vi.fn();
+  const state = {
+    store: st,
+    config: { paths: { cacheDir: cache } },
+    workspaceDir: cache,
+    getSession: (k: string) => (k === "conv-1" ? session : undefined),
+    removeSession,
+  } as unknown as GlobalPluginState;
+  return { state, session, removeSession };
+}
+
+describe("a session's own end (handleSessionEnd)", () => {
+  beforeEach(() => {
+    vi.mocked(triggerDrainCheck).mockClear();
+    vi.mocked(writeHandoffFileSync).mockClear();
+  });
+
+  it("claims as the session's own end, and queues its extraction when none is waiting", async () => {
+    const s = standIn({ pairQueued: true });
+    const { state } = endingSession(s.st);
+    await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(s.calls.claim).toEqual([["session:abc", "session_end"]]);
+    expect(s.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
+    expect(s.kinds()).toEqual(["coalesced_extraction"]);
+    expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
+  });
+
+  it("with an extraction waiting it writes none, and does the rest of its work: the handoff file, the drain, the claim", async () => {
+    const s = standIn({ waiting: true });
+    const { state, removeSession } = endingSession(s.st);
+    await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(s.created).toEqual([]);
+    expect(s.calls.release).toEqual([]);
+    expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(writeHandoffFileSync).mock.calls[0][0]).toMatchObject({ sessionId: "conv-1", userTurnCount: 3 });
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+    expect(removeSession).toHaveBeenCalledWith("conv-1");
+    expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
+  });
+
+  it("a session of fewer than two turns queues no extraction and does not ask", async () => {
+    const s = standIn({ waiting: true });
+    const { state } = endingSession(s.st, 1);
+    await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(s.calls.waitingFor).toEqual([]);
+    expect(s.created).toEqual([]);
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+  });
+
+  it("refused as waiting: the claim is kept and the end goes on; failed otherwise: the claim is given back by the end's name, and the end stops", async () => {
+    const warn = queueWarnings("sessionEnd:queue");
+    try {
+      const dup = standIn({ write: refuse(DUPLICATE), pairQueued: false });
+      await handleSessionEnd(endingSession(dup.st).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+      expect(dup.calls.release).toEqual([]);
+      expect(dup.calls.clear).toEqual([["session:abc", "session_end"]]);
+      expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+      expect(warn.count()).toBe(0);
+
+      vi.mocked(triggerDrainCheck).mockClear();
+      const failed = standIn({ write: refuse(FAILURE), pairQueued: false });
+      await handleSessionEnd(endingSession(failed.st).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+      expect(failed.calls.release).toEqual([["session:abc", "session_end"]]);
+      expect(failed.calls.clear).toEqual([]);
+      expect(vi.mocked(triggerDrainCheck)).not.toHaveBeenCalled();
+      expect(warn.count()).toBe(3);
+    } finally { warn.stop(); }
+  });
+});
+
+/** A store on which every method is a recorded no-op unless given. */
+function recordingStore(known: Record<string, unknown> = {}) {
+  const calls: Record<string, unknown[][]> = {};
+  const rec = (name: string, ret: unknown) => (...a: unknown[]) => { (calls[name] ??= []).push(a); return Promise.resolve(ret); };
+  const base: Record<string, unknown> = { isAvailable: () => true, queryFirst: async () => [], queryExec: async () => undefined, ...known };
+  const store = new Proxy(base, { get: (t, k) => (k in t ? t[k as string] : k === "then" ? undefined : rec(String(k), undefined)) });
+  return { store: store as never as SurrealStore, calls };
+}
+
+describe("the hooks of a running session", () => {
+  it("a session start names the rows of the sessions that are running to its cleanup", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const orphansAsked: unknown[][] = [];
+    const withRows = recordingStore({
+      ensureAgent: async () => "agent:a1",
+      createTask: async () => "task:t1",
+      createSession: async () => "session:mine",
+      getOrphanedSessions: async (...a: unknown[]) => { orphansAsked.push(a); return []; },
+    });
+    const sessions = new Map<string, Record<string, unknown>>();
+    const state = {
+      store: withRows.store,
+      embeddings: { isAvailable: () => false },
+      config: { paths: { cacheDir: cache } },
+      getOrCreateSession: (id: string) => {
+        if (!sessions.has(id)) sessions.set(id, { sessionId: id, pendingToolArgs: new Map(), lastSeenMs: 0 });
+        return sessions.get(id);
+      },
+      getSession: (id: string) => sessions.get(id),
+      runningSessionRowIds: () => ["session:other1", "session:mine"],
+    } as unknown as GlobalPluginState;
+    const before = Date.now();
+    await handleSessionStart(state, { session_id: "starting" });
+    expect(orphansAsked).toEqual([[20, ["session:other1", "session:mine"], SESSION_RUNNING_GRACE_MS]]);
+    // The start is a hook of its own session.
+    expect(sessions.get("starting")!.lastSeenMs as number).toBeGreaterThanOrEqual(before);
+  });
+
+  it("a prompt has its session's row opened again if the cleanup closed it", async () => {
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const session = new SessionState("conv-p", "conv-p");
+    Object.assign(session, { surrealSessionId: "session:p1", projectId: "project:p1", agentId: "agent:a1" });
+    const { store, calls } = recordingStore({ getPreviousSessionTurns: async () => [], upsertTurn: async () => "turn:1", relate: async () => true });
+    const state = { store, embeddings: { isAvailable: () => false }, getSession: () => session, getOrCreateSession: () => session } as unknown as GlobalPluginState;
+    // `* ` is the bypass sigil: the turn is stored, retrieval is skipped.
+    await handleUserPromptSubmit(state, { session_id: "conv-p", cwd: cache, prompt: "* a prompt of a session that is running" });
+    await wait(20);
+    expect(calls.bumpSessionTurn).toEqual([["session:p1"]]);
+    expect(calls.reopenSessionTakenByCleanup).toEqual([["session:p1"]]);
+  });
+
+  it("so does a Stop, whatever its token counts", async () => {
+    const { handleStop } = await import("../src/hook-handlers/stop.js");
+    const session = new SessionState("conv-s", "conv-s");
+    Object.assign(session, { surrealSessionId: "session:s1", projectId: "project:p1", cwd: cache });
+    const { store, calls } = recordingStore();
+    const state = { store, embeddings: { isAvailable: () => false }, config: { paths: { cacheDir: cache } }, getSession: () => session } as unknown as GlobalPluginState;
+    await handleStop(state, { session_id: "conv-s", cwd: cache, hook_event_name: "Stop" });
+    await wait(20);
+    expect(calls.addSessionTokens).toEqual([["session:s1", 0, 0]]);
+    expect(calls.reopenSessionTakenByCleanup).toEqual([["session:s1"]]);
+  });
+
+  it("the reopen never fails its hook: a refusal, a store without the method, a row id that is not one", async () => {
+    const failing = { reopenSessionTakenByCleanup: async () => { throw new Error("no answer"); } } as never as SurrealStore;
+    await expect(reopenRowTakenByCleanup(failing, "session:r1", "stop")).resolves.toBeUndefined();
+    await expect(reopenRowTakenByCleanup({} as never as SurrealStore, "session:r1", "stop")).resolves.toBeUndefined();
+    await expect(reopenRowTakenByCleanup(offlineStore().store, "not a row", "stop")).resolves.toBeUndefined();
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════
+// Against a database
+// ═════════════════════════════════════════════════════════════════════════
+
+const surrealConfig = (db: string) => ({
+  url: SURREAL_URL,
+  get httpUrl() { return SURREAL_URL.replace("ws://", "http://").replace("wss://", "https://").replace("/rpc", ""); },
+  user: SURREAL_USER, pass: SURREAL_PASS, ns: TEST_NS, db,
+});
+const config = (db: string): MemoryConfig => ({
+  surreal: surrealConfig(db),
+  embedding: { modelPath: "/dev/null", dimension: 1024 },
+  thresholds: { midSessionCleanupThreshold: 25_000 },
+  paths: { cacheDir: cache, dataDir: cache },
+}) as unknown as MemoryConfig;
+
+let store: SurrealStore | undefined;
+let state: GlobalPluginState | undefined;
+
+beforeAll(async () => {
+  if (process.env.SKIP_INTEGRATION === "1") return;
+  store = new SurrealStore(surrealConfig("live"));
+  try {
+    await Promise.race([
+      store.initialize(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("SurrealDB connect timeout after 15s")), 15_000)),
+    ]);
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.warn("SurrealDB not available, skipping session-cleanup-liveness database tests:", (e as Error).message);
+    store = undefined;
+    return;
+  }
+  state = new GlobalPluginState(config("live"), store, {} as unknown as EmbeddingService);
+  state.workspaceDir = cache;
+}, 30_000);
+
+afterAll(async () => {
+  if (!store) return;
+  try { await store.queryExec(`REMOVE NAMESPACE ${TEST_NS}`); } catch { /* ok */ }
+  try { await store.close(); } catch { /* ok */ }
+}, 15_000);
+
+// One pass of the cleanup looks at the newest 20 rows of the whole table, and
+// the queue is one for all conversations: each test starts from none.
+beforeEach(async () => {
+  if (!store?.isAvailable()) return;
+  for (const table of ["pending_work", "session", "turn"]) await store.queryExec(`DELETE ${table}`).catch(() => { /* not there yet */ });
+  vi.mocked(triggerDrainCheck).mockClear();
+  vi.mocked(writeHandoffFileSync).mockClear();
+});
+
+function itDb(name: string, fn: () => Promise<void>, timeoutMs = 60_000) {
+  it(name, async (ctx) => { if (!store?.isAvailable() || !state) return ctx.skip(); await fn(); }, timeoutMs);
+}
+
+/** A session row as a session start leaves it, moved back in time. */
+async function row(conv: string | undefined, startedAgo: string, activeAgo: string, extra = "", on: SurrealStore = store!): Promise<string> {
+  const id = await on.createSession("agent:test", conv, undefined);
+  await on.queryExec(`UPDATE ${id} SET started_at = time::now() - ${startedAgo}, last_active = time::now() - ${activeAgo}${extra ? `, ${extra}` : ""}`);
+  return id;
+}
+async function turns(conv: string, n: number, from = 0): Promise<void> {
+  for (let i = from; i < from + n; i++) await store!.upsertTurn({ session_id: conv, role: i % 2 ? "assistant" : "user", text: `turn ${i} of the conversation`, embedding: null });
+}
+type RowState = { closed: boolean; by: string | null; token: string | null; ended: boolean; reopened: number };
+async function rowState(id: string, on: SurrealStore = store!): Promise<RowState> {
+  const r = (await on.queryFirst<Record<string, unknown>>(`SELECT cleanup_completed, cleanup_by, cleanup_claim_token, reopen_count, ended_at IS NOT NONE AS ended FROM ${id}`))[0];
+  return { closed: r.cleanup_completed === true, by: (r.cleanup_by as string) ?? null, token: (r.cleanup_claim_token as string) ?? null, ended: r.ended === true, reopened: (r.reopen_count as number) ?? 0 };
+}
+const OPEN: RowState = { closed: false, by: null, token: null, ended: false, reopened: 0 };
+const closedBy = (by: string): RowState => ({ closed: true, by, token: null, ended: true, reopened: 0 });
+/** The extraction items of a conversation. */
+async function extractions(conv: string): Promise<Array<{ status: string; row: string; turns: number }>> {
+  const rows = await store!.queryFirst<Record<string, unknown>>(
+    `SELECT status, surreal_session_id, payload.turn_count AS turns, created_at FROM pending_work WHERE session_id = $c AND work_type = 'coalesced_extraction' ORDER BY created_at`, { c: conv });
+  return rows.map((r) => ({ status: String(r.status), row: String(r.surreal_session_id), turns: Number(r.turns) }));
+}
+const listed = async (running: string[] = [], recentMs?: number) => (await store!.getOrphanedSessions(20, running, recentMs)).map((r) => String(r.id)).sort();
+/** A session in memory on a row, as after its prompts. */
+function running(conv: string, rowId: string, userTurns = 3): SessionState {
+  const session = state!.getOrCreateSession(conv, conv);
+  Object.assign(session, { surrealSessionId: rowId, userTurnCount: userTurns, cwd: cache });
+  return session;
+}
+const end = (conv: string) => handleSessionEnd(state!, { session_id: conv, hook_event_name: "SessionEnd" });
+
+describe("against a database: a running session and another session's start", () => {
+  itDb("named as running, its row is left alone, and its own end queues its extraction, writes its handoff and starts the drain", async () => {
+    const conv = `live-${uniq()}`;
+    // Old by every measure of the database: only its name holds the cleanup back.
+    const mine = await row(conv, "5h", "3h");
+    await turns(conv, 5);
+    running(conv, mine);
+    state!.getSession(conv); // a hook of it has just arrived
+    expect(state!.runningSessionRowIds()).toContain(mine);
+
+    // Another session starts.
+    expect(await listed(state!.runningSessionRowIds())).toEqual([]);
+    expect(await runDeferredCleanup(store!, state!.runningSessionRowIds())).toBe(0);
+    expect(await rowState(mine)).toEqual(OPEN);
+    expect(await extractions(conv)).toEqual([]);
+
+    // The session ends.
+    await end(conv);
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
+    expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    // Control, what every session start did until 0.9.4: with no name the same row is taken.
+    const other = `live-${uniq()}`;
+    const theirs = await row(other, "5h", "3h");
+    await turns(other, 3);
+    expect(await listed([])).toEqual([theirs]);
+    await runDeferredCleanup(store!, []);
+    expect(await rowState(theirs)).toEqual(closedBy("deferred"));
+    expect((await extractions(other)).map((e) => e.row)).toEqual([theirs]);
+  });
+
+  itDb("after a daemon restart nothing is named: the row says for itself that it is in use, and a row its conversation left behind does not", async () => {
+    const a = `live-a-${uniq()}`, b = `live-b-${uniq()}`, c = `live-c-${uniq()}`;
+    const aOld = await row(a, "5h", "30m");   // left behind by a compaction half an hour ago
+    const aNew = await row(a, "3h", "10m");   // the conversation's current row
+    const bOnly = await row(b, "4h", "3h");   // not used for three hours
+    const anonymous = await row(undefined, "10m", "1m"); // no conversation id
+    const fresh = await row(c, "1m", "1m");   // started a minute ago
+    await turns(a, 3);
+    await turns(b, 3);
+
+    expect(await listed([])).toEqual([aOld, bOnly, anonymous].sort());
+    expect(await listed([bOnly])).toEqual([aOld, anonymous].sort());
+    // A window of five minutes: the current row, used ten minutes ago, is no longer held back.
+    expect(await listed([], 5 * 60_000)).toEqual([aNew, aOld, bOnly, anonymous].sort());
+
+    await runDeferredCleanup(store!, []);
+    expect(await rowState(aNew)).toEqual(OPEN);
+    expect(await rowState(fresh)).toEqual(OPEN);
+    for (const taken of [aOld, bOnly, anonymous]) expect(await rowState(taken), taken).toEqual(closedBy("deferred"));
+    // The conversation's extraction is queued for the row it left behind.
+    expect(await extractions(a)).toEqual([{ status: "pending", row: aOld, turns: 3 }]);
+    expect((await extractions(b)).length).toBe(1);
+  });
+
+  itDb("a row closed while its session was running: the next prompt opens it again, and the end does its own work without a second extraction", async () => {
+    const conv = `live-${uniq()}`;
+    const mine = await row(conv, "5h", "3h");
+    await turns(conv, 3);
+    // Nothing says the session is running: its row is taken.
+    await runDeferredCleanup(store!, []);
+    expect(await rowState(mine)).toEqual(closedBy("deferred"));
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
+
+    // It was running. Its next prompt: the turn count, then the reopen.
+    await turns(conv, 2, 3);
+    await store!.bumpSessionTurn(mine);
+    await reopenRowTakenByCleanup(store!, mine, "userPromptSubmit");
+    expect(await rowState(mine)).toEqual({ ...OPEN, reopened: 1 });
+    // Open again and just used, it is held back from the next session start.
+    expect(await listed([])).toEqual([]);
+
+    // Its end. The item queued early still waits, and reads the turns when it
+    // is fetched: no second one. The rest of the end's work is done.
+    running(conv, mine);
+    await end(conv);
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
+    expect(await store!.countTurnsForSession(conv)).toBe(5);
+    expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+    expect(await rowState(mine)).toEqual({ ...closedBy("session_end"), reopened: 1 });
+    // And a later session start finds nothing to do.
+    expect(await runDeferredCleanup(store!, [])).toBe(0);
+  });
+
+  itDb("the same, when the early item is already being processed: it has read its turns, so the end queues another", async () => {
+    const conv = `live-${uniq()}`;
+    const mine = await row(conv, "5h", "3h");
+    await turns(conv, 3);
+    await runDeferredCleanup(store!, []);
+    await store!.queryExec(`UPDATE pending_work SET status = 'processing' WHERE session_id = $c AND work_type = 'coalesced_extraction'`, { c: conv });
+    await turns(conv, 2, 3);
+    await reopenRowTakenByCleanup(store!, mine, "stop");
+    running(conv, mine, 4);
+    await end(conv);
+    expect((await extractions(conv)).map((e) => [e.status, e.turns])).toEqual([["processing", 3], ["pending", 4]]);
+  });
+
+  itDb("a session that ends on a row the cleanup closed takes the claim over, and nothing the cleanup does afterwards undoes it", async () => {
+    const conv = `live-${uniq()}`;
+    const mine = await row(conv, "5h", "3h");
+    // The cleanup of another session's start, part way: claimed, nothing queued yet.
+    expect(await store!.claimSessionForCleanup(mine, "deferred")).toBe(true);
+    const held = await rowState(mine);
+    expect(held).toMatchObject({ closed: true, by: "deferred", ended: true });
+    expect(held.token).toMatch(/^[0-9a-f-]{36}$/);
+    expect(await store!.claimSessionForCleanup(mine, "deferred")).toBe(false);
+
+    // The session's own end.
+    expect(await store!.claimSessionForCleanup(mine, "session_end")).toBe(true);
+    const mineNow = await rowState(mine);
+    expect(mineNow).toMatchObject({ closed: true, by: "session_end" });
+    expect(mineNow.token).not.toBe(held.token);
+
+    // The cleanup goes on: it gives its claim back (its writes failed), or finishes it.
+    await store!.releaseSessionClaim(mine, "deferred");
+    await store!.clearSessionClaim(mine, "deferred");
+    expect(await rowState(mine)).toEqual(mineNow);
+    // Nobody else gets the row, and a late write of the ended session opens nothing.
+    expect(await store!.claimSessionForCleanup(mine, "deferred")).toBe(false);
+    expect(await store!.claimSessionForCleanup(mine, "session_end")).toBe(false);
+    expect(await store!.reopenSessionTakenByCleanup(mine)).toBe(false);
+    await store!.clearSessionClaim(mine, "session_end");
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    expect(await listed([])).toEqual([]);
+    // The end's own release, had its writes failed, does open the row.
+    await store!.releaseSessionClaim(mine, "session_end");
+    expect(await rowState(mine)).toEqual(OPEN);
+  });
+
+  itDb("only the cleanup's claim is reopened, only on the newest row of a conversation, and each reopen is counted", async () => {
+    const conv = `live-${uniq()}`;
+    const older = await row(conv, "5h", "4h");
+    const newest = await row(conv, "3h", "3h");
+    const anonymous = await row(undefined, "3h", "3h");
+    for (const id of [older, newest, anonymous]) expect(await store!.claimSessionForCleanup(id, "deferred")).toBe(true);
+    expect(await store!.reopenSessionTakenByCleanup(older)).toBe(false);
+    expect(await store!.reopenSessionTakenByCleanup(anonymous)).toBe(false);
+    expect(await store!.reopenSessionTakenByCleanup(newest)).toBe(true);
+    expect(await rowState(newest)).toEqual({ ...OPEN, reopened: 1 });
+    expect(await store!.reopenSessionTakenByCleanup(newest)).toBe(false); // open: nothing to reopen
+    expect(await store!.claimSessionForCleanup(newest, "deferred")).toBe(true);
+    expect(await store!.reopenSessionTakenByCleanup(newest)).toBe(true);
+    expect((await rowState(newest)).reopened).toBe(2);
+    expect((await rowState(older)).closed).toBe(true);
+    // A row that is not there: nothing reopened, nothing created.
+    const ghost = `session:ghost_${uniq()}`;
+    expect(await store!.reopenSessionTakenByCleanup(ghost)).toBe(false);
+    expect((await store!.queryFirst(`SELECT id FROM session WHERE <string>id = $g`, { g: ghost })).length).toBe(0);
+  });
+});
+
+describe("against a database: a conversation with an extraction waiting", () => {
+  itDb("is waiting: pending and active, for this conversation and this kind", async () => {
+    const conv = `live-${uniq()}`;
+    const make = (data: Record<string, unknown>) => store!.queryExec(`CREATE pending_work CONTENT $data`, { data: { payload: {}, priority: 1, ...data } });
+    expect(await store!.hasPendingWorkFor(conv, "coalesced_extraction")).toBe(false);
+    await make({ work_type: "coalesced_extraction", session_id: `${conv}-other` });
+    await make({ work_type: "causal_graduate", session_id: conv });
+    expect(await store!.hasPendingWorkFor(conv, "coalesced_extraction")).toBe(false);
+    await make({ work_type: "coalesced_extraction", session_id: conv });
+    expect(await store!.hasPendingWorkFor(conv, "coalesced_extraction")).toBe(true);
+    await store!.queryExec(`UPDATE pending_work SET status = 'processing' WHERE session_id = $c AND work_type = 'coalesced_extraction'`, { c: conv });
+    expect(await store!.hasPendingWorkFor(conv, "coalesced_extraction")).toBe(false);
+    await store!.queryExec(`UPDATE pending_work SET status = 'pending', active = false WHERE session_id = $c AND work_type = 'coalesced_extraction'`, { c: conv });
+    expect(await store!.hasPendingWorkFor(conv, "coalesced_extraction")).toBe(false);
+  });
+
+  itDb("the 25 rows a long conversation left behind are closed in two session starts, with no second item and no warning", async () => {
+    const conv = `live-${uniq()}`;
+    const left: string[] = [];
+    for (let i = 0; i < 25; i++) left.push(await row(conv, `${10 + i}h`, `${9 + i}h`));
+    const current = await row(conv, "1h", "1m");
+    await turns(conv, 4);
+    // An extraction waits for the conversation, and has been written since it
+    // was queued: the queue's unique index would no longer refuse a second one.
+    await store!.queryExec(`CREATE pending_work CONTENT $data`, { data: { work_type: "coalesced_extraction", session_id: conv, surreal_session_id: left[24], payload: { turn_count: 4 }, priority: 1 } });
+    await store!.queryExec(`UPDATE pending_work SET priority = 1 WHERE session_id = $c`, { c: conv });
+    const key = await store!.queryFirst<{ dedup_key: string }>(`SELECT dedup_key FROM pending_work WHERE session_id = $c`, { c: conv });
+    expect(key[0].dedup_key).toBe(`${conv}|coalesced_extraction|pending`);
+    // The two items every start queues when none waits are waiting too.
+    for (const work_type of ["causal_graduate", "soul_generate"]) await store!.queryExec(`CREATE pending_work CONTENT $data`, { data: { work_type, session_id: "another", payload: {}, priority: 5 } });
+
+    const closed = async () => (await Promise.all(left.map((id) => rowState(id)))).filter((s) => s.closed).length;
+    const warn = queueWarnings("deferred:queue");
+    try {
+      expect(await runDeferredCleanup(store!, [current])).toBe(0);
+      expect(await closed()).toBe(20);
+      expect(await runDeferredCleanup(store!, [current])).toBe(0);
+      expect(await closed()).toBe(25);
+      expect(await runDeferredCleanup(store!, [current])).toBe(0);
+      expect(warn.count()).toBe(0);
+    } finally { warn.stop(); }
+    for (const id of left) expect(await rowState(id), id).toEqual(closedBy("deferred"));
+    expect(await rowState(current)).toEqual(OPEN);
+    expect((await extractions(conv)).length).toBe(1);
+    expect((await store!.queryFirst(`SELECT id FROM pending_work`)).length).toBe(3);
+  });
+});
+
+describe("against a database: a claim nobody finished", () => {
+  const CLOSED = "cleanup_completed = true";
+
+  itDb("is taken again a quarter of an hour later; a claim still being worked on, a finished one and one from before 0.9.4 are not", async () => {
+    const convs = { stranded: `live-s-${uniq()}`, held: `live-h-${uniq()}`, before: `live-b-${uniq()}`, finished: `live-f-${uniq()}` };
+    const stranded = await row(convs.stranded, "5h", "3h", `${CLOSED}, cleanup_by = 'session_end', cleanup_claim_token = 'gone', ended_at = time::now() - 20m`);
+    const held = await row(convs.held, "5h", "3h", `${CLOSED}, cleanup_by = 'deferred', cleanup_claim_token = 'busy', ended_at = time::now() - 5m`);
+    const before = await row(convs.before, "5h", "3h", `${CLOSED}, cleanup_claim_token = 'old', ended_at = time::now() - 20d`);
+    const finished = await row(convs.finished, "5h", "3h", `${CLOSED}, cleanup_by = 'session_end', ended_at = time::now() - 20d`);
+    // Stranded too, but on a row used ten minutes ago: its session may be
+    // running, and opens the row again itself.
+    const inUse = await row(`live-u-${uniq()}`, "5h", "10m", `${CLOSED}, cleanup_by = 'deferred', cleanup_claim_token = 'gone', ended_at = time::now() - 20m`);
+    for (const conv of Object.values(convs)) await turns(conv, 3);
+
+    expect(await listed([])).toEqual([stranded]);
+    // Its session named as running: left to that session.
+    expect(await listed([stranded])).toEqual([]);
+    // The claim itself says the same of each, whoever asks for the row.
+    for (const id of [held, before, finished]) expect(await store!.claimSessionForCleanup(id, "deferred"), id).toBe(false);
+    expect((await rowState(inUse)).token).toBe("gone");
+    expect(await runDeferredCleanup(store!, [])).toBeGreaterThanOrEqual(1);
+    expect(await extractions(convs.stranded)).toEqual([{ status: "pending", row: stranded, turns: 3 }]);
+    for (const conv of [convs.held, convs.before, convs.finished]) expect(await extractions(conv), conv).toEqual([]);
+    // Finished this time: by the cleanup, and without a token.
+    expect(await rowState(stranded)).toEqual(closedBy("deferred"));
+    expect(await listed([])).toEqual([]);
+  });
+
+  itDb("a second claim on a stranded row loses: its age is counted from the claim that took it", async () => {
+    const stranded = await row(`live-${uniq()}`, "5h", "3h", `${CLOSED}, cleanup_by = 'deferred', cleanup_claim_token = 'gone', ended_at = time::now() - 20m`);
+    const results = await Promise.all([store!.claimSessionForCleanup(stranded, "deferred"), store!.claimSessionForCleanup(stranded, "deferred")]);
+    expect(results.filter(Boolean).length).toBe(1);
+    expect(await store!.claimSessionForCleanup(stranded, "deferred")).toBe(false);
+  });
+
+  itDb("the end of an extractor's own session leaves no token behind, so its row is never read as stranded", async () => {
+    const conv = `live-${uniq()}`;
+    const mine = await row(conv, "5h", "3h");
+    await turns(conv, 3);
+    running(conv, mine);
+    await handleSessionEnd(state!, { session_id: conv, hook_event_name: "SessionEnd", laqrumcode_drain_session: true });
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    await store!.queryExec(`UPDATE ${mine} SET ended_at = time::now() - 20m`);
+    expect(await listed([])).toEqual([]);
+    expect(await extractions(conv)).toEqual([]);
+    expect(vi.mocked(triggerDrainCheck)).not.toHaveBeenCalled();
+  });
+});
+
+describe("against a database: the row a session is put on", () => {
+  itDb("an open row is used; one the cleanup closed is opened again and used", async () => {
+    const open = `live-${uniq()}`, taken = `live-${uniq()}`;
+    const openRow = await row(open, "3h", "1h");
+    const takenRow = await row(taken, "3h", "3h");
+    expect(await store!.claimSessionForCleanup(takenRow, "deferred")).toBe(true);
+    expect(await store!.ensureSessionRow(open, "agent:test")).toBe(openRow);
+    expect(await store!.ensureSessionRow(taken, "agent:test")).toBe(takenRow);
+    expect(await rowState(takenRow)).toEqual({ ...OPEN, reopened: 1 });
+    for (const conv of [open, taken]) expect((await store!.queryFirst(`SELECT id FROM session WHERE kc_session_id = $c`, { c: conv })).length).toBe(1);
+  });
+
+  itDb("one closed by an earlier run's own end is not: the session gets a row of its own, and its end does its work", async () => {
+    const conv = `live-${uniq()}`;
+    const earlier = await row(conv, "5h", "4h");
+    await turns(conv, 4);
+    // The earlier run ended.
+    running(conv, earlier);
+    await end(conv);
+    expect(await rowState(earlier)).toEqual(closedBy("session_end"));
+    await store!.queryExec(`UPDATE pending_work SET status = 'completed' WHERE session_id = $c`, { c: conv });
+
+    // The conversation is resumed, and this run's session start wrote no row
+    // (the daemon was starting): its first prompt asks for one.
+    const mine = await store!.ensureSessionRow(conv, "agent:test");
+    expect(mine).not.toBe(earlier);
+    expect(await rowState(mine)).toEqual(OPEN);
+    expect(await rowState(earlier)).toEqual(closedBy("session_end"));
+    expect(await store!.ensureSessionRow(conv, "agent:test")).toBe(mine);
+    await turns(conv, 2, 4);
+
+    vi.mocked(writeHandoffFileSync).mockClear();
+    vi.mocked(triggerDrainCheck).mockClear();
+    running(conv, mine, 2);
+    await end(conv);
+    expect((await extractions(conv)).map((e) => [e.status, e.row])).toEqual([["completed", earlier], ["pending", mine]]);
+    expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+  });
+});
+
+describe("against a database: rows from before the upgrade", () => {
+  itDb("a row created before the two new columns existed is claimed, reopened and counted like any other, and one closed then is not handed to a session", async () => {
+    const old = new SurrealStore(surrealConfig(`upgrade_${uniq()}`));
+    await old.initialize();
+    try {
+      // The table as 0.9.3 had it.
+      await old.queryExec(`REMOVE FIELD IF EXISTS cleanup_by ON session; REMOVE FIELD IF EXISTS reopen_count ON session;`);
+      const running093 = `live-${uniq()}`, taken093 = `live-${uniq()}`;
+      const openRow = await row(running093, "5h", "3h", "", old);
+      // Closed by the cleanup of 0.9.3 while its session was running: no claimant is recorded.
+      const takenRow = await row(taken093, "5h", "1m", `cleanup_completed = true, ended_at = time::now() - 1h`, old);
+      // The upgrade.
+      await old.queryExec(await readFile(SCHEMA, "utf8"));
+
+      expect(await rowState(openRow, old)).toEqual(OPEN);
+      expect(await old.claimSessionForCleanup(openRow, "deferred")).toBe(true);
+      expect(await old.reopenSessionTakenByCleanup(openRow)).toBe(true);
+      expect(await rowState(openRow, old)).toEqual({ ...OPEN, reopened: 1 });
+      await old.bumpSessionTurn(openRow);
+      expect(await old.claimSessionForCleanup(openRow, "session_end")).toBe(true);
+      expect(await rowState(openRow, old)).toMatchObject({ closed: true, by: "session_end" });
+
+      // The session that was running through the upgrade: its next prompt
+      // gives it a row it can claim at its end.
+      expect(await old.reopenSessionTakenByCleanup(takenRow)).toBe(false);
+      expect(await old.claimSessionForCleanup(takenRow, "session_end")).toBe(false);
+      const mine = await old.ensureSessionRow(taken093, "agent:test");
+      expect(mine).not.toBe(takenRow);
+      expect(await old.claimSessionForCleanup(mine, "session_end")).toBe(true);
+    } finally {
+      try { await old.close(); } catch { /* ok */ }
+    }
+  });
+});

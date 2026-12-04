@@ -26,6 +26,7 @@ import { handleSessionEnd } from "../src/hook-handlers/session-end.js";
 
 function makeFakes(surrealSessionId = "session:abc123drain") {
   const claimSessionForCleanup = vi.fn(async () => true);
+  const clearSessionClaim = vi.fn(async () => undefined);
   const removeSession = vi.fn();
   const state = {
     getSession: vi.fn(() => ({ surrealSessionId })),
@@ -34,9 +35,10 @@ function makeFakes(surrealSessionId = "session:abc123drain") {
     store: {
       isAvailable: () => true,
       claimSessionForCleanup,
+      clearSessionClaim,
     },
   };
-  return { state, claimSessionForCleanup, removeSession };
+  return { state, claimSessionForCleanup, clearSessionClaim, removeSession };
 }
 
 function drainLogLines(): string[] {
@@ -52,7 +54,7 @@ describe("handleSessionEnd — drain self-trigger guard", () => {
   });
 
   it("a tagged drain session (boolean true) closes its row and skips queue + drain re-trigger", async () => {
-    const { state, claimSessionForCleanup, removeSession } = makeFakes();
+    const { state, claimSessionForCleanup, clearSessionClaim, removeSession } = makeFakes();
     const res = await handleSessionEnd(
       state as never,
       { session_id: "cc-drain-uuid", laqrumcode_drain_session: true },
@@ -61,7 +63,11 @@ describe("handleSessionEnd — drain self-trigger guard", () => {
     // Observable proof the DRAIN path ran.
     expect(drainLogLines().length).toBe(1);
     // Row closed so deferred cleanup won't enqueue junk extraction for it.
-    expect(claimSessionForCleanup).toHaveBeenCalledWith("session:abc123drain");
+    expect(claimSessionForCleanup).toHaveBeenCalledWith("session:abc123drain", "session_end");
+    // Nothing follows that claim, so its token is cleared at once: a token
+    // left on a closed row reads, later, as a claim nobody finished, and the
+    // row would be taken again and an extraction queued for it (0.9.4).
+    expect(clearSessionClaim).toHaveBeenCalledWith("session:abc123drain", "session_end");
     expect(removeSession).toHaveBeenCalledWith("cc-drain-uuid");
     // THE fix: no scheduler re-trigger from a drain session's own end.
     expect(triggerDrainCheck).not.toHaveBeenCalled();

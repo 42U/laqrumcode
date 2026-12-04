@@ -99,14 +99,14 @@ async function freshSession(): Promise<string> {
 describe("SurrealStore.claimSessionForCleanup", () => {
   itDb("first claim returns true when cleanup_completed != true", async () => {
     const sid = await freshSession();
-    const won = await store.claimSessionForCleanup(sid);
+    const won = await store.claimSessionForCleanup(sid, "deferred");
     expect(won).toBe(true);
   });
 
   itDb("second claim on the same session returns false", async () => {
     const sid = await freshSession();
-    const first = await store.claimSessionForCleanup(sid);
-    const second = await store.claimSessionForCleanup(sid);
+    const first = await store.claimSessionForCleanup(sid, "deferred");
+    const second = await store.claimSessionForCleanup(sid, "deferred");
     expect(first).toBe(true);
     expect(second).toBe(false);
   });
@@ -114,8 +114,8 @@ describe("SurrealStore.claimSessionForCleanup", () => {
   itDb("two parallel claims: exactly one wins", async () => {
     const sid = await freshSession();
     const [a, b] = await Promise.all([
-      store.claimSessionForCleanup(sid),
-      store.claimSessionForCleanup(sid),
+      store.claimSessionForCleanup(sid, "deferred"),
+      store.claimSessionForCleanup(sid, "deferred"),
     ]);
     // Exactly one of the two must be true (XOR).
     expect(a !== b).toBe(true);
@@ -124,10 +124,10 @@ describe("SurrealStore.claimSessionForCleanup", () => {
 
   itDb("releaseSessionClaim resets cleanup so a re-claim succeeds", async () => {
     const sid = await freshSession();
-    const first = await store.claimSessionForCleanup(sid);
+    const first = await store.claimSessionForCleanup(sid, "deferred");
     expect(first).toBe(true);
 
-    await store.releaseSessionClaim(sid);
+    await store.releaseSessionClaim(sid, "deferred");
 
     const after = await store.queryFirst<{ cleanup_completed: boolean | null; ended_at: string | null }>(
       `SELECT cleanup_completed, ended_at FROM ${sid}`,
@@ -136,14 +136,14 @@ describe("SurrealStore.claimSessionForCleanup", () => {
     expect(after[0]?.cleanup_completed).toBe(false);
     expect(after[0]?.ended_at == null || after[0]?.ended_at === undefined).toBe(true);
 
-    const second = await store.claimSessionForCleanup(sid);
+    const second = await store.claimSessionForCleanup(sid, "deferred");
     expect(second).toBe(true);
   });
 
   itDb("claim on a non-existent session record returns false (no row matched)", async () => {
     // Valid id format but no row created.
     const ghost = `session:doesnotexist_${Math.random().toString(36).slice(2, 8)}`;
-    const won = await store.claimSessionForCleanup(ghost);
+    const won = await store.claimSessionForCleanup(ghost, "deferred");
     expect(won).toBe(false);
   });
 
@@ -156,11 +156,11 @@ describe("SurrealStore.claimSessionForCleanup", () => {
       get httpUrl() { return "http://127.0.0.1:65535"; },
       user: "x", pass: "x", ns: "x", db: "x",
     });
-    await expect(offline.claimSessionForCleanup("not-a-record-id"))
+    await expect(offline.claimSessionForCleanup("not-a-record-id", "deferred"))
       .rejects.toThrow(/Invalid record ID/);
-    await expect(offline.claimSessionForCleanup(""))
+    await expect(offline.claimSessionForCleanup("", "deferred"))
       .rejects.toThrow(/Invalid record ID/);
-    await expect(offline.claimSessionForCleanup("session:bad space"))
+    await expect(offline.claimSessionForCleanup("session:bad space", "deferred"))
       .rejects.toThrow(/Invalid record ID/);
   });
 
@@ -170,7 +170,7 @@ describe("SurrealStore.claimSessionForCleanup", () => {
       get httpUrl() { return "http://127.0.0.1:65535"; },
       user: "x", pass: "x", ns: "x", db: "x",
     });
-    await expect(offline.releaseSessionClaim("garbage"))
+    await expect(offline.releaseSessionClaim("garbage", "deferred"))
       .rejects.toThrow(/Invalid record ID/);
   });
 
@@ -199,7 +199,7 @@ describe("SurrealStore.claimSessionForCleanup", () => {
         return [{ cleanup_completed: true, cleanup_claim_token: tok }] as any;
       },
     );
-    const won = await offline.claimSessionForCleanup("session:test_retry");
+    const won = await offline.claimSessionForCleanup("session:test_retry", "deferred");
     expect(won).toBe(true);
     expect(spy).toHaveBeenCalledTimes(1);
     // Sanity-check that the SQL still includes both branches of the WHERE
@@ -245,7 +245,7 @@ describe("SurrealStore.claimSessionForCleanup", () => {
     // (simulated) connection failure, then invoke claim again.
     let firstAttemptThrew = false;
     try {
-      await offline.claimSessionForCleanup("session:test_lost_response");
+      await offline.claimSessionForCleanup("session:test_lost_response", "deferred");
     } catch (e) {
       firstAttemptThrew = (e as Error).message.includes("must be connected");
     }
@@ -261,7 +261,7 @@ describe("SurrealStore.claimSessionForCleanup", () => {
       const tok = String(bindings?.myToken ?? "");
       return [{ cleanup_completed: true, cleanup_claim_token: tok }] as any;
     });
-    const won = await offline.claimSessionForCleanup("session:test_lost_response");
+    const won = await offline.claimSessionForCleanup("session:test_lost_response", "deferred");
     expect(won).toBe(true);
   });
 });

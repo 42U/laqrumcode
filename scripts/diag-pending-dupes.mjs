@@ -54,8 +54,9 @@ console.log(`Oldest: ${timeRange[0]?.oldest}`);
 console.log(`Newest: ${timeRange[0]?.newest}`);
 console.log(`\nTop session_id by count:`);
 for (const r of top) console.log(`  ${r.n}x  ${r.session_id}`);
-console.log(`\nOrphaned sessions (cleanup_completed != true): ${sessionCheck[0]?.n}`);
-console.log(`Sample orphans:`);
+// Not all of them orphans: the current row of every running session is one of these.
+console.log(`\nSession rows not marked cleaned up (running sessions' rows included): ${sessionCheck[0]?.n}`);
+console.log(`The five started most recently:`);
 for (const o of orphansSample) console.log(`  ${o.id}  kc=${o.kc_session_id}  started=${o.started_at}`);
 
 process.exit(0);

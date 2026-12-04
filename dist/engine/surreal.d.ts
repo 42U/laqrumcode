@@ -195,6 +195,9 @@ export declare const LIVE_ROW_CONDITION: ReadonlyMap<string, string>;
  *  Exported for unit tests. */
 export declare function isRetryableSurrealError(e: unknown): boolean;
 export declare function patchOrderByFields(sql: string): string;
+/** Who claims a session row for cleanup: the session's own end, or the
+ *  cleanup that another session's start runs (deferred-cleanup.ts). */
+export type CleanupClaimant = "session_end" | "deferred";
 /**
  * SurrealDB store — wraps all database operations for the LaqrumCode plugin.
  * Replaces the module-level singleton pattern from standalone LaqrumCode.
@@ -576,6 +579,18 @@ export declare class SurrealStore {
      * was matched and updated), false when another worker already claimed it
      * (or the record does not exist).
      *
+     * `by` says who is claiming, and is kept on the row as cleanup_by: the
+     * session's own end ("session_end") or the cleanup that another session's
+     * start runs ("deferred"). The one claim that succeeds on a row already
+     * closed is a session's own end on a row the cleanup closed: that cleanup
+     * can only guess that a session is over, the session's end knows it, and
+     * its work (the handoff file, the drain) is done by nobody else.
+     *
+     * And a stranded claim: one that still carries its token
+     * STRANDED_CLAIM_AFTER after it was made. Whoever finishes its work clears
+     * the token (clearSessionClaim), so that one never did, and what the
+     * session said would be queued by nobody.
+     *
      * Callers MUST roll back via releaseSessionClaim() if the follow-up work
      * (e.g. CREATEing pending_work rows) fails, otherwise the session will
      * never be retried by deferred cleanup. On successful cleanup completion,
@@ -593,22 +608,65 @@ export declare class SurrealStore {
      * (Agent F3 owns the schema patch), but SCHEMALESS accepts the field
      * without a definition, so the runtime path can land ahead of schema.
      */
-    claimSessionForCleanup(sessionId: string): Promise<boolean>;
+    claimSessionForCleanup(sessionId: string, by: CleanupClaimant): Promise<boolean>;
     /**
      * Roll back a prior claimSessionForCleanup() when the follow-up work failed.
      * Resets cleanup_completed = false and clears ended_at so deferredCleanup
      * picks the session up again on next boot. Also clears the claim token so
      * a fresh claim attempt starts from a clean slate.
+     *
+     * Only the claim `by` made is given back: when the session's own end has
+     * taken the cleanup's claim over in the meantime, the cleanup's release
+     * changes nothing.
      */
-    releaseSessionClaim(sessionId: string): Promise<void>;
+    releaseSessionClaim(sessionId: string, by: CleanupClaimant): Promise<void>;
+    /**
+     * Open again a row that the cleanup of another session's start closed
+     * while this row's session was still running. Called at that session's
+     * prompts and Stops. True when the row was reopened.
+     *
+     * Only a row the cleanup closed (never one the session's own end closed,
+     * so a write that arrives after the end changes nothing), and only the
+     * newest row of its conversation: a row the conversation has left behind
+     * (it compacted or was resumed) was rightly closed. The row's own values
+     * are read first because a subquery in an UPDATE's WHERE does not see the
+     * row being updated ($parent and $this are empty there, SurrealDB 3.1.4).
+     */
+    reopenSessionTakenByCleanup(sessionId: string): Promise<boolean>;
     /**
      * Clear the cleanup_claim_token after successful cleanup completion. Leaves
      * cleanup_completed = true so the session stays "done"; only the token is
      * reset so it does not accumulate across re-runs on the same record. Safe
      * to call multiple times (idempotent on the NONE write).
+     *
+     * A claim without its token is a finished one; a token left on is read,
+     * STRANDED_CLAIM_AFTER later, as a claim nobody finished. So only the
+     * claim `by` made is cleared: the cleanup that finishes after the
+     * session's own end took its claim over leaves that end's token alone.
      */
-    clearSessionClaim(sessionId: string): Promise<void>;
-    getOrphanedSessions(limit?: number): Promise<{
+    clearSessionClaim(sessionId: string, by: CleanupClaimant): Promise<void>;
+    /**
+     * The session rows the cleanup of a session start may take: not marked
+     * cleaned up, or marked by a claim that was never finished (a stranded
+     * claim, see claimSessionForCleanup); started more than two minutes ago;
+     * and not the current row of a session that shows signs of running. Two
+     * things say that it does:
+     *
+     *  - `running`: row ids the caller knows to be current rows of running
+     *    sessions (GlobalPluginState.runningSessionRowIds);
+     *  - the row itself: it was used within `recentMs` and is the newest row
+     *    of its conversation. This is all that is known after a daemon restart,
+     *    and all the in-process server knows of other processes' sessions.
+     *
+     * A row its conversation has left behind (a newer row exists: it compacted
+     * or was resumed) is not held back however recently it was used, and
+     * neither is a row with no conversation id.
+     *
+     * Three plain statements. As one statement, with the newest-row test as a
+     * subquery per row, it read the whole table and took 105 ms on 3,000 rows
+     * where these take 15 (SurrealDB 3.1.4).
+     */
+    getOrphanedSessions(limit?: number, running?: readonly string[], recentMs?: number): Promise<{
         id: string;
         started_at: string;
         kc_session_id: string | null;
@@ -827,6 +885,18 @@ export declare class SurrealStore {
      * recovery in fetch_pending_work, so this gate cannot starve graduation.
      */
     hasPendingWorkOfType(workType: string): Promise<boolean>;
+    /**
+     * True when an item of this type is waiting for this conversation.
+     *
+     * An extraction reads its conversation's turns when it is fetched, not when
+     * it is queued, so one that is waiting covers whatever the conversation has
+     * said by then: session end and the cleanup of a session start write no
+     * second one. By status, as above, and not by the queue's unique key: a
+     * new item's key ends in "NONE" until the item is next written, so the
+     * index refuses a second item only for as long as the first was never
+     * touched. "pending" only: an item being processed has read its turns.
+     */
+    hasPendingWorkFor(conversationId: string, workType: string): Promise<boolean>;
     /**
      * Archive pending_work rows older than 7 days, whatever their status except "parked".
      *

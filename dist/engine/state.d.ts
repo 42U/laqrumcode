@@ -2,6 +2,10 @@ import type { MemoryConfig } from "./config.js";
 import type { SurrealStore } from "./surreal.js";
 import type { EmbeddingService } from "./embeddings.js";
 import type { AdaptiveConfig } from "./orchestrator.js";
+/** How long after it was last heard from a session still counts as running
+ *  for the cleanup that a session start runs (deferred-cleanup.ts): that
+ *  long its current row is left alone. The stale-session reaper's span. */
+export declare const SESSION_RUNNING_GRACE_MS: number;
 /** Per-session mutable state: turn counters, daemon refs, 5-pillar IDs, and adaptive config. */
 export declare class SessionState {
     readonly sessionId: string;
@@ -17,6 +21,12 @@ export declare class SessionState {
     toolCallsSinceLastText: number;
     softInterrupted: boolean;
     turnStartMs: number;
+    /** When a hook of this session last arrived (GlobalPluginState.getSession
+     *  sets it, and the session-start hook). Unlike turnStartMs it moves during
+     *  a turn, with every tool call's hooks. A tool call itself does not set
+     *  it: that arrives under the id its client had when the client started,
+     *  which a /clear or a resume in the same client leaves behind. */
+    lastSeenMs: number;
     userTurnCount: number;
     /** Monotonic count of UserPromptSubmit events handled for this session.
      *  Unlike userTurnCount (bumped asynchronously after the turn row lands) this
@@ -224,6 +234,18 @@ export declare class GlobalPluginState {
     get sessionCount(): number;
     /** Get an existing session by key. */
     getSession(sessionKey: string): SessionState | undefined;
+    /**
+     * The current session row of each session that is running, as far as this
+     * process can tell: a hook of it arrived within SESSION_RUNNING_GRACE_MS.
+     * The cleanup that a session start runs leaves these rows alone.
+     *
+     * Empty after a daemon restart, and a session is not known here again
+     * before its next prompt; the store's own test (getOrphanedSessions) covers
+     * that time. In the in-process server only this process's session can be
+     * listed. A session left open and silent for longer is not listed: its row
+     * is cleaned up, and its next prompt opens the row again.
+     */
+    runningSessionRowIds(now?: number): string[];
     /**
      * Register a callback to run when a session is removed (via SessionEnd
      * or stale-session reaping). Use this from modules that own

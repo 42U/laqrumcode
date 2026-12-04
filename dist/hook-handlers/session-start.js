@@ -104,6 +104,8 @@ export function makeSessionStartPartHandler(index) {
 async function computeSessionStartBriefing(state, payload) {
     const sessionId = payload.session_id ?? "default";
     const session = state.getOrCreateSession(sessionId, sessionId);
+    // A hook of this session: it is running (state.runningSessionRowIds).
+    session.lastSeenMs = Date.now();
     log.info(`Session start: ${sessionId}`);
     const { store, embeddings } = state;
     // Schema is applied during store.initialize() — no separate call needed.
@@ -171,7 +173,9 @@ async function computeSessionStartBriefing(state, payload) {
                 await seedHookProfileDirective(store, listGates()).catch(e => swallow.warn("sessionStart:hookProfile", e));
                 // Run deferred cleanup for orphaned sessions (warn per the severity
                 // contract: cleanup failure is "unexpected but recoverable")
-                await runDeferredCleanup(store).catch(e => swallow.warn("sessionStart:deferredCleanup", e));
+                // The rows of the sessions that are running are named, and left alone.
+                const runningRows = typeof state.runningSessionRowIds === "function" ? state.runningSessionRowIds() : [];
+                await runDeferredCleanup(store, runningRows).catch(e => swallow.warn("sessionStart:deferredCleanup", e));
                 // Check for unacknowledged graduation events from previous sessions
                 try {
                     const gradEvents = await store.queryFirst(`SELECT * FROM graduation_event WHERE acknowledged = false ORDER BY created_at DESC LIMIT 1`);
