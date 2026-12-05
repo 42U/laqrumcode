@@ -129,7 +129,13 @@ export declare function registerHookHandler(event: string, handler: HookHandler)
  *  return {} (the same response the pre-extraction catch produced), keeping the
  *  user's turn unblocked — the known-good hook fail-open boundary. The deadline
  *  case is logged distinctly so ops can name "the loop was held and we cut it
- *  loose" when other sessions report slow hooks. Exported via __testing. */
+ *  loose" when other sessions report slow hooks. Exported via __testing.
+ *
+ *  The handler's work is registered with the daemon while it runs: a hook in
+ *  flight is work the daemon's graceful exit waits for, bounded
+ *  (GlobalPluginState.awaitPendingTasks), so a session start's cleanup, for
+ *  one, is not cut off between its claims and its writes. Until 0.9.4 only
+ *  the work a hook had registered itself was waited for. */
 declare function dispatchHookWithDeadline(handler: HookHandler, state: GlobalPluginState, payload: Record<string, unknown>, event: string, deadlineMs?: number): Promise<HookResponse>;
 /** Read /proc/<pid>/cmdline on Linux and check it looks like a laqrumcode
  *  MCP-client process. Mirrors `cmdlineLooksLikeLaqrumcodeDaemon` in

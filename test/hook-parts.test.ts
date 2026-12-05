@@ -293,7 +293,7 @@ describe("hook-parts: end to end through the real hook proxy and hook API", () =
       return makeHookOutput("UserPromptSubmit", parts[0]);
     });
     for (let i = 1; i <= extras; i++) registerHookHandler(`user-prompt-submit-part-${i}`, makeUserPromptPartHandler(i));
-    await startHttpApi({ store: { isAvailable: () => false } } as any, join(home, `.laqrumcode-${process.pid}.sock`), home);
+    await startHttpApi({ store: { isAvailable: () => false }, registerPendingTask: () => {} } as any, join(home, `.laqrumcode-${process.pid}.sock`), home);
 
     const payload = { session_id: "sess-1", prompt: "what do you know about X?" };
     const events = ["user-prompt-submit", ...Array.from({ length: extras }, (_, i) => `user-prompt-submit-part-${i + 1}`)];

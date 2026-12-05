@@ -572,6 +572,9 @@ export declare class SurrealStore {
      *  flush any tokens accrued mid-compaction). No-op when both deltas
      *  are zero, which is the common-no-tokens-accrued path. */
     addSessionTokens(sessionId: string, inputTokens: number, outputTokens: number): Promise<void>;
+    /** A session start's new row is in use. Never opens a row someone has
+     *  claimed: an end that claimed the row before this landed keeps it (until
+     *  0.9.4 this opened it again under the end's claim). */
     markSessionActive(sessionId: string): Promise<void>;
     markSessionEnded(sessionId: string): Promise<void>;
     /**

@@ -1895,10 +1895,13 @@ export class SurrealStore {
     );
   }
 
+  /** A session start's new row is in use. Never opens a row someone has
+   *  claimed: an end that claimed the row before this landed keeps it (until
+   *  0.9.4 this opened it again under the end's claim). */
   async markSessionActive(sessionId: string): Promise<void> {
     assertRecordId(sessionId);
     await this.queryExec(
-      `UPDATE ${sessionId} SET cleanup_completed = false, last_active = time::now()`,
+      `UPDATE ${sessionId} SET cleanup_completed = false, last_active = time::now() WHERE cleanup_by IS NONE`,
     );
   }
 

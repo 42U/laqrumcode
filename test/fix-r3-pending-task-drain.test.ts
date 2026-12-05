@@ -96,15 +96,18 @@ describe("R3: detached pending-task drain on shutdown", () => {
   });
 });
 
-// 0.9.4: the turn writes and the session ends under way are pending tasks too,
-// and both shutdowns wait for them through drainAndShutdown. Nothing here can
-// run a whole graceful exit, so these read the two call sites.
-describe("the shutdowns drain through drainAndShutdown (0.9.4)", () => {
+// 0.9.4: the hooks in flight, the turn writes and the session ends under way
+// are pending tasks too, and both shutdowns wait for them before the stores
+// are closed: the daemon through runGracefulExit (its order and budget are
+// tested in graceful-exit.test.ts), the single-process server through
+// drainAndShutdown. Nothing here can run a whole graceful exit, so these read
+// the two call sites.
+describe("the shutdowns drain before they close (0.9.4)", () => {
   const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
   // A checkout may have CRLF line endings (Windows).
   const source = (...parts: string[]) => readFileSync(join(ROOT, ...parts), "utf8").replace(/\r\n/g, "\n");
   const codeOf = (body: string) => body.split(/\r?\n/).filter((l) => !l.trim().startsWith("//")).join("\n");
-  it("the daemon's graceful exit drains within what its watchdog leaves once the store closes have their time, and closes the state only through the drain", () => {
+  it("the daemon's graceful exit drains within what its watchdog leaves once the store close has its time, and closes the state only as its last step", () => {
     const src = source("src", "daemon", "index.ts");
     const start = src.indexOf("const WATCHDOG_MS = 8_000;");
     expect(start).toBeGreaterThan(-1);
@@ -113,9 +116,23 @@ describe("the shutdowns drain through drainAndShutdown (0.9.4)", () => {
     const body = src.slice(start, end);
     expect(body).toContain("const shutdownDeadline = Date.now() + WATCHDOG_MS;");
     expect(body).toMatch(/const watchdog = setTimeout\(\(\) => \{[\s\S]*?\}, WATCHDOG_MS\);/);
-    expect(body).toContain("await globalState.drainAndShutdown({ deadline: shutdownDeadline, closeReserveMs: 2 * STORE_CLOSE_TIMEOUT_MS + 500 });");
     const code = codeOf(body);
-    expect(code).not.toMatch(/globalState\.(shutdown|awaitPendingTasks)\(/);
+    expect(code).toContain("await runGracefulExit({");
+    expect(code).toContain("beginShutdown: () => { globalState?.beginShutdown(); },");
+    expect(code).toMatch(/stopHooks: async \(\) => \{\s*try \{ await stopHttpApi\(\); \}/);
+    expect(code).toContain("stopExtractor: (graceMs) => stopDrainScheduler(graceMs)");
+    expect(code).toMatch(/closeRpc: \(timeoutMs\) => server\.close\(\{\s*drainTimeoutMs: Math\.max\(0, timeoutMs - RPC_SOCKET_END_GRACE_MS\),\s*endGraceMs: RPC_SOCKET_END_GRACE_MS,\s*\}\)/);
+    expect(code).toContain("drainTasks: (timeoutMs) => (globalState ? globalState.awaitPendingTasks(timeoutMs) : Promise.resolve()),");
+    expect(code).toMatch(/closeStores: async \(\) => \{\s*if \(!globalState\) return;\s*try \{ await globalState\.shutdown\(\); \}/);
+    expect(code).toMatch(/deadline: shutdownDeadline,\s*closeReserveMs: STORE_CLOSE_TIMEOUT_MS \+ 1_000,\s*extractorGraceMs: DRAIN_SHUTDOWN_KILL_GRACE_MS,/);
+    // Each of these is called once, by its step; none of them before the
+    // graceful exit runs.
+    const before = code.slice(0, code.indexOf("await runGracefulExit({"));
+    expect(before).not.toMatch(/stopHttpApi\(|stopDrainScheduler\(|server\.close\(|globalState\.(shutdown|awaitPendingTasks|drainAndShutdown)\(/);
+    for (const call of [/stopHttpApi\(/g, /stopDrainScheduler\(/g, /server\.close\(/g, /globalState\.shutdown\(/g, /globalState\.awaitPendingTasks\(/g]) {
+      expect(code.match(call), String(call)).toHaveLength(1);
+    }
+    expect(code).not.toMatch(/globalState\.drainAndShutdown\(/);
   });
 
   it("the single-process server drains before it closes, as the daemon does", () => {

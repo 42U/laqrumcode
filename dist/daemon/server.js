@@ -96,6 +96,20 @@ export class TcpPortInUseError extends Error {
         this.name = "TcpPortInUseError";
     }
 }
+/** Whether `p` settles within `ms`. Never rejects. */
+async function settledWithin(p, ms) {
+    let timer;
+    try {
+        return await Promise.race([
+            p.then(() => true, () => true),
+            new Promise((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, ms)); }),
+        ]);
+    }
+    finally {
+        if (timer)
+            clearTimeout(timer);
+    }
+}
 export class DaemonServer {
     opts;
     udsServer = null;
@@ -728,7 +742,7 @@ export class DaemonServer {
      *  with a JSON-RPC error to anything still pending at timeout, THEN (4) end
      *  client sockets. Store/embeddings stay alive (the caller disposes them
      *  AFTER close() resolves) until in-flight handlers finish. */
-    async close() {
+    async close(opts = {}) {
         this.disarmIdleTimer();
         this.stopPruneTimer();
         // E8: cancel the supersede grace timer — once close() is running the daemon
@@ -753,8 +767,9 @@ export class DaemonServer {
             ? new Promise((resolve) => this.tcpServer.close(() => resolve()))
             : Promise.resolve();
         // (2) Drain: wait for in-flight RPCs to finish, bounded so a wedged
-        // handler can't hang shutdown past the watchdog.
-        await this.awaitInFlightDrain(this.drainTimeoutMs());
+        // handler can't hang shutdown past the watchdog. A caller's bound (the
+        // daemon's graceful exit) can only shorten it.
+        await this.awaitInFlightDrain(Math.min(this.drainTimeoutMs(), opts.drainTimeoutMs ?? Infinity));
         // (3) Anything still pending at the deadline: send a JSON-RPC error so the
         // client gets a definitive failure instead of a silently-dropped request.
         if (this.rpcsInFlight > 0) {
@@ -768,8 +783,13 @@ export class DaemonServer {
             }
         }
         // (4) Now end client sockets — this lets the listener close() callbacks
-        // above resolve once the sockets finish closing.
-        for (const sock of this.clients.keys()) {
+        // above resolve once the sockets finish closing. A client that does not
+        // close its side (a process that is stopped holds its socket half open)
+        // would hold them for good: the sockets still open after endGraceMs are
+        // destroyed, and the listeners are waited for as long again at most.
+        // Until 0.9.4 they were waited for without a bound, past the watchdog.
+        const sockets = [...this.clients.keys()];
+        for (const sock of sockets) {
             try {
                 sock.end();
             }
@@ -778,14 +798,23 @@ export class DaemonServer {
         this.clients.clear();
         this.authedSockets.clear(); // E2: clear auth state on full shutdown
         this.perSocketInFlight.clear(); // M2(b): clear per-socket in-flight counts on full shutdown
-        await udsClosed;
+        const listenersClosed = Promise.all([udsClosed, tcpClosed]);
+        const endGraceMs = opts.endGraceMs ?? 1_000;
+        if (!(await settledWithin(listenersClosed, endGraceMs))) {
+            for (const sock of sockets) {
+                try {
+                    sock.destroy();
+                }
+                catch { }
+            }
+            await settledWithin(listenersClosed, endGraceMs);
+        }
         if (this.udsServer && this.opts.socketPath && existsSync(this.opts.socketPath)) {
             try {
                 unlinkSync(this.opts.socketPath);
             }
             catch { }
         }
-        await tcpClosed;
     }
     /** Poll until rpcsInFlight hits 0 or the timeout elapses. Short poll
      *  interval keeps shutdown snappy when handlers finish quickly; the bound

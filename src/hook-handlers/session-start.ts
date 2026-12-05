@@ -7,7 +7,7 @@
 
 import { stripStructuralTags } from "../engine/sanitize.js";
 import { EXTRA_PARTS, awaitTurnPart, buildHookParts, claimPrimaryTurn, legacySessionNote, settleWakeupDelivery, turnKeyOf } from "../engine/hook-parts.js";
-import type { GlobalPluginState } from "../engine/state.js";
+import type { GlobalPluginState, SessionState } from "../engine/state.js";
 import { makeHookOutput, type HookResponse } from "../http-api.js";
 import { seedIdentity } from "../engine/identity.js";
 import { seedCognitiveBootstrap } from "../engine/cognitive-bootstrap.js";
@@ -95,6 +95,49 @@ export async function handleSessionStart(
   }
 }
 
+/** What a session start made for its run, given to a state by commitRun. */
+interface RunPillars {
+  agentId?: string;
+  cwd?: string;
+  projectId?: string;
+  taskId?: string;
+  rowId?: string;
+}
+
+/**
+ * Give a session start's pillars to the state of its run, in one step. That
+ * is the state the start looked up, unless the previous run's end began while
+ * the pillars were being made (it then holds that state, whose row, task and
+ * project are its run's): the start then gets a state of its own, as a start
+ * that comes during an end does (getOrCreateSession with replaceEnding).
+ * Except for a compaction's start, which is the same run as the one ending:
+ * its pillars go to that state, and the end goes on with the row it claimed.
+ * A state that left memory meanwhile (reaped, or evicted at the cap) is not
+ * given them either: the state now in memory for the id is, or a new one.
+ * A new state also gets the agent, directory and project the looked-up one
+ * had, where the start made none.
+ */
+function commitRun(
+  state: GlobalPluginState,
+  sessionId: string,
+  looked: SessionState,
+  made: RunPillars,
+  sameRun: boolean,
+): SessionState {
+  const toLooked = looked.ending ? sameRun : state.getSession(sessionId) === looked;
+  const session = toLooked ? looked : state.getOrCreateSession(sessionId, sessionId, { replaceEnding: true });
+  const from = session === looked ? undefined : looked;
+  const agentId = made.agentId ?? from?.agentId;
+  const cwd = made.cwd ?? from?.cwd;
+  const projectId = made.projectId ?? from?.projectId;
+  if (agentId !== undefined) session.agentId = agentId;
+  if (cwd !== undefined) session.cwd = cwd;
+  if (projectId !== undefined) session.projectId = projectId;
+  if (made.taskId !== undefined) session.taskId = made.taskId;
+  if (made.rowId !== undefined) session.surrealSessionId = made.rowId;
+  return session;
+}
+
 /** The hook proxy gives a SessionStart command 25 s before it fails open
  *  (hooks/scripts/hook-proxy.cjs EVENT_TIMEOUTS_MS); past this much of it the
  *  briefing may never have reached the session, so the wakeup is not counted
@@ -118,9 +161,14 @@ async function computeSessionStartBriefing(
   // A session start that comes while this id's end is still running is the
   // next run of the conversation (a resume): it gets a state of its own
   // (SessionState.ending).
-  const session = state.getOrCreateSession(sessionId, sessionId, { replaceEnding: true });
-  // A hook of this session: it is running (state.runningSessionRowIds).
-  session.lastSeenMs = Date.now();
+  const looked = state.getOrCreateSession(sessionId, sessionId, { replaceEnding: true });
+  // A hook of this session: it is running (state.runningSessionRowIds), and
+  // its row is left alone by the cleanup of another session's start while
+  // this one makes its pillars. A state made new by commitRun is as fresh.
+  looked.lastSeenMs = Date.now();
+  // The state of this start's run. The looked-up one until the run's pillars
+  // are made (commitRun, below), which may give them to another.
+  let session = looked;
 
   log.info(`Session start: ${sessionId}`);
 
@@ -139,8 +187,14 @@ async function computeSessionStartBriefing(
   // Bootstrap 5-pillar nodes
   if (store.isAvailable()) {
     if (!drainSession) try {
-      session.agentId = await store.ensureAgent("laqrumcode", "claude");
-
+      // The pillars are made into locals, and given to a state in one step
+      // once they are made, or once making them has failed (commitRun). The
+      // previous run's end can begin while this start awaits them; it then
+      // holds the looked-up state, whose row, task and project are that run's.
+      // Until 0.9.4 this start wrote its own onto it as it went: the end
+      // queued its extraction under this run's row, left its own row's claim
+      // unfinished, and removed this run's state from memory.
+      const made: RunPillars = {};
       // The session's own working directory, or the owner's explicit
       // LAQRUMCODE_PROJECT_DIR (state.workspaceDir). Never the daemon's
       // process.cwd(): the shared daemon's directory belongs to no session,
@@ -148,31 +202,37 @@ async function computeSessionStartBriefing(
       // (review 2026-12, finding 10). No cwd → no project, exactly like the
       // lazy resolver (project-identity.ensureSessionProject), which scopes
       // the session once a hook reports its cwd.
-      if (typeof payload.cwd === "string" && payload.cwd) session.cwd = payload.cwd;
-      const cwd = session.cwd || state.workspaceDir || "";
-      let projectName = "(no project)";
-      if (cwd) {
-        // Project identity is the repo root (root_key), not the directory
-        // basename — see engine/project-identity.ts. The name is display-only.
-        const { projectId, root } = await ensureProjectForCwd(store, cwd);
-        projectName = root.name;
-        session.projectId = projectId;
+      if (typeof payload.cwd === "string" && payload.cwd) made.cwd = payload.cwd;
+      const cwd = made.cwd || looked.cwd || state.workspaceDir || "";
+      try {
+        const agentId = made.agentId = await store.ensureAgent("laqrumcode", "claude");
+        let projectName = "(no project)";
+        if (cwd) {
+          // Project identity is the repo root (root_key), not the directory
+          // basename — see engine/project-identity.ts. The name is display-only.
+          const { projectId, root } = await ensureProjectForCwd(store, cwd);
+          projectName = root.name;
+          made.projectId = projectId;
 
-        // T5: pillar wiring failures were silent for their entire life (the
-        // linkToProject no-op shipped invisibly for months) — warn from now on.
-        await store.linkAgentToProject(session.agentId, session.projectId)
-          .catch(e => swallow.warn("sessionStart:linkAgentToProject", e));
+          // T5: pillar wiring failures were silent for their entire life (the
+          // linkToProject no-op shipped invisibly for months) — warn from now on.
+          await store.linkAgentToProject(agentId, projectId)
+            .catch(e => swallow.warn("sessionStart:linkAgentToProject", e));
+        }
+        const projectId = made.projectId ?? looked.projectId;
+
+        const taskId = made.taskId = await store.createTask(`Session in ${projectName}`, projectId || undefined);
+        await store.linkAgentToTask(agentId, taskId)
+          .catch(e => swallow.warn("sessionStart:linkAgentToTask", e));
+        if (projectId) {
+          await store.linkTaskToProject(taskId, projectId)
+            .catch(e => swallow.warn("sessionStart:linkTaskToProject", e));
+        }
+
+        made.rowId = await store.createSession(agentId, sessionId, projectId || undefined);
+      } finally {
+        session = commitRun(state, sessionId, looked, made, payload.source === "compact");
       }
-
-      session.taskId = await store.createTask(`Session in ${projectName}`, session.projectId || undefined);
-      await store.linkAgentToTask(session.agentId, session.taskId)
-        .catch(e => swallow.warn("sessionStart:linkAgentToTask", e));
-      if (session.projectId) {
-        await store.linkTaskToProject(session.taskId, session.projectId)
-          .catch(e => swallow.warn("sessionStart:linkTaskToProject", e));
-      }
-
-      session.surrealSessionId = await store.createSession(session.agentId, session.sessionId, session.projectId || undefined);
       // Loud-fail if createSession resolved to an empty string. SurrealDB
       // returning NONE that gets coerced silently leaves this field empty
       // and downstream commits (commit:subagent:*:derived_from_session_fallback)
@@ -266,8 +326,15 @@ async function computeSessionStartBriefing(
   // Synthesize wakeup briefing (async, result cached for UserPromptSubmit)
   // (Not for an unattended extraction session: it gets no briefing, and must
   // not consume a project's handoff file.)
+  //
+  // The handoff file of the session's directory is left alone while an end
+  // of this conversation is still running: that end writes the file, and the
+  // wakeup, which reads and deletes it, would take an older run's in its
+  // place (until 0.9.4 it did). The file that end writes is left for the
+  // next session start in the directory.
   if (store.isAvailable() && embeddings.isAvailable() && payload.laqrumcode_drain_session !== true) {
-    session._wakeupPromise = synthesizeWakeup(store, session.sessionId, state.config.paths.cacheDir, session.cwd, session.projectId || undefined)
+    const handoffScope = state.endInFlightFor(sessionId) ? undefined : session.cwd;
+    session._wakeupPromise = synthesizeWakeup(store, session.sessionId, state.config.paths.cacheDir, handoffScope, session.projectId || undefined)
       .catch(e => { swallow("sessionStart:wakeup", e); return null; });
   }
 

@@ -149,6 +149,7 @@ describe("a queue write the database refuses", () => {
         getSession: (k: string) => (k === "sess-queue" ? session : undefined),
         removeSession,
         registerPendingTask: () => {},
+        endSettled: () => {},
       } as unknown as GlobalPluginState;
 
       vi.mocked(triggerDrainCheck).mockClear();
@@ -183,6 +184,7 @@ describe("a queue write the database refuses", () => {
         getSession: (k: string) => (k === "sess-fail" ? session : undefined),
         removeSession,
         registerPendingTask: () => {},
+        endSettled: () => {},
       } as unknown as GlobalPluginState;
 
       vi.mocked(triggerDrainCheck).mockClear();
@@ -223,6 +225,7 @@ describe("a queue write the database refuses", () => {
         getSession: (k: string) => (k === "sess-soul" ? session : undefined),
         removeSession,
         registerPendingTask: () => {},
+        endSettled: () => {},
       } as unknown as GlobalPluginState;
 
       const out = await handleSessionEnd(state, { session_id: "sess-soul", hook_event_name: "SessionEnd" });

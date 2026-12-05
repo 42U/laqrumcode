@@ -84,7 +84,7 @@ describe("H4: daemon-side hook handler execution deadline", () => {
     else process.env.LAQRUMCODE_HOOK_HANDLER_TIMEOUT_MS = orig;
   });
 
-  const fakeState = {} as unknown as GlobalPluginState;
+  const fakeState = { registerPendingTask: () => {} } as unknown as GlobalPluginState;
 
   it("fails open fast (loop freed) when a handler exceeds the deadline", async () => {
     // A handler that NEVER settles — the wedged-under-DB-degradation case. The

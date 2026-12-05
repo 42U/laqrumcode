@@ -31,7 +31,9 @@ export async function handleStop(
   payload: Record<string, unknown>,
 ): Promise<HookResponse> {
   const sessionId = (payload.session_id as string) ?? "default";
-  const session = state.getSession(sessionId);
+  // The run this Stop answers: the previous one's, while its end is still
+  // running, when the next run has had no prompt yet.
+  const session = state.sessionForAnswer(sessionId);
   if (!session) return {};
 
   const { store } = state;

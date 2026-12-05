@@ -79,7 +79,8 @@ import { handleTaskCreated, handleSubagentStop } from "../hook-handlers/subagent
 import { ensureSessionProject } from "../engine/project-identity.js";
 import { startHttpApi, stopHttpApi, registerHookHandler } from "../http-api.js";
 import type { HookResponse } from "../http-api.js";
-import { startDrainScheduler, stopDrainScheduler, resolveDrainMaxDaily, resolveDrainItemsPerRun, resolveDrainItemTimeoutMs } from "./auto-drain.js";
+import { startDrainScheduler, stopDrainScheduler, resolveDrainMaxDaily, resolveDrainItemsPerRun, resolveDrainItemTimeoutMs, DRAIN_SHUTDOWN_KILL_GRACE_MS } from "./auto-drain.js";
+import { runGracefulExit } from "./graceful-exit.js";
 import { checkDrainToolAccess } from "../engine/drain-registry.js";
 import { runGuardedTool } from "../engine/write-guard.js";
 import { configureReranker, disposeReranker, initReranker, isRerankerActive } from "../engine/graph-context.js";
@@ -949,6 +950,9 @@ async function main(): Promise<void> {
     return 3 * 60_000;
   })();
 
+  /** Of the RPC server's share of the graceful exit, kept for ending the
+   *  client sockets once the RPCs in flight are drained. */
+  const RPC_SOCKET_END_GRACE_MS = 250;
   let shuttingDown = false;
   const gracefulCleanup = async (reason: string): Promise<never> => {
     if (shuttingDown) return new Promise(() => {});
@@ -969,9 +973,6 @@ async function main(): Promise<void> {
       process.exit(1);
     }, WATCHDOG_MS);
     watchdog.unref();
-    // Waits (bounded, well inside the watchdog) until a running extractor's
-    // process tree is gone, SIGKILLing it if SIGTERM was not enough.
-    await stopDrainScheduler().catch(() => { /* best-effort on shutdown */ });
     // K1: stop the periodic stale-session reaper.
     if (sessionReaperTimer) {
       clearInterval(sessionReaperTimer);
@@ -981,23 +982,37 @@ async function main(): Promise<void> {
       clearInterval(daemonLogTrimTimer);
       daemonLogTrimTimer = null;
     }
-    try { await server.close(); } catch {}
-    try { await stopHttpApi(); } catch (e) { log.warn(`[daemon] stopHttpApi: ${(e as Error).message}`); }
-    // R3: drain detached background work (the turn writes and session ends
-    // under way, and evaluateRetrieval, which writes the last turn's ACAN
-    // rows: retrieval_outcome + turn_score) BEFORE disposing the reranker or
-    // closing Surreal — globalState.shutdown()'s store.dispose() would
-    // otherwise race the work in flight, losing what it has not written yet.
-    // After both listeners are closed, so no new hook can register more work
-    // past this point. Bounded: 3s at most, and no more than is left before
-    // the watchdog once the two store closes (STORE_CLOSE_TIMEOUT_MS each)
-    // have their time; until 0.9.4 a flat 3s, which with the steps above
-    // could run past the watchdog before the store was closed.
-    if (globalState) {
-      try {
-        await globalState.drainAndShutdown({ deadline: shutdownDeadline, closeReserveMs: 2 * STORE_CLOSE_TIMEOUT_MS + 500 });
-      } catch (e) { log.warn(`[daemon] shutdown: ${(e as Error).message}`); }
-    }
+    // R3 and 0.9.4: the work under way (the hooks in flight, the turn writes
+    // and session ends, evaluateRetrieval, which writes the last turn's ACAN
+    // rows) is drained BEFORE the stores are closed and the reranker freed,
+    // which would otherwise race it and lose what it has not written yet. The
+    // hooks are stopped first, so that nothing new is registered; then a
+    // running extractor is stopped, the RPCs in flight are drained and the
+    // registered work is waited for, at once, all within what the watchdog's
+    // deadline leaves once the stores' close (STORE_CLOSE_TIMEOUT_MS, the two
+    // closed together) and the frees after it have their time
+    // (graceful-exit.ts). Until 0.9.4 these steps ran one after the other,
+    // and could take the whole budget before the store was closed.
+    await runGracefulExit({
+      beginShutdown: () => { globalState?.beginShutdown(); },
+      stopHooks: async () => {
+        try { await stopHttpApi(); } catch (e) { log.warn(`[daemon] stopHttpApi: ${(e as Error).message}`); }
+      },
+      stopExtractor: (graceMs) => stopDrainScheduler(graceMs).catch(() => { /* best-effort on shutdown */ }),
+      closeRpc: (timeoutMs) => server.close({
+        drainTimeoutMs: Math.max(0, timeoutMs - RPC_SOCKET_END_GRACE_MS),
+        endGraceMs: RPC_SOCKET_END_GRACE_MS,
+      }).catch(() => { /* best-effort on shutdown */ }),
+      drainTasks: (timeoutMs) => (globalState ? globalState.awaitPendingTasks(timeoutMs) : Promise.resolve()),
+      closeStores: async () => {
+        if (!globalState) return;
+        try { await globalState.shutdown(); } catch (e) { log.warn(`[daemon] shutdown: ${(e as Error).message}`); }
+      },
+    }, {
+      deadline: shutdownDeadline,
+      closeReserveMs: STORE_CLOSE_TIMEOUT_MS + 1_000,
+      extractorGraceMs: DRAIN_SHUTDOWN_KILL_GRACE_MS,
+    });
     try { await disposeReranker(); } catch {}
     try { await disposeSharedLlama(); } catch {}
     shutdownManagedSurreal({ force: true });

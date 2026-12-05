@@ -20,25 +20,37 @@ import { isUniqueViolation, settledLater, swallow } from "../engine/errors.js";
 import { log } from "../engine/log.js";
 import { triggerDrainCheck } from "../daemon/auto-drain.js";
 import { DRAIN_MAX_DAILY_DEFAULT } from "../engine/work-queue.js";
-/** How long a session's end waits for its turn writes still under way
- *  (SessionState.settleTurnWrites) before it counts what was stored. A turn
- *  is stored within a second or two; the answer of a turn whose Stop hook
- *  timed out has taken eight seconds or more already (the hook proxy gives up
- *  on Stop then). The proxy gives up on the end after three seconds, but the
- *  daemon finishes the end's work regardless. */
+/** How long, in all, a session's end waits for its turn writes still under
+ *  way (SessionState.settleTurnWrites) before it counts what was stored: one
+ *  budget for its two waits, the one for a row and the one before it counts.
+ *  A turn is stored within a second or two; the answer of a turn whose Stop
+ *  hook timed out has taken eight seconds or more already (the hook proxy
+ *  gives up on Stop then). The proxy gives up on the end after three seconds,
+ *  but the daemon finishes the end's work regardless. A shutdown that begins
+ *  meanwhile ends the wait at once (GlobalPluginState.shutdownSignal). */
 export const TURN_WRITE_WAIT_MS = 10_000;
 export function handleSessionEnd(state, payload) {
-    const end = endSession(state, payload);
+    const sessionId = payload.session_id ?? "default";
+    const session = state.getSession(sessionId);
+    // A second SessionEnd of a run whose end is still running is the same end
+    // (SessionState.endInFlight). An end that has settled, its work done or
+    // not, leaves none: a later one runs again.
+    if (session?.endInFlight)
+        return session.endInFlight;
+    const end = endSession(state, payload, sessionId, session);
+    if (session) {
+        session.endInFlight = end;
+        const settled = () => { state.endSettled(sessionId, session, end); };
+        end.then(settled, settled);
+    }
     // A graceful shutdown waits for a session's end as for a turn's write
-    // (GlobalPluginState.drainAndShutdown, bounded), so an end that waits for a
-    // write about to be stored is not cut off when the store is closed. Until
+    // (GlobalPluginState.awaitPendingTasks, bounded), so an end that waits for
+    // a write about to be stored is not cut off when the store is closed. Until
     // 0.9.4 it was, and its row kept the end's claim.
     state.registerPendingTask(end);
     return end;
 }
-async function endSession(state, payload) {
-    const sessionId = payload.session_id ?? "default";
-    const session = state.getSession(sessionId);
+async function endSession(state, payload, sessionId, session) {
     if (!session)
         return {};
     // From here on a session start or a prompt of this id is the next run of
@@ -46,6 +58,13 @@ async function endSession(state, payload) {
     // end keeps this run's row, task, project and counts, and removes from
     // memory only this state (removeSession with it, below).
     session.ending = true;
+    // The end's two waits for its turn writes share one budget, which the
+    // first of them starts; a shutdown that begins ends either wait at once.
+    let waitUntil;
+    const waitForTurns = () => {
+        waitUntil ??= Date.now() + TURN_WRITE_WAIT_MS;
+        return session.settleTurnWrites(Math.max(0, waitUntil - Date.now()), state.shutdownSignal);
+    };
     log.info(`Session end: ${sessionId}`);
     const { store } = state;
     if (!store.isAvailable())
@@ -80,7 +99,7 @@ async function endSession(state, payload) {
     // none, with its prompt held as under way): the end waits for its turn
     // writes, as it does below before it counts, and then looks again.
     if (!session.surrealSessionId)
-        await session.settleTurnWrites(TURN_WRITE_WAIT_MS);
+        await waitForTurns();
     // The atomic DB claim is now the single source of truth for "this session
     // has been cleaned up". Without a surrealSessionId there is no row to claim,
     // so just bail — there's nothing to queue against.
@@ -94,17 +113,24 @@ async function endSession(state, payload) {
     // no drain, and what the session said afterwards has to be queued here.
     // So does a row closed under it, with no claimant recorded, by code of a
     // version before 0.9.4 at work on the same database.
+    // The row this end claims, closes and queues under. Named once: a session
+    // start of the same run (a compaction's) can give the state a new row while
+    // the end waits, and that row is not the one this end holds.
+    const rowId = session.surrealSessionId;
     let won = false;
     try {
-        won = await store.claimSessionForCleanup(session.surrealSessionId, "session_end");
+        won = await store.claimSessionForCleanup(rowId, "session_end");
     }
     catch (e) {
         swallow.warn("sessionEnd:claim", e);
         // Claim failed for an unexpected reason — don't proceed. The session is
-        // left in memory, as when the store is not available above: its row,
-        // used a moment ago, is then cleaned up by the first session start two
-        // hours or more after this end, which queues its extraction (the
-        // release notes of 0.9.4, Known limits).
+        // left in memory, marked as ending, as when the store is not available
+        // above. If the conversation goes on, its next prompt or session start
+        // gets a state of its own, the row is no longer named as running, and
+        // the next session start's cleanup takes it (once the row is two minutes
+        // old) and queues its extraction. If it does not, the row is taken by the
+        // first session start two hours or more after this end (the release
+        // notes of 0.9.4, Known limits).
         return {};
     }
     if (!won) {
@@ -151,7 +177,7 @@ async function endSession(state, payload) {
     // turn whose hook has not started its write yet included, and a write that
     // starts during the wait); a prompt still under way after that counts as
     // the prompt it will be.
-    await session.settleTurnWrites(TURN_WRITE_WAIT_MS);
+    await waitForTurns();
     const userWriting = session.turnWritesUnderWay("user");
     const writing = session.turnWritesUnderWay();
     let userTurns = session.userTurnCount;
@@ -189,7 +215,7 @@ async function endSession(state, payload) {
             data: {
                 work_type: "coalesced_extraction",
                 session_id: session.sessionId,
-                surreal_session_id: session.surrealSessionId,
+                surreal_session_id: rowId,
                 task_id: session.taskId,
                 project_id: session.projectId,
                 payload: {
@@ -224,7 +250,7 @@ async function endSession(state, payload) {
             data: {
                 work_type: "causal_graduate",
                 session_id: session.sessionId,
-                surreal_session_id: session.surrealSessionId,
+                surreal_session_id: rowId,
                 task_id: session.taskId,
                 project_id: session.projectId,
                 priority: 7,
@@ -240,7 +266,7 @@ async function endSession(state, payload) {
             data: {
                 work_type: soulWorkType,
                 session_id: session.sessionId,
-                surreal_session_id: session.surrealSessionId,
+                surreal_session_id: rowId,
                 task_id: session.taskId,
                 project_id: session.projectId,
                 priority: 0,
@@ -267,7 +293,7 @@ async function endSession(state, payload) {
     // refusal counted as a failure, and the row was then claimed and released
     // by the cleanup at every session start for as long as the item waited.)
     if (failed.length === results.length && results.length > 0) {
-        await store.releaseSessionClaim(session.surrealSessionId, "session_end").catch(e => swallow("sessionEnd:release", e));
+        await store.releaseSessionClaim(rowId, "session_end").catch(e => swallow("sessionEnd:release", e));
         log.info(`Session end: all ${results.length} CREATEs failed for ${sessionId}; released claim`);
         state.removeSession(sessionId, session);
         return {};
@@ -338,9 +364,9 @@ async function endSession(state, payload) {
     // path — a transient SurrealDB blip shouldn't leave the cleanup_claim_token
     // stranded on the row when one quick retry would clear it. swallow.warn
     // fires only after both attempts fail.
-    await store.clearSessionClaim(session.surrealSessionId, "session_end").catch(async (e1) => {
+    await store.clearSessionClaim(rowId, "session_end").catch(async (e1) => {
         await new Promise(r => setTimeout(r, 1000));
-        await store.clearSessionClaim(session.surrealSessionId, "session_end").catch(e2 => {
+        await store.clearSessionClaim(rowId, "session_end").catch(e2 => {
             // swallow.warn does String(err) for non-Error → "[object Object]".
             // Build a synthetic Error so both attempts surface in the warn line.
             const combined = new Error(`first=${e1 instanceof Error ? e1.message : String(e1)} | retry=${e2 instanceof Error ? e2.message : String(e2)}`);

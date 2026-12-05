@@ -691,6 +691,11 @@ export async function startUiServer(state: GlobalPluginState, authToken: string)
 
 export async function stopUiServer(): Promise<void> {
   if (!uiServer) return;
+  // A request still being answered (a read of the graph can take until the
+  // query deadline) would hold close() until it was: the UI is read-only, and
+  // its connections are ended at once, as the hook API's are. Until 0.9.4 a
+  // shutdown could wait for one past the daemon's watchdog.
+  uiServer.closeAllConnections();
   await new Promise<void>((resolve) => uiServer!.close(() => resolve()));
   uiServer = null;
 }

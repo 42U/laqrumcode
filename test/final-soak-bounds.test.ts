@@ -877,7 +877,7 @@ describe("D2 — auth-token self-heal and the proxy's 401 warning (finding 6)", 
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
     if (savedUi === undefined) delete process.env.LAQRUMCODE_UI; else process.env.LAQRUMCODE_UI = savedUi;
   });
-  const fakeState = { store: { isAvailable: () => false } } as unknown as GlobalPluginState;
+  const fakeState = { store: { isAvailable: () => false }, registerPendingTask: () => {} } as unknown as GlobalPluginState;
 
   it("recreates a deleted token file with the live token", async () => {
     const home = tmp("fsb-tok-");

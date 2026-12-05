@@ -9,6 +9,42 @@ import { makeCooldownState } from "./observability.js";
  *  long its current row is left alone. The stale-session reaper's span. */
 export const SESSION_RUNNING_GRACE_MS = 2 * 60 * 60_000;
 
+/** Wait for the promises `list` gives, in rounds, each for those under way
+ *  that no round before it waited for: one added during the wait is waited
+ *  for by the next round, and the wait ends when a round finds none, when
+ *  timeoutMs has passed, or when `until` settles, whichever comes first. A
+ *  promise that rejects counts as settled. It never goes round without
+ *  waiting: were a settled promise still listed, waiting for every listed one
+ *  again would never yield to the event loop, and no timer, its own bound
+ *  included, would fire. */
+export async function settleInRounds(
+  list: () => Iterable<Promise<unknown>>,
+  timeoutMs: number,
+  until?: Promise<unknown>,
+): Promise<void> {
+  const waited = new Set<Promise<unknown>>();
+  const next = () => [...list()].filter((p) => !waited.has(p));
+  let round = next();
+  if (round.length === 0) return;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = new Promise<void>((resolve) => {
+    timer = setTimeout(() => { stopped = true; resolve(); }, Math.max(0, timeoutMs));
+    timer.unref?.();
+    const halt = () => { stopped = true; resolve(); };
+    until?.then(halt, halt);
+  });
+  try {
+    while (!stopped && round.length > 0) {
+      for (const p of round) waited.add(p);
+      await Promise.race([Promise.allSettled(round), stop]);
+      round = next();
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // --- Per-session mutable state ---
 
 const DEFAULT_TOOL_LIMIT = 10;
@@ -53,6 +89,13 @@ export class SessionState {
    *  is a new one, never the conversation's newest: that is the ending run's,
    *  which its end may not have claimed yet. */
   afterEnd = false;
+
+  /** The session's end while it is running (handleSessionEnd), cleared when
+   *  it settles. A second SessionEnd of the run meanwhile is the same end and
+   *  gets this promise: until 0.9.4 it lost the claim to the first, removed
+   *  the state from memory while the first was still waiting for the run's
+   *  turns, and a Stop of the run that came after that was not stored. */
+  endInFlight?: Promise<unknown>;
 
   /** The turn writes of this session that are still under way (ingestTurn
    *  registers each one, and holdTurnWrite one whose hook has not started it
@@ -105,34 +148,12 @@ export class SessionState {
 
   /** Wait until none of this session's turn writes is under way, those that
    *  start meanwhile included (a held turn whose write then starts), or until
-   *  timeoutMs has passed, whichever comes first. A write that fails counts as
-   *  settled. */
-  async settleTurnWrites(timeoutMs: number): Promise<void> {
-    if (this.turnWrites.size === 0) return;
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<void>((resolve) => {
-      timer = setTimeout(() => { timedOut = true; resolve(); }, timeoutMs);
-      timer.unref?.();
-    });
-    try {
-      // Each round waits for the writes under way that no round before it
-      // waited for: one that starts during the wait (a held turn whose write
-      // then starts) is waited for by the next round, and the wait ends when
-      // a round finds none. It never goes round without waiting: a write that
-      // has settled leaves the map (trackTurnWrite), but were one still
-      // listed, waiting for every listed write again would never yield to the
-      // event loop.
-      const waited = new Set<Promise<unknown>>();
-      while (!timedOut) {
-        const round = [...this.turnWrites.keys()].filter((w) => !waited.has(w));
-        if (round.length === 0) break;
-        for (const w of round) waited.add(w);
-        await Promise.race([Promise.allSettled(round), timeout]);
-      }
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+   *  timeoutMs has passed, or until `until` settles (a shutdown that has
+   *  begun: GlobalPluginState.shutdownSignal), whichever comes first. A write
+   *  that fails counts as settled. A write that has settled leaves the map
+   *  (trackTurnWrite); the wait goes in rounds (settleInRounds). */
+  async settleTurnWrites(timeoutMs: number, until?: Promise<unknown>): Promise<void> {
+    await settleInRounds(() => this.turnWrites.keys(), timeoutMs, until);
   }
 
   /** Monotonic count of UserPromptSubmit events handled for this session.
@@ -345,6 +366,20 @@ export class GlobalPluginState {
   schemaApplied = false;
   private sessions = new Map<string, SessionState>();
 
+  /** States the next run of their conversation replaced while their end was
+   *  still running (getOrCreateSession, replaceEnding), by session key, until
+   *  that end settles (endSettled). A Stop of the ending run that comes after
+   *  the replacement belongs here, not to the next run (sessionForAnswer). */
+  private readonly endingSessions = new Map<string, SessionState>();
+
+  private shutdownBegun = false;
+  private resolveShutdown!: () => void;
+  /** Settles when a shutdown begins (beginShutdown). A session's end stops
+   *  waiting for its turn writes then, so that it claims, queues and closes
+   *  its row while the daemon still waits for it: until 0.9.4 an end could
+   *  wait ten seconds for a write while the shutdown waited three. */
+  readonly shutdownSignal: Promise<void> = new Promise<void>((resolve) => { this.resolveShutdown = resolve; });
+
   /** K1 backstop: hard cap on the in-memory sessions Map. The periodic reaper
    *  ({@link reapStaleSessions}, armed from daemon/index.ts) handles the normal
    *  case, but a deterministic leak (a code path that creates sessions faster
@@ -429,6 +464,9 @@ export class GlobalPluginState {
     let afterEnd = false;
     if (session?.ending && opts.replaceEnding) {
       this.sessions.delete(sessionKey);
+      // Its end, while it runs, still holds it: a late Stop of that run is
+      // stored on it (sessionForAnswer).
+      if (session.endInFlight) this.endingSessions.set(sessionKey, session);
       this.fireSessionRemovedCallbacks(session.sessionId, session.surrealSessionId);
       session = undefined;
       afterEnd = true;
@@ -447,6 +485,14 @@ export class GlobalPluginState {
       // delete+re-insert trick embeddings.ts uses for its L1 cache. Without
       // this the cap dropped the longest-LIVED active session first (FIFO),
       // silently resetting a live mid-conversation session.
+      //
+      // A state whose end is running can be evicted too. A prompt of the
+      // next run with no session start then makes a state that is not marked
+      // afterEnd, and is put on the conversation's newest open row: the
+      // ending run's if its end has not claimed it yet. With a row, the end's
+      // first database call is that claim, and a row a session's own end has
+      // claimed is never given to a new run (SurrealStore.ensureSessionRow);
+      // the cap would have to be reached during that one call.
       while (this.sessions.size >= this.maxSessions) {
         const coldestKey = this.sessions.keys().next().value;
         if (coldestKey === undefined) break;
@@ -467,6 +513,35 @@ export class GlobalPluginState {
       this.sessions.set(sessionKey, session);
     }
     return session;
+  }
+
+  /** The end of the run this state belongs to has settled (handleSessionEnd):
+   *  the state no longer has an end in flight, and is no longer where a late
+   *  Stop of that run goes. Only the end named by `end` clears it. */
+  endSettled(sessionKey: string, session: SessionState, end: Promise<unknown>): void {
+    if (session.endInFlight !== end) return;
+    session.endInFlight = undefined;
+    if (this.endingSessions.get(sessionKey) === session) this.endingSessions.delete(sessionKey);
+  }
+
+  /** The state a Stop of this id belongs to. A Stop answers a prompt of its
+   *  own run; when the state in memory is a next run that has had no prompt
+   *  yet (none counted, none under way) while the previous run's end is still
+   *  running, the Stop is that run's: its answer is stored on that run's row
+   *  and counted by its end, and the next run's token counts and staged
+   *  metrics are left alone. Until 0.9.4 such a Stop was taken for the next
+   *  run's. */
+  sessionForAnswer(sessionKey: string): SessionState | undefined {
+    const ending = this.endingSessions.get(sessionKey);
+    const session = this.getSession(sessionKey);
+    if (ending && (!session || (session.promptSeq === 0 && session.turnWritesUnderWay("user") === 0))) return ending;
+    return session;
+  }
+
+  /** Whether an end of this conversation is still running: the end of the
+   *  state in memory, or of one the next run replaced (endingSessions). */
+  endInFlightFor(sessionKey: string): boolean {
+    return this.endingSessions.has(sessionKey) || this.sessions.get(sessionKey)?.endInFlight !== undefined;
   }
 
   /** Current number of live in-memory sessions. Exposed for the periodic
@@ -651,52 +726,57 @@ export class GlobalPluginState {
   }
 
   /**
-   * R3: await all currently-registered detached tasks, bounded by timeoutMs so
-   * a wedged task can't hang shutdown past the daemon's 8s watchdog. Uses
-   * allSettled (a rejected eval must not abort the drain) raced against a
-   * timer. Snapshots the set up front; tasks registered after the call begins
-   * are not awaited (shutdown is in progress — no new Stop hooks should arrive).
+   * R3: wait for the registered detached tasks, bounded by timeoutMs so a
+   * wedged task can't hang shutdown past the daemon's 8s watchdog. A rejected
+   * task counts as settled. Tasks registered during the wait (a hook in
+   * flight that starts a turn write, an end that registers itself) are waited
+   * for too, in rounds (settleInRounds); until 0.9.4 only those registered
+   * when the wait began were.
    */
   async awaitPendingTasks(timeoutMs = 3_000): Promise<void> {
-    const tasks = [...this.pendingTasks];
-    if (tasks.length === 0) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, timeoutMs);
-      timer.unref?.();
-    });
-    try {
-      await Promise.race([Promise.allSettled(tasks), timeout]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    await settleInRounds(() => this.pendingTasks, timeoutMs);
+  }
+
+  /** A shutdown has begun: the sessions' ends stop waiting for their turn
+   *  writes (shutdownSignal). Called first by the daemon's graceful exit and
+   *  by drainAndShutdown. */
+  beginShutdown(): void {
+    if (this.shutdownBegun) return;
+    this.shutdownBegun = true;
+    this.resolveShutdown();
+  }
+
+  get isShuttingDown(): boolean {
+    return this.shutdownBegun;
   }
 
   /**
-   * The last part of a graceful shutdown: wait for the registered tasks (the
-   * turn writes and session ends under way, Stop's retrieval evaluation),
-   * then close the shared resources (shutdown). The wait is maxWaitMs at
-   * most, and with a deadline (the daemon's watchdog) no more than what is
-   * left before it once closeReserveMs is kept for the closes that follow;
-   * nothing is waited for when that is nothing. Until 0.9.4 the daemon waited
-   * three seconds whatever the steps before it had taken, and its watchdog
-   * could end the process before the store was closed; the single-process
-   * server waited for nothing.
+   * The single-process server's shutdown (mcp-server.ts): begin the shutdown,
+   * wait for the registered tasks (the hooks in flight, the turn writes and
+   * session ends under way, Stop's retrieval evaluation), maxWaitMs at most,
+   * then close the shared resources (shutdown). Until 0.9.4 this server
+   * waited for none of it. The daemon's graceful exit runs the same steps
+   * within its watchdog's deadline (daemon/graceful-exit.ts).
    */
-  async drainAndShutdown(opts: { deadline?: number; closeReserveMs?: number; maxWaitMs?: number } = {}): Promise<void> {
-    const maxWaitMs = opts.maxWaitMs ?? 3_000;
-    const waitMs = opts.deadline === undefined
-      ? maxWaitMs
-      : Math.min(maxWaitMs, Math.max(0, opts.deadline - Date.now() - (opts.closeReserveMs ?? 0)));
-    if (waitMs > 0) await this.awaitPendingTasks(waitMs);
+  async drainAndShutdown(maxWaitMs = 3_000): Promise<void> {
+    this.beginShutdown();
+    await this.awaitPendingTasks(maxWaitMs);
     await this.shutdown();
   }
 
-  /** Shut down all shared resources. */
+  /** Shut down all shared resources: the two stores first, together (each
+   *  bounded by STORE_CLOSE_TIMEOUT_MS), then the embedding model. Until
+   *  0.9.4 the model went first, and freeing it waits for an embedding still
+   *  being computed (a turn's, cut off by the shutdown), which could take the
+   *  stores' time before the watchdog. */
   async shutdown(): Promise<void> {
+    this.beginShutdown();
     this.sessions.clear();
+    this.endingSessions.clear();
+    await Promise.allSettled([
+      this.maintenanceStore ? this.maintenanceStore.dispose() : Promise.resolve(),
+      this.store.dispose(),
+    ]);
     await this.embeddings.dispose();
-    if (this.maintenanceStore) { try { await this.maintenanceStore.dispose(); } catch { /* best-effort */ } }
-    await this.store.dispose();
   }
 }

@@ -354,7 +354,10 @@ export declare class DaemonServer {
      *  with a JSON-RPC error to anything still pending at timeout, THEN (4) end
      *  client sockets. Store/embeddings stay alive (the caller disposes them
      *  AFTER close() resolves) until in-flight handlers finish. */
-    close(): Promise<void>;
+    close(opts?: {
+        drainTimeoutMs?: number;
+        endGraceMs?: number;
+    }): Promise<void>;
     /** Poll until rpcsInFlight hits 0 or the timeout elapses. Short poll
      *  interval keeps shutdown snappy when handlers finish quickly; the bound
      *  guarantees we never wait forever on a wedged handler. */

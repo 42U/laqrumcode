@@ -35,6 +35,7 @@ function makeFakes(surrealSessionId = "session:abc123drain") {
     getSession: vi.fn(() => session),
     removeSession,
     registerPendingTask: vi.fn(),
+    endSettled: vi.fn(),
     config: { paths: { cacheDir: "/tmp/kc-test-cache" } },
     store: {
       isAvailable: () => true,

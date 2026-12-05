@@ -462,10 +462,18 @@ export function registerHookHandler(event, handler) {
  *  return {} (the same response the pre-extraction catch produced), keeping the
  *  user's turn unblocked — the known-good hook fail-open boundary. The deadline
  *  case is logged distinctly so ops can name "the loop was held and we cut it
- *  loose" when other sessions report slow hooks. Exported via __testing. */
+ *  loose" when other sessions report slow hooks. Exported via __testing.
+ *
+ *  The handler's work is registered with the daemon while it runs: a hook in
+ *  flight is work the daemon's graceful exit waits for, bounded
+ *  (GlobalPluginState.awaitPendingTasks), so a session start's cleanup, for
+ *  one, is not cut off between its claims and its writes. Until 0.9.4 only
+ *  the work a hook had registered itself was waited for. */
 async function dispatchHookWithDeadline(handler, state, payload, event, deadlineMs = HOOK_HANDLER_DEADLINE_MS) {
     try {
-        return await raceWithDeadline(handler(state, payload), deadlineMs, `hook handler ${event}`);
+        const work = handler(state, payload);
+        state.registerPendingTask(work);
+        return await raceWithDeadline(work, deadlineMs, `hook handler ${event}`);
     }
     catch (err) {
         // Surface the failure through /health/detailed's last_error_ms_ago BEFORE

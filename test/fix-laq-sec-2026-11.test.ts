@@ -1168,7 +1168,7 @@ describe("LAQ-SEC-013 / 002: hook proxy ↔ hook API", () => {
       child.stdin.end(JSON.stringify(payload));
     });
   }
-  const fakeState = { store: { isAvailable: () => false } } as any;
+  const fakeState = { store: { isAvailable: () => false }, registerPendingTask: () => {} } as any;
 
   async function startApi(home: string, sock?: string) {
     setEnv("HOME", home);

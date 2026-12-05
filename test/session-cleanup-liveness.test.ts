@@ -405,12 +405,20 @@ describe("a session's end and the next run of its conversation, in memory", () =
     const { handleStop } = await import("../src/hook-handlers/stop.js");
     const state = plainState();
     const session = state.getOrCreateSession("conv-f", "conv-f");
-    session.resetTurn = () => { throw new Error("a failure before the prompt's write"); };
+    let resets = 0;
+    session.resetTurn = () => { resets++; throw new Error("a failure before the prompt's write"); };
     await handleUserPromptSubmit(state, { session_id: "conv-f", cwd: cache, prompt: "a prompt whose hook fails", hook_event_name: "UserPromptSubmit" }).catch(() => undefined);
+    expect(resets, "the prompt's hook failed where it was made to").toBe(1);
     expect(session.turnWritesUnderWay()).toBe(0);
+    // The prompt's hook gave the session its directory; without one, the Stop
+    // reads its payload's, and fails there.
+    session.cwd = "";
+    let reads = 0;
     const payload: Record<string, unknown> = { session_id: "conv-f", hook_event_name: "Stop" };
-    Object.defineProperty(payload, "cwd", { get() { throw new Error("a failure before the answer's write"); } });
-    await handleStop(state, payload).catch(() => undefined);
+    Object.defineProperty(payload, "cwd", { get() { reads++; throw new Error("a failure before the answer's write"); } });
+    let failed = false;
+    await handleStop(state, payload).catch(() => { failed = true; });
+    expect([reads > 0, failed], "the Stop failed where it was made to").toEqual([true, true]);
     expect(session.turnWritesUnderWay()).toBe(0);
   });
 
@@ -463,31 +471,26 @@ describe("a session's end and the next run of its conversation, in memory", () =
     expect(state.pendingTaskCount).toBe(0);
   });
 
-  it("a shutdown waits three seconds at most, and no more than is left before its deadline once the closes have their time", async () => {
+  it("the single-process server's shutdown begins the shutdown, waits three seconds at most for the registered work, then closes", async () => {
     const state = plainState();
-    const shutdown = vi.spyOn(state, "shutdown").mockResolvedValue(undefined);
+    const order: string[] = [];
+    const shutdown = vi.spyOn(state, "shutdown").mockImplementation(async () => { order.push(`shutdown:${state.isShuttingDown}`); });
     const waited: number[] = [];
-    const awaitTasks = vi.spyOn(state, "awaitPendingTasks").mockImplementation(async (ms?: number) => { waited.push(ms ?? -1); });
+    const awaitTasks = vi.spyOn(state, "awaitPendingTasks").mockImplementation(async (ms?: number) => { order.push(`wait:${state.isShuttingDown}`); waited.push(ms ?? -1); });
+    expect(state.isShuttingDown).toBe(false);
     await state.drainAndShutdown();
-    await state.drainAndShutdown({ deadline: Date.now() + 60_000, closeReserveMs: 4_500 });
-    await state.drainAndShutdown({ deadline: Date.now() + 2_000, closeReserveMs: 500 });
-    await state.drainAndShutdown({ deadline: Date.now() + 1_000, closeReserveMs: 4_500 });
-    await state.drainAndShutdown({ maxWaitMs: 100 });
-    expect(waited.slice(0, 2)).toEqual([3_000, 3_000]);
-    expect(waited[2]).toBeGreaterThan(1_300);
-    expect(waited[2]).toBeLessThanOrEqual(1_500);
-    expect(waited[3], "nothing left: no wait").toBe(100);
-    expect(waited).toHaveLength(4);
-    expect(shutdown).toHaveBeenCalledTimes(5);
+    await state.drainAndShutdown(100);
+    expect(waited).toEqual([3_000, 100]);
+    expect(order).toEqual(["wait:true", "shutdown:true", "wait:true", "shutdown:true"]);
     awaitTasks.mockRestore();
     // With a task that never settles, the real wait ends at the budget.
     state.registerPendingTask(new Promise(() => { /* never settles */ }));
     const t0 = Date.now();
-    await state.drainAndShutdown({ deadline: Date.now() + 300, closeReserveMs: 100 });
+    await state.drainAndShutdown(200);
     const took = Date.now() - t0;
     expect(took).toBeGreaterThanOrEqual(150);
     expect(took).toBeLessThan(1_500);
-    expect(shutdown).toHaveBeenCalledTimes(6);
+    expect(shutdown).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -929,6 +932,7 @@ function endingSession(st: SurrealStore, turns = 3) {
     getSession: (k: string) => (k === "conv-1" ? session : undefined),
     removeSession,
     registerPendingTask: () => {},
+    endSettled: () => {},
   } as unknown as GlobalPluginState;
   return { state, session, removeSession };
 }
@@ -1165,7 +1169,7 @@ describe("the hooks of a running session", () => {
     const session = new SessionState("conv-p", "conv-p");
     Object.assign(session, { surrealSessionId: "session:p1", projectId: "project:p1", agentId: "agent:a1" });
     const { store, calls } = recordingStore({ getPreviousSessionTurns: async () => [], upsertTurn: async () => "turn:1", relate: async () => true });
-    const state = { store, embeddings: { isAvailable: () => false }, getSession: () => session, getOrCreateSession: () => session, registerPendingTask: () => {} } as unknown as GlobalPluginState;
+    const state = { store, embeddings: { isAvailable: () => false }, getSession: () => session, getOrCreateSession: () => session, registerPendingTask: () => {}, endSettled: () => {} } as unknown as GlobalPluginState;
     // `* ` is the bypass sigil: the turn is stored, retrieval is skipped.
     await handleUserPromptSubmit(state, { session_id: "conv-p", cwd: cache, prompt: "* a prompt of a session that is running" });
     await wait(20);
@@ -1178,7 +1182,7 @@ describe("the hooks of a running session", () => {
     const session = new SessionState("conv-s", "conv-s");
     Object.assign(session, { surrealSessionId: "session:s1", projectId: "project:p1", cwd: cache });
     const { store, calls } = recordingStore();
-    const state = { store, embeddings: { isAvailable: () => false }, config: { paths: { cacheDir: cache } }, getSession: () => session } as unknown as GlobalPluginState;
+    const state = { store, embeddings: { isAvailable: () => false }, config: { paths: { cacheDir: cache } }, getSession: () => session, sessionForAnswer: () => session } as unknown as GlobalPluginState;
     await handleStop(state, { session_id: "conv-s", cwd: cache, hook_event_name: "Stop" });
     await wait(20);
     expect(calls.addSessionTokens).toEqual([["session:s1", 0, 0]]);
@@ -1839,13 +1843,33 @@ describe("against a database: the end of a session the daemon made again", () =>
     }
   });
 
-  /** Makes one of the store's methods take ms longer, until the function returned is called. */
-  function slowDown(name: "stampSessionProject" | "ensureSessionRow" | "claimSessionForCleanup" | "upsertTurn", ms: number): () => void {
+  type Slowed = "stampSessionProject" | "ensureSessionRow" | "claimSessionForCleanup" | "upsertTurn" | "createTask" | "ensureAgent";
+  /** Makes one of the store's methods take ms longer (only its first call,
+   *  with `first`), until the function returned is called. */
+  function slowDown(name: Slowed, ms: number, first = false): () => void {
     const target = store as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
     const own = target[name].bind(store);
-    target[name] = async (...a: unknown[]) => { await new Promise((r) => setTimeout(r, ms)); return own(...a); };
+    let calls = 0;
+    target[name] = async (...a: unknown[]) => {
+      if (!first || calls++ === 0) await new Promise((r) => setTimeout(r, ms));
+      return own(...a);
+    };
     return () => { delete target[name]; };
   }
+  /** Makes the first call of one of the store's methods fail. */
+  function failFirst(name: "claimSessionForCleanup"): () => void {
+    const target = store as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const own = target[name].bind(store);
+    let calls = 0;
+    target[name] = async (...a: unknown[]) => {
+      if (calls++ === 0) throw new Error("no answer from the database");
+      return own(...a);
+    };
+    return () => { delete target[name]; };
+  }
+  /** The answers stored on a row. */
+  const answersOn = async (rowId: string) => (await store!.queryFirst<{ count: number }>(
+    `SELECT count() AS count FROM turn WHERE role = 'assistant' AND id IN (SELECT VALUE in FROM part_of WHERE out = type::record($r)) GROUP ALL`, { r: rowId }))[0]?.count ?? 0;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
   itDb("an end that comes while a prompt's hook is still resolving its session's project waits for the prompt and counts it: after an extraction that read all before it, and below two alike", async () => {
@@ -2001,6 +2025,125 @@ describe("against a database: the end of a session the daemon made again", () =>
     expect(await rowState(next.surrealSessionId)).toEqual(OPEN);
     expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 2 }]);
     expect(st.getSession(conv)).toBe(next);
+  });
+
+  itDb("a resume whose session start began before the end: the end queues, closes and removes only its own, and the resumed run keeps its state and row", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const conv = `live-${uniq()}`;
+    const st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const first = st.getSession(conv)!;
+    const mine = first.surrealSessionId;
+    for (let i = 1; i <= 3; i++) await prompt(st, conv, i, i);
+    // The resume's start makes its task (400 ms); the end comes meanwhile.
+    const restore = slowDown("createTask", 400);
+    try {
+      const starting = handleSessionStart(st, { session_id: conv, cwd: cache, source: "resume", hook_event_name: "SessionStart" });
+      await sleep(50);
+      const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      await Promise.all([starting, ending]);
+    } finally { restore(); }
+    const resumed = st.getSession(conv)!;
+    expect(resumed).not.toBe(first);
+    const theirs = resumed.surrealSessionId;
+    expect(theirs).toBeTruthy();
+    expect(theirs).not.toBe(mine);
+    expect(first.surrealSessionId).toBe(mine);
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
+    expect(await rowState(mine), "closed by its end, its claim finished").toEqual(closedBy("session_end"));
+    expect(await rowState(theirs)).toEqual(OPEN);
+  });
+
+  itDb("a prompt of the ending run that makes its row after the resumed run's start made one is put on a row of its own", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const conv = `live-${uniq()}`;
+    let st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const mine = st.getSession(conv)!.surrealSessionId;
+    for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
+    // The daemon restarts: the next prompt makes the session again, and its
+    // row, which takes 800 ms; the end comes, then the resume's start, whose
+    // row is by then the conversation's newest.
+    st = daemon();
+    const restore = slowDown("ensureAgent", 800, true);
+    let resumed: SessionState;
+    try {
+      const hook = handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "* prompt 3 of the conversation", hook_event_name: "UserPromptSubmit" });
+      await sleep(50);
+      const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      await sleep(50);
+      await handleSessionStart(st, { session_id: conv, cwd: cache, source: "resume", hook_event_name: "SessionStart" });
+      resumed = st.getSession(conv)!;
+      await Promise.all([hook, ending]);
+    } finally { restore(); }
+    const theirs = resumed.surrealSessionId;
+    expect(theirs).toBeTruthy();
+    const pending = (await extractions(conv)).filter((e) => e.status === "pending");
+    expect(pending).toHaveLength(1);
+    expect([pending[0].turns, pending[0].row === theirs, pending[0].row === mine]).toEqual([3, false, false]);
+    expect(await rowState(pending[0].row)).toEqual(closedBy("session_end"));
+    expect(await rowState(theirs), "the resumed run's row is left alone").toEqual(OPEN);
+    expect(st.getSession(conv)).toBe(resumed);
+  });
+
+  itDb("an end whose claim fails: the next prompt gets a state and row of its own, and the next session start's cleanup takes the old row at once", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const conv = `live-${uniq()}`;
+    const st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const first = st.getSession(conv)!;
+    const mine = first.surrealSessionId;
+    // Started ten minutes ago, so a cleanup looks at it.
+    await store!.queryExec(`UPDATE ${mine} SET started_at = time::now() - 10m`);
+    for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
+    const restore = failFirst("claimSessionForCleanup");
+    try {
+      await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+    } finally { restore(); }
+    expect([st.getSession(conv), first.ending]).toEqual([first, true]);
+    expect(await rowState(mine)).toEqual(OPEN);
+    await prompt(st, conv, 3, 1);
+    const next = st.getSession(conv)!;
+    expect(next).not.toBe(first);
+    expect(next.surrealSessionId).not.toBe(mine);
+    expect(st.runningSessionRowIds()).toEqual([next.surrealSessionId]);
+    await runDeferredCleanup(store!, st.runningSessionRowIds());
+    expect((await extractions(conv)).map((e) => [e.status, e.row])).toEqual([["pending", mine]]);
+    expect((await rowState(mine)).by).toBe("deferred");
+  });
+
+  itDb("two ends of one run are one end, and a Stop of that run after a resume is stored on its row and counted", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleStop } = await import("../src/hook-handlers/stop.js");
+    const conv = `live-${uniq()}`;
+    const st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const first = st.getSession(conv)!;
+    const mine = first.surrealSessionId;
+    for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
+    // An extraction read everything stored so far: only the late answer is new.
+    await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: { turn_count: 2 }, priority: 1, status: "completed" }`, { c: conv });
+    first.lastAssistantText = "the answer of the second turn, stored after the resume";
+    const restore = slowDown("claimSessionForCleanup", 400);
+    let resumed: SessionState;
+    try {
+      const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      const again = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      expect(again).toBe(ending);
+      await sleep(30);
+      await handleSessionStart(st, { session_id: conv, cwd: cache, source: "resume", hook_event_name: "SessionStart" });
+      resumed = st.getSession(conv)!;
+      expect(resumed).not.toBe(first);
+      await handleStop(st, { session_id: conv, cwd: cache, hook_event_name: "Stop" });
+      await ending;
+    } finally { restore(); }
+    expect(await answersOn(mine)).toBe(1);
+    expect(await answersOn(resumed.surrealSessionId)).toBe(0);
+    expect((await extractions(conv)).filter((e) => e.status === "pending")).toEqual([{ status: "pending", row: mine, turns: 2 }]);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    expect(await rowState(resumed.surrealSessionId)).toEqual(OPEN);
+    expect(st.getSession(conv)).toBe(resumed);
   });
 
   itDb("a session of one prompt, with nothing stored before it, still queues no extraction", async () => {

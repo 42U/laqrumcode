@@ -6,6 +6,15 @@ import type { AdaptiveConfig } from "./orchestrator.js";
  *  for the cleanup that a session start runs (deferred-cleanup.ts): that
  *  long its current row is left alone. The stale-session reaper's span. */
 export declare const SESSION_RUNNING_GRACE_MS: number;
+/** Wait for the promises `list` gives, in rounds, each for those under way
+ *  that no round before it waited for: one added during the wait is waited
+ *  for by the next round, and the wait ends when a round finds none, when
+ *  timeoutMs has passed, or when `until` settles, whichever comes first. A
+ *  promise that rejects counts as settled. It never goes round without
+ *  waiting: were a settled promise still listed, waiting for every listed one
+ *  again would never yield to the event loop, and no timer, its own bound
+ *  included, would fire. */
+export declare function settleInRounds(list: () => Iterable<Promise<unknown>>, timeoutMs: number, until?: Promise<unknown>): Promise<void>;
 /** Per-session mutable state: turn counters, daemon refs, 5-pillar IDs, and adaptive config. */
 export declare class SessionState {
     readonly sessionId: string;
@@ -42,6 +51,12 @@ export declare class SessionState {
      *  is a new one, never the conversation's newest: that is the ending run's,
      *  which its end may not have claimed yet. */
     afterEnd: boolean;
+    /** The session's end while it is running (handleSessionEnd), cleared when
+     *  it settles. A second SessionEnd of the run meanwhile is the same end and
+     *  gets this promise: until 0.9.4 it lost the claim to the first, removed
+     *  the state from memory while the first was still waiting for the run's
+     *  turns, and a Stop of the run that came after that was not stored. */
+    endInFlight?: Promise<unknown>;
     /** The turn writes of this session that are still under way (ingestTurn
      *  registers each one, and holdTurnWrite one whose hook has not started it
      *  yet), with the role of the turn. UserPromptSubmit does not wait for its
@@ -69,9 +84,11 @@ export declare class SessionState {
     turnWritesUnderWay(role?: "user" | "assistant"): number;
     /** Wait until none of this session's turn writes is under way, those that
      *  start meanwhile included (a held turn whose write then starts), or until
-     *  timeoutMs has passed, whichever comes first. A write that fails counts as
-     *  settled. */
-    settleTurnWrites(timeoutMs: number): Promise<void>;
+     *  timeoutMs has passed, or until `until` settles (a shutdown that has
+     *  begun: GlobalPluginState.shutdownSignal), whichever comes first. A write
+     *  that fails counts as settled. A write that has settled leaves the map
+     *  (trackTurnWrite); the wait goes in rounds (settleInRounds). */
+    settleTurnWrites(timeoutMs: number, until?: Promise<unknown>): Promise<void>;
     /** Monotonic count of UserPromptSubmit events handled for this session.
      *  Unlike userTurnCount (bumped asynchronously after the turn row lands) this
      *  increments synchronously at the top of the hook, so context assembly can
@@ -221,6 +238,18 @@ export declare class GlobalPluginState {
     workspaceDir?: string;
     schemaApplied: boolean;
     private sessions;
+    /** States the next run of their conversation replaced while their end was
+     *  still running (getOrCreateSession, replaceEnding), by session key, until
+     *  that end settles (endSettled). A Stop of the ending run that comes after
+     *  the replacement belongs here, not to the next run (sessionForAnswer). */
+    private readonly endingSessions;
+    private shutdownBegun;
+    private resolveShutdown;
+    /** Settles when a shutdown begins (beginShutdown). A session's end stops
+     *  waiting for its turn writes then, so that it claims, queues and closes
+     *  its row while the daemon still waits for it: until 0.9.4 an end could
+     *  wait ten seconds for a write while the shutdown waited three. */
+    readonly shutdownSignal: Promise<void>;
     /** K1 backstop: hard cap on the in-memory sessions Map. The periodic reaper
      *  ({@link reapStaleSessions}, armed from daemon/index.ts) handles the normal
      *  case, but a deterministic leak (a code path that creates sessions faster
@@ -279,6 +308,21 @@ export declare class GlobalPluginState {
     getOrCreateSession(sessionKey: string, sessionId: string, opts?: {
         replaceEnding?: boolean;
     }): SessionState;
+    /** The end of the run this state belongs to has settled (handleSessionEnd):
+     *  the state no longer has an end in flight, and is no longer where a late
+     *  Stop of that run goes. Only the end named by `end` clears it. */
+    endSettled(sessionKey: string, session: SessionState, end: Promise<unknown>): void;
+    /** The state a Stop of this id belongs to. A Stop answers a prompt of its
+     *  own run; when the state in memory is a next run that has had no prompt
+     *  yet (none counted, none under way) while the previous run's end is still
+     *  running, the Stop is that run's: its answer is stored on that run's row
+     *  and counted by its end, and the next run's token counts and staged
+     *  metrics are left alone. Until 0.9.4 such a Stop was taken for the next
+     *  run's. */
+    sessionForAnswer(sessionKey: string): SessionState | undefined;
+    /** Whether an end of this conversation is still running: the end of the
+     *  state in memory, or of one the next run replaced (endingSessions). */
+    endInFlightFor(sessionKey: string): boolean;
     /** Current number of live in-memory sessions. Exposed for the periodic
      *  reaper's logging and for tests asserting the K1 size cap. */
     get sessionCount(): number;
@@ -381,29 +425,32 @@ export declare class GlobalPluginState {
     /** Number of detached background tasks not yet settled. Exposed for tests. */
     get pendingTaskCount(): number;
     /**
-     * R3: await all currently-registered detached tasks, bounded by timeoutMs so
-     * a wedged task can't hang shutdown past the daemon's 8s watchdog. Uses
-     * allSettled (a rejected eval must not abort the drain) raced against a
-     * timer. Snapshots the set up front; tasks registered after the call begins
-     * are not awaited (shutdown is in progress — no new Stop hooks should arrive).
+     * R3: wait for the registered detached tasks, bounded by timeoutMs so a
+     * wedged task can't hang shutdown past the daemon's 8s watchdog. A rejected
+     * task counts as settled. Tasks registered during the wait (a hook in
+     * flight that starts a turn write, an end that registers itself) are waited
+     * for too, in rounds (settleInRounds); until 0.9.4 only those registered
+     * when the wait began were.
      */
     awaitPendingTasks(timeoutMs?: number): Promise<void>;
+    /** A shutdown has begun: the sessions' ends stop waiting for their turn
+     *  writes (shutdownSignal). Called first by the daemon's graceful exit and
+     *  by drainAndShutdown. */
+    beginShutdown(): void;
+    get isShuttingDown(): boolean;
     /**
-     * The last part of a graceful shutdown: wait for the registered tasks (the
-     * turn writes and session ends under way, Stop's retrieval evaluation),
-     * then close the shared resources (shutdown). The wait is maxWaitMs at
-     * most, and with a deadline (the daemon's watchdog) no more than what is
-     * left before it once closeReserveMs is kept for the closes that follow;
-     * nothing is waited for when that is nothing. Until 0.9.4 the daemon waited
-     * three seconds whatever the steps before it had taken, and its watchdog
-     * could end the process before the store was closed; the single-process
-     * server waited for nothing.
+     * The single-process server's shutdown (mcp-server.ts): begin the shutdown,
+     * wait for the registered tasks (the hooks in flight, the turn writes and
+     * session ends under way, Stop's retrieval evaluation), maxWaitMs at most,
+     * then close the shared resources (shutdown). Until 0.9.4 this server
+     * waited for none of it. The daemon's graceful exit runs the same steps
+     * within its watchdog's deadline (daemon/graceful-exit.ts).
      */
-    drainAndShutdown(opts?: {
-        deadline?: number;
-        closeReserveMs?: number;
-        maxWaitMs?: number;
-    }): Promise<void>;
-    /** Shut down all shared resources. */
+    drainAndShutdown(maxWaitMs?: number): Promise<void>;
+    /** Shut down all shared resources: the two stores first, together (each
+     *  bounded by STORE_CLOSE_TIMEOUT_MS), then the embedding model. Until
+     *  0.9.4 the model went first, and freeing it waits for an embedding still
+     *  being computed (a turn's, cut off by the shutdown), which could take the
+     *  stores' time before the watchdog. */
     shutdown(): Promise<void>;
 }

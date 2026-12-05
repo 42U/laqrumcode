@@ -242,8 +242,13 @@ async function promptContext(state, payload, session, userPrompt, releaseHold) {
             }
             // A session made while its previous run's end was still running gets
             // a row of its own: the conversation's newest is that run's, and the
-            // end may not have claimed it yet (SessionState.afterEnd).
-            session.surrealSessionId = session.afterEnd
+            // end may not have claimed it yet (SessionState.afterEnd). So does a
+            // prompt of a run whose end began while this hook was getting to this
+            // point: the conversation's newest row can by now be the next run's,
+            // made by a session start that came during that end. The end waits
+            // for this prompt and then finds the row. (Until 0.9.4 the prompt was
+            // put on the next run's row, which the end then closed under it.)
+            session.surrealSessionId = session.afterEnd || session.ending
                 ? await state.store.createSession(session.agentId, session.sessionId, session.projectId || undefined)
                 : await state.store.ensureSessionRow(session.sessionId, session.agentId, session.projectId || undefined);
             log.info(`[user-prompt-submit] backfilled session row for ${sessionId} → ${session.surrealSessionId}`);
