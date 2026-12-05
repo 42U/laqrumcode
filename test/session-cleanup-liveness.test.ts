@@ -32,7 +32,7 @@
  *
  * The database tests need a SurrealDB (SURREAL_URL) and skip without one.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -48,6 +48,19 @@ vi.mock("../src/engine/handoff-file.js", async (original) => ({
   ...(await original<typeof import("../src/engine/handoff-file.js")>()),
   writeHandoffFileSync: vi.fn(),
 }));
+// A prompt's context can be held, to see what is under way while its hook
+// prepares it; with no gate set it is prepared as ever.
+const assembly = vi.hoisted(() => ({ gate: undefined as Promise<void> | undefined }));
+vi.mock("../src/context-assembler.js", async (original) => {
+  const real = await original<typeof import("../src/context-assembler.js")>();
+  return {
+    ...real,
+    assembleContextString: async (...a: Parameters<typeof real.assembleContextString>) => {
+      if (assembly.gate) await assembly.gate;
+      return real.assembleContextString(...a);
+    },
+  };
+});
 // Not under test: maintenance would start timers against a stand-in store.
 vi.mock("../src/engine/maintenance.js", () => ({ runBootstrapMaintenance: vi.fn() }));
 
@@ -83,6 +96,11 @@ afterAll(() => { rmSync(cache, { recursive: true, force: true }); });
 // ═════════════════════════════════════════════════════════════════════════
 // In memory: which sessions count as running
 // ═════════════════════════════════════════════════════════════════════════
+
+// A test that installs fake timers and then times out never reaches its own
+// finally: the timers are put back here, so the tests after it run on real
+// ones.
+afterEach(() => { vi.useRealTimers(); });
 
 function plainState(): GlobalPluginState {
   const config = { thresholds: { midSessionCleanupThreshold: 25_000 }, paths: { cacheDir: "/tmp" } } as unknown as MemoryConfig;
@@ -293,6 +311,183 @@ describe("a session's turn writes under way (SessionState, ingestTurn)", () => {
     expect([session.turnWritesUnderWay(), daemonState.pendingTaskCount]).toEqual([0, 0]);
     await filler;
     expect(upsertTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it("an answer's write is counted as an answer, not as a prompt", async () => {
+    const write = heldWrite();
+    const upsertTurn = vi.fn(async () => { await write.p; return "turn:2"; });
+    const st = { isAvailable: () => true, upsertTurn, relate: vi.fn(async () => true) } as unknown as SurrealStore;
+    const daemonState = new GlobalPluginState({ thresholds: { midSessionCleanupThreshold: 25_000 } } as never, st, { isAvailable: () => false } as never);
+    const session = daemonState.getOrCreateSession("conv-w", "conv-w");
+    const stored = ingestTurn(daemonState, session, "assistant", "an answer that is still being stored");
+    await tick();
+    expect([session.turnWritesUnderWay("assistant"), session.turnWritesUnderWay("user"), daemonState.pendingTaskCount]).toEqual([1, 0, 1]);
+    write.release();
+    await stored;
+    expect([session.turnWritesUnderWay(), daemonState.pendingTaskCount, session.userTurnCount]).toEqual([0, 0, 0]);
+  });
+
+  it("a turn held before its write has started is under way until the hook lets it go, at once and once", () => {
+    const s = new SessionState("conv-w", "conv-w");
+    const releasePrompt = s.holdTurnWrite("user");
+    const releaseAnswer = s.holdTurnWrite("assistant");
+    expect([s.turnWritesUnderWay(), s.turnWritesUnderWay("user"), s.turnWritesUnderWay("assistant")]).toEqual([2, 1, 1]);
+    releasePrompt();
+    // Let go synchronously: the write the hook starts next is not counted beside it.
+    expect([s.turnWritesUnderWay("user"), s.turnWritesUnderWay("assistant")]).toEqual([0, 1]);
+    releasePrompt();
+    expect(s.turnWritesUnderWay()).toBe(1);
+    releaseAnswer();
+    expect(s.turnWritesUnderWay()).toBe(0);
+  });
+
+  it("the wait follows every write under way: one that fails while another is still being stored, a slower one, and one that starts while it waits", async () => {
+    const s = new SessionState("conv-w", "conv-w");
+    let settled = false;
+    const failing = heldWrite(), slow = heldWrite();
+    s.trackTurnWrite("user", failing.p);
+    s.trackTurnWrite("assistant", slow.p);
+    const wait = s.settleTurnWrites(5_000).then(() => { settled = true; });
+    failing.fail(new Error("refused"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settled, "a failed write does not end the wait while another is under way").toBe(false);
+    // A hook held its turn and now starts the write: the wait follows it.
+    const release = s.holdTurnWrite("user");
+    slow.release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settled, "still a turn held").toBe(false);
+    const started = heldWrite();
+    s.trackTurnWrite("user", started.p);
+    release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settled, "the held turn's write is under way").toBe(false);
+    started.release();
+    await wait;
+    expect([settled, s.turnWritesUnderWay()]).toEqual([true, 0]);
+  });
+
+  it("the wait never goes round without waiting: a write that has settled but is still listed ends it at once", async () => {
+    const s = new SessionState("conv-w", "conv-w");
+    // trackTurnWrite drops a write as it settles, so the map is reached
+    // directly. Waiting for every listed write again, round after round,
+    // would never yield to the event loop: no timer, the wait's own bound
+    // included, would fire again.
+    (s as unknown as { turnWrites: Map<Promise<unknown>, string> }).turnWrites.set(Promise.resolve(), "user");
+    const t0 = Date.now();
+    await s.settleTurnWrites(5_000);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(s.turnWritesUnderWay("user"), "still listed, so counted as under way").toBe(1);
+  });
+
+  it("a compaction's flush counts the answer as under way while the prompt is being written", async () => {
+    const { handlePreCompact } = await import("../src/hook-handlers/pre-compact.js");
+    const prompt = heldWrite(), answer = heldWrite();
+    const upsertTurn = vi.fn(async (t: { role: string }) => { await (t.role === "user" ? prompt.p : answer.p); return `turn:${t.role}`; });
+    const st = { isAvailable: () => true, upsertTurn, relate: vi.fn(async () => true), getSessionTurnsRich: vi.fn(async () => []), createCompactionCheckpoint: vi.fn(async () => undefined) } as unknown as SurrealStore;
+    const daemonState = new GlobalPluginState({ thresholds: { midSessionCleanupThreshold: 25_000 } } as never, st, { isAvailable: () => false } as never);
+    const session = daemonState.getOrCreateSession("conv-w", "conv-w");
+    Object.assign(session, { lastUserText: "the last prompt of the conversation", lastAssistantText: "the last answer of the conversation" });
+    const flushed = handlePreCompact(daemonState, { session_id: "conv-w", hook_event_name: "PreCompact" });
+    await tick();
+    expect([session.turnWritesUnderWay("user"), session.turnWritesUnderWay("assistant")]).toEqual([1, 1]);
+    prompt.release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect([session.turnWritesUnderWay("user"), session.turnWritesUnderWay("assistant"), upsertTurn.mock.calls.length]).toEqual([0, 1, 2]);
+    answer.release();
+    await flushed;
+    expect(session.turnWritesUnderWay()).toBe(0);
+  });
+});
+
+describe("a session's end and the next run of its conversation, in memory", () => {
+  it("a prompt's hook or a Stop that fails before its write lets its turn go", async () => {
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const { handleStop } = await import("../src/hook-handlers/stop.js");
+    const state = plainState();
+    const session = state.getOrCreateSession("conv-f", "conv-f");
+    session.resetTurn = () => { throw new Error("a failure before the prompt's write"); };
+    await handleUserPromptSubmit(state, { session_id: "conv-f", cwd: cache, prompt: "a prompt whose hook fails", hook_event_name: "UserPromptSubmit" }).catch(() => undefined);
+    expect(session.turnWritesUnderWay()).toBe(0);
+    const payload: Record<string, unknown> = { session_id: "conv-f", hook_event_name: "Stop" };
+    Object.defineProperty(payload, "cwd", { get() { throw new Error("a failure before the answer's write"); } });
+    await handleStop(state, payload).catch(() => undefined);
+    expect(session.turnWritesUnderWay()).toBe(0);
+  });
+
+  it("a session start or a prompt during the end gets a state of its own; the end removes only the one it ends", () => {
+    const state = plainState();
+    const removed: Array<[string, string]> = [];
+    state.onSessionRemoved((id, row) => { removed.push([id, row]); });
+    const first = state.getOrCreateSession("conv-r", "conv-r");
+    first.surrealSessionId = "session:r1";
+    expect(state.getOrCreateSession("conv-r", "conv-r", { replaceEnding: true }), "not ending: the same state").toBe(first);
+    first.ending = true;
+    expect(state.getOrCreateSession("conv-r", "conv-r"), "a tool call's lookup does not replace it").toBe(first);
+    expect(state.getSession("conv-r")).toBe(first);
+    const next = state.getOrCreateSession("conv-r", "conv-r", { replaceEnding: true });
+    expect(next).not.toBe(first);
+    expect([next.ending, next.afterEnd, next.surrealSessionId, first.afterEnd]).toEqual([false, true, "", false]);
+    expect(removed, "the ending state is let go as a removal lets it go").toEqual([["conv-r", "session:r1"]]);
+    state.removeSession("conv-r", first);
+    expect(state.getSession("conv-r"), "the end's removal leaves the next run alone").toBe(next);
+    expect(removed).toHaveLength(1);
+    state.removeSession("conv-r", next);
+    expect(state.getSession("conv-r")).toBeUndefined();
+    expect(removed).toEqual([["conv-r", "session:r1"], ["conv-r", ""]]);
+    const again = state.getOrCreateSession("conv-r", "conv-r");
+    state.removeSession("conv-r");
+    expect(state.getSession("conv-r"), "without a state named, the entry goes").toBeUndefined();
+    expect(again.afterEnd).toBe(false);
+  });
+
+  it("an end is a pending task of the daemon; with no row yet it waits for its turns under way, then looks for the row again", async () => {
+    const off = offlineStore(() => []);
+    const state = new GlobalPluginState({ thresholds: { midSessionCleanupThreshold: 25_000 }, paths: { cacheDir: cache } } as never, off.store, { isAvailable: () => false } as never);
+    state.workspaceDir = cache;
+    const session = state.getOrCreateSession("conv-n", "conv-n");
+    // A prompt's hook is making the session's row, its prompt held.
+    const release = session.holdTurnWrite("user");
+    const ended = handleSessionEnd(state, { session_id: "conv-n", hook_event_name: "SessionEnd" });
+    expect([session.ending, state.pendingTaskCount]).toEqual([true, 1]);
+    let drained = false;
+    const drain = state.awaitPendingTasks(5_000).then(() => { drained = true; });
+    await new Promise((r) => setTimeout(r, 30));
+    expect([drained, off.queryFirst.mock.calls.length]).toEqual([false, 0]);
+    session.surrealSessionId = "session:abc";
+    release();
+    await ended;
+    await drain;
+    expect(drained).toBe(true);
+    expect(off.sent().map((c) => c[0]).filter((q) => String(q).startsWith("UPDATE session:abc SET cleanup_completed = true"))).toHaveLength(1);
+    expect(state.getSession("conv-n")).toBeUndefined();
+    expect(state.pendingTaskCount).toBe(0);
+  });
+
+  it("a shutdown waits three seconds at most, and no more than is left before its deadline once the closes have their time", async () => {
+    const state = plainState();
+    const shutdown = vi.spyOn(state, "shutdown").mockResolvedValue(undefined);
+    const waited: number[] = [];
+    const awaitTasks = vi.spyOn(state, "awaitPendingTasks").mockImplementation(async (ms?: number) => { waited.push(ms ?? -1); });
+    await state.drainAndShutdown();
+    await state.drainAndShutdown({ deadline: Date.now() + 60_000, closeReserveMs: 4_500 });
+    await state.drainAndShutdown({ deadline: Date.now() + 2_000, closeReserveMs: 500 });
+    await state.drainAndShutdown({ deadline: Date.now() + 1_000, closeReserveMs: 4_500 });
+    await state.drainAndShutdown({ maxWaitMs: 100 });
+    expect(waited.slice(0, 2)).toEqual([3_000, 3_000]);
+    expect(waited[2]).toBeGreaterThan(1_300);
+    expect(waited[2]).toBeLessThanOrEqual(1_500);
+    expect(waited[3], "nothing left: no wait").toBe(100);
+    expect(waited).toHaveLength(4);
+    expect(shutdown).toHaveBeenCalledTimes(5);
+    awaitTasks.mockRestore();
+    // With a task that never settles, the real wait ends at the budget.
+    state.registerPendingTask(new Promise(() => { /* never settles */ }));
+    const t0 = Date.now();
+    await state.drainAndShutdown({ deadline: Date.now() + 300, closeReserveMs: 100 });
+    const took = Date.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(150);
+    expect(took).toBeLessThan(1_500);
+    expect(shutdown).toHaveBeenCalledTimes(6);
   });
 });
 
@@ -733,6 +928,7 @@ function endingSession(st: SurrealStore, turns = 3) {
     workspaceDir: cache,
     getSession: (k: string) => (k === "conv-1" ? session : undefined),
     removeSession,
+    registerPendingTask: () => {},
   } as unknown as GlobalPluginState;
   return { state, session, removeSession };
 }
@@ -765,7 +961,7 @@ describe("a session's own end (handleSessionEnd)", () => {
     expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(writeHandoffFileSync).mock.calls[0][0]).toMatchObject({ sessionId: "conv-1", userTurnCount: 3 });
     expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
-    expect(removeSession).toHaveBeenCalledWith("conv-1");
+    expect(removeSession).toHaveBeenCalledWith("conv-1", state.getSession("conv-1"));
     expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
   });
 
@@ -825,7 +1021,7 @@ describe("a session's own end (handleSessionEnd)", () => {
     expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
     expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
-    expect(removeSession).toHaveBeenCalledWith("conv-1");
+    expect(removeSession).toHaveBeenCalledWith("conv-1", state.getSession("conv-1"));
     // One turn stored since (the answer of a turn that ran on): queued, by the end's own count.
     const one = standIn({ turns: 1 });
     await handleSessionEnd(endingSession(one.st, 3).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
@@ -900,7 +1096,7 @@ describe("a session's own end (handleSessionEnd)", () => {
       expect(s.created).toEqual([]);
       expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
       expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
-      expect(removeSession).toHaveBeenCalledWith("conv-1");
+      expect(removeSession).toHaveBeenCalledWith("conv-1", state.getSession("conv-1"));
       expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
     } finally { warn.stop(); }
   });
@@ -1641,6 +1837,170 @@ describe("against a database: the end of a session the daemon made again", () =>
     } finally {
       delete (store as unknown as { upsertTurn?: unknown }).upsertTurn;
     }
+  });
+
+  /** Makes one of the store's methods take ms longer, until the function returned is called. */
+  function slowDown(name: "stampSessionProject" | "ensureSessionRow" | "claimSessionForCleanup" | "upsertTurn", ms: number): () => void {
+    const target = store as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    const own = target[name].bind(store);
+    target[name] = async (...a: unknown[]) => { await new Promise((r) => setTimeout(r, ms)); return own(...a); };
+    return () => { delete target[name]; };
+  }
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  itDb("an end that comes while a prompt's hook is still resolving its session's project waits for the prompt and counts it: after an extraction that read all before it, and below two alike", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    for (const before of [2, 1]) {
+      const conv = `live-${uniq()}`;
+      const st = daemon();
+      await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+      const mine = st.getSession(conv)!.surrealSessionId;
+      for (let i = 1; i <= before; i++) await prompt(st, conv, i, i);
+      if (before === 2) await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: { turn_count: 2 }, priority: 1, status: "completed" }`, { c: conv });
+      // The session has no project (as one the daemon made again): the next
+      // prompt resolves it first, and that takes 800 ms.
+      st.getSession(conv)!.projectId = "";
+      const restore = slowDown("stampSessionProject", 800);
+      try {
+        const hook = handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: `* prompt ${before + 1} of the conversation`, hook_event_name: "UserPromptSubmit" });
+        await sleep(50);
+        expect(await storedTurns(conv, "user"), "not yet being written when the end comes").toBe(before);
+        await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+        await hook;
+      } finally { restore(); }
+      expect(await storedTurns(conv, "user")).toBe(before + 1);
+      expect((await extractions(conv)).filter((e) => e.status === "pending"), `${before} before it`).toEqual([{ status: "pending", row: mine, turns: before + 1 }]);
+      expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    }
+  });
+
+  itDb("a prompt is under way once, as its write, while its hook goes on to prepare the context", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const conv = `live-${uniq()}`;
+    const st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const session = st.getSession(conv)!;
+    let open!: () => void;
+    assembly.gate = new Promise<void>((r) => { open = r; });
+    try {
+      let done = false;
+      const hook = handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "the first prompt of the conversation, with its context", hook_event_name: "UserPromptSubmit" }).then(() => { done = true; });
+      await until("the prompt stored and counted", async () => (await storedTurns(conv, "user")) === 1 && session.userTurnCount === 1);
+      expect(done, "its hook still prepares the context").toBe(false);
+      expect(session.turnWritesUnderWay()).toBe(0);
+      open();
+      await hook;
+    } finally { assembly.gate = undefined; }
+  });
+
+  itDb("an end that comes while a prompt's hook is still making the row of a session the daemon made again waits for the row and the prompt", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const conv = `live-${uniq()}`;
+    let st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const mine = st.getSession(conv)!.surrealSessionId;
+    for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
+    st = daemon();
+    const restore = slowDown("ensureSessionRow", 800);
+    try {
+      const hook = handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "* prompt 3 of the conversation", hook_event_name: "UserPromptSubmit" });
+      await sleep(50);
+      expect(st.getSession(conv)?.surrealSessionId, "no row yet when the end comes").toBe("");
+      await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      await hook;
+    } finally { restore(); }
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    expect(st.getSession(conv)).toBeUndefined();
+  });
+
+  itDb("an end that comes while Stop is still giving its session a working directory waits for the answer, and counts what it stored", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleStop } = await import("../src/hook-handlers/stop.js");
+    const conv = `live-${uniq()}`;
+    const st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const mine = st.getSession(conv)!.surrealSessionId;
+    for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
+    // An extraction read everything stored so far; the answer of the second
+    // turn is still to be stored, by a Stop that first gives the session its
+    // directory and project back (800 ms).
+    await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: { turn_count: 2 }, priority: 1, status: "completed" }`, { c: conv });
+    const session = st.getSession(conv)!;
+    Object.assign(session, { cwd: "", projectId: "", lastAssistantText: "the answer of the second turn, which ran on past its prompt" });
+    const restore = slowDown("stampSessionProject", 800);
+    try {
+      const stop = handleStop(st, { session_id: conv, cwd: cache, hook_event_name: "Stop" });
+      await sleep(50);
+      expect(await storedTurns(conv, "assistant")).toBe(0);
+      await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      await stop;
+    } finally { restore(); }
+    expect(session.turnWritesUnderWay(), "Stop is done: nothing of it is under way").toBe(0);
+    expect(await storedTurns(conv, "assistant")).toBe(1);
+    expect((await extractions(conv)).filter((e) => e.status === "pending")).toEqual([{ status: "pending", row: mine, turns: 2 }]);
+  });
+
+  itDb("a resume while the end waits for a prompt: the resumed run gets its own state and row, and the end queues, closes and removes only its own", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const conv = `live-${uniq()}`;
+    const st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const first = st.getSession(conv)!;
+    const mine = first.surrealSessionId;
+    for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
+    const restore = slowDown("upsertTurn", 800);
+    let resumed: SessionState;
+    try {
+      await handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "* prompt 3 of the conversation", hook_event_name: "UserPromptSubmit" });
+      const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      await sleep(200);
+      await handleSessionStart(st, { session_id: conv, cwd: cache, source: "resume", hook_event_name: "SessionStart" });
+      resumed = st.getSession(conv)!;
+      expect(resumed).not.toBe(first);
+      await ending;
+    } finally { restore(); }
+    const theirs = resumed.surrealSessionId;
+    expect(theirs).toBeTruthy();
+    expect(theirs).not.toBe(mine);
+    expect(st.getSession(conv), "the resumed run is still in memory").toBe(resumed);
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
+    expect(await rowState(mine), "closed by its end, its claim finished").toEqual(closedBy("session_end"));
+    expect(await rowState(theirs)).toEqual(OPEN);
+    // The resumed run's own end claims its own row.
+    await prompt(st, conv, 4, 1);
+    await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+    expect(await rowState(theirs)).toEqual(closedBy("session_end"));
+  });
+
+  itDb("a prompt that comes before the end has claimed its row, with no session start, is put on a row of its own", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const conv = `live-${uniq()}`;
+    const st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const mine = st.getSession(conv)!.surrealSessionId;
+    for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
+    const restore = slowDown("claimSessionForCleanup", 400);
+    let next: SessionState;
+    try {
+      const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      await sleep(30);
+      await handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "* prompt 3 of the conversation", hook_event_name: "UserPromptSubmit" });
+      next = st.getSession(conv)!;
+      expect(next.afterEnd).toBe(true);
+      await ending;
+    } finally { restore(); }
+    expect(next.surrealSessionId).toBeTruthy();
+    expect(next.surrealSessionId).not.toBe(mine);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    expect(await rowState(next.surrealSessionId)).toEqual(OPEN);
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 2 }]);
+    expect(st.getSession(conv)).toBe(next);
   });
 
   itDb("a session of one prompt, with nothing stored before it, still queues no extraction", async () => {

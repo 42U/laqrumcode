@@ -44,7 +44,7 @@ import { DaemonServer, TcpPortInUseError } from "./server.js";
 import { log, trimInheritedLogIfOversized, LOG_ROTATE_CAP_BYTES } from "../engine/log.js";
 import { parsePluginConfig } from "../engine/config.js";
 import { bootstrap, resolvePluginDir, shutdownManagedSurreal, assertSurrealTargetCredential } from "../engine/bootstrap.js";
-import { SurrealStore } from "../engine/surreal.js";
+import { SurrealStore, STORE_CLOSE_TIMEOUT_MS } from "../engine/surreal.js";
 import { EmbeddingService } from "../engine/embeddings.js";
 import { GlobalPluginState } from "../engine/state.js";
 import { handleIntrospect } from "../tools/introspect.js";
@@ -960,12 +960,14 @@ async function main(): Promise<void> {
     // (operator had to SIGKILL). The watchdog hard-exits if the graceful
     // path takes longer than 8s; unref() so it never artificially extends
     // the process's life when shutdown completes normally.
+    const WATCHDOG_MS = 8_000;
+    const shutdownDeadline = Date.now() + WATCHDOG_MS;
     const watchdog = setTimeout(() => {
       log.error(`[daemon] graceful exit (${reason}) exceeded 8s — forcing exit`);
       try { removeOwnPidFile(); } catch { /* best-effort */ }
       try { removeOwnTokenFile(); } catch { /* best-effort */ }
       process.exit(1);
-    }, 8_000);
+    }, WATCHDOG_MS);
     watchdog.unref();
     // Waits (bounded, well inside the watchdog) until a running extractor's
     // process tree is gone, SIGKILLing it if SIGTERM was not enough.
@@ -981,18 +983,20 @@ async function main(): Promise<void> {
     }
     try { await server.close(); } catch {}
     try { await stopHttpApi(); } catch (e) { log.warn(`[daemon] stopHttpApi: ${(e as Error).message}`); }
-    // R3: drain detached Stop-path background work (evaluateRetrieval writes the
-    // last turn's ACAN rows: retrieval_outcome + turn_score) BEFORE disposing
-    // the reranker or closing Surreal — both server.close()'s RPC drain and
-    // globalState.shutdown()'s store.dispose() would otherwise race the in-flight
-    // eval, losing those rows and crashing the eval mid-write. Bounded (<=3s,
-    // comfortably inside the 8s watchdog) and after both listeners are closed,
-    // so no new Stop hooks can register more work past this point.
+    // R3: drain detached background work (the turn writes and session ends
+    // under way, and evaluateRetrieval, which writes the last turn's ACAN
+    // rows: retrieval_outcome + turn_score) BEFORE disposing the reranker or
+    // closing Surreal — globalState.shutdown()'s store.dispose() would
+    // otherwise race the work in flight, losing what it has not written yet.
+    // After both listeners are closed, so no new hook can register more work
+    // past this point. Bounded: 3s at most, and no more than is left before
+    // the watchdog once the two store closes (STORE_CLOSE_TIMEOUT_MS each)
+    // have their time; until 0.9.4 a flat 3s, which with the steps above
+    // could run past the watchdog before the store was closed.
     if (globalState) {
-      try { await globalState.awaitPendingTasks(3_000); } catch (e) { log.warn(`[daemon] awaitPendingTasks: ${(e as Error).message}`); }
-    }
-    if (globalState) {
-      try { await globalState.shutdown(); } catch (e) { log.warn(`[daemon] shutdown: ${(e as Error).message}`); }
+      try {
+        await globalState.drainAndShutdown({ deadline: shutdownDeadline, closeReserveMs: 2 * STORE_CLOSE_TIMEOUT_MS + 500 });
+      } catch (e) { log.warn(`[daemon] shutdown: ${(e as Error).message}`); }
     }
     try { await disposeReranker(); } catch {}
     try { await disposeSharedLlama(); } catch {}

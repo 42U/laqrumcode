@@ -110,6 +110,7 @@ describe("handleSessionEnd — triggerDrainCheck ordering (Wave 2 Fix #2)", () =
     (state as unknown as { getSession: (k: string) => SessionState | undefined }).getSession =
       (k: string) => k === session.sessionKey ? session : undefined;
     (state as unknown as { removeSession: (k: string) => void }).removeSession = vi.fn();
+    (state as unknown as { registerPendingTask: (p: Promise<unknown>) => void }).registerPendingTask = vi.fn();
 
     // Intercept the mocked triggerDrainCheck so we record exactly when it
     // ran relative to the store calls.

@@ -34,12 +34,22 @@ export async function handlePreCompact(
   // a census of the places that set them).
   log.info(`PreCompact: flushing knowledge before compaction for session ${sessionId}`);
 
-  // Ingest any un-ingested turns while we still have the full conversation
-  if (session.lastUserText) {
-    await ingestTurn(state, session, "user", session.lastUserText).catch(() => {});
-  }
-  if (session.lastAssistantText) {
-    await ingestTurn(state, session, "assistant", session.lastAssistantText).catch(() => {});
+  // Ingest any un-ingested turns while we still have the full conversation.
+  // The answer's write starts only once the prompt's is done (it is related
+  // to the prompt's turn), so it counts as under way from the start: an end
+  // that came meanwhile would not see it (SessionState.holdTurnWrite).
+  const releaseAnswer = session.lastAssistantText ? session.holdTurnWrite("assistant") : () => {};
+  try {
+    if (session.lastUserText) {
+      await ingestTurn(state, session, "user", session.lastUserText).catch(() => {});
+    }
+    if (session.lastAssistantText) {
+      const answer = ingestTurn(state, session, "assistant", session.lastAssistantText);
+      releaseAnswer();
+      await answer.catch(() => {});
+    }
+  } finally {
+    releaseAnswer();
   }
 
   // Flush session stats to DB

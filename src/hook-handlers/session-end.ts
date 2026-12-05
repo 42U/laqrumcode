@@ -26,18 +26,37 @@ import { DRAIN_MAX_DAILY_DEFAULT } from "../engine/work-queue.js";
 
 /** How long a session's end waits for its turn writes still under way
  *  (SessionState.settleTurnWrites) before it counts what was stored. A turn
- *  is stored within a second or two; an answer whose Stop hook timed out has
- *  taken ten seconds already. The hook proxy gives up on the end after three
- *  seconds, but the daemon finishes the end's work regardless. */
+ *  is stored within a second or two; the answer of a turn whose Stop hook
+ *  timed out has taken eight seconds or more already (the hook proxy gives up
+ *  on Stop then). The proxy gives up on the end after three seconds, but the
+ *  daemon finishes the end's work regardless. */
 export const TURN_WRITE_WAIT_MS = 10_000;
 
-export async function handleSessionEnd(
+export function handleSessionEnd(
+  state: GlobalPluginState,
+  payload: Record<string, unknown>,
+): Promise<HookResponse> {
+  const end = endSession(state, payload);
+  // A graceful shutdown waits for a session's end as for a turn's write
+  // (GlobalPluginState.drainAndShutdown, bounded), so an end that waits for a
+  // write about to be stored is not cut off when the store is closed. Until
+  // 0.9.4 it was, and its row kept the end's claim.
+  state.registerPendingTask(end);
+  return end;
+}
+
+async function endSession(
   state: GlobalPluginState,
   payload: Record<string, unknown>,
 ): Promise<HookResponse> {
   const sessionId = (payload.session_id as string) ?? "default";
   const session = state.getSession(sessionId);
   if (!session) return {};
+  // From here on a session start or a prompt of this id is the next run of
+  // the conversation, and gets a state of its own (SessionState.ending): this
+  // end keeps this run's row, task, project and counts, and removes from
+  // memory only this state (removeSession with it, below).
+  session.ending = true;
 
   log.info(`Session end: ${sessionId}`);
 
@@ -63,15 +82,21 @@ export async function handleSessionEnd(
         await store.clearSessionClaim(session.surrealSessionId, "session_end");
       } catch (e) { swallow.warn("sessionEnd:drainClaim", e); }
     }
-    state.removeSession(sessionId);
+    state.removeSession(sessionId, session);
     return {};
   }
+
+  // A session with no row may be getting one from a prompt whose hook is
+  // still running (UserPromptSubmit makes the row of a session that has
+  // none, with its prompt held as under way): the end waits for its turn
+  // writes, as it does below before it counts, and then looks again.
+  if (!session.surrealSessionId) await session.settleTurnWrites(TURN_WRITE_WAIT_MS);
 
   // The atomic DB claim is now the single source of truth for "this session
   // has been cleaned up". Without a surrealSessionId there is no row to claim,
   // so just bail — there's nothing to queue against.
   if (!session.surrealSessionId) {
-    state.removeSession(sessionId);
+    state.removeSession(sessionId, session);
     return {};
   }
 
@@ -97,7 +122,7 @@ export async function handleSessionEnd(
     // A duplicate SessionEnd event already claimed this session: it queues
     // the work and writes the handoff file; we just drop our in-memory state.
     log.info(`Session end: ${sessionId} already claimed; skipping`);
-    state.removeSession(sessionId);
+    state.removeSession(sessionId, session);
     return {};
   }
 
@@ -134,10 +159,12 @@ export async function handleSessionEnd(
   // extraction read queued again, with no prompt of its own or one.
   //
   // Every count here, the one in memory included, sees a turn once it is
-  // stored. A prompt is stored after its hook has answered, and the answer of
-  // a turn can still be on its way once its Stop hook timed out, so the end
-  // first waits, bounded, for this session's turn writes under way; a prompt
-  // still being written after that counts as the prompt it will be.
+  // stored. A prompt's hook does not wait for its write, and the answer of a
+  // turn can still be on its way once its Stop hook timed out, so the end
+  // first waits, bounded, until no turn write of this session is under way (a
+  // turn whose hook has not started its write yet included, and a write that
+  // starts during the wait); a prompt still under way after that counts as
+  // the prompt it will be.
   await session.settleTurnWrites(TURN_WRITE_WAIT_MS);
   const userWriting = session.turnWritesUnderWay("user");
   const writing = session.turnWritesUnderWay();
@@ -264,7 +291,7 @@ export async function handleSessionEnd(
       swallow("sessionEnd:release", e),
     );
     log.info(`Session end: all ${results.length} CREATEs failed for ${sessionId}; released claim`);
-    state.removeSession(sessionId);
+    state.removeSession(sessionId, session);
     return {};
   }
 
@@ -300,7 +327,7 @@ export async function handleSessionEnd(
   }
 
   // Cleanup session from state
-  state.removeSession(sessionId);
+  state.removeSession(sessionId, session);
 
   // Trigger auto-drain FIRST — this session just queued 2-3 items; let the
   // scheduler decide whether to spawn a headless extractor right now

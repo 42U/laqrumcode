@@ -36,43 +36,61 @@ export async function handleStop(
 
   const { store } = state;
 
-  // A session recreated by a tool call after a daemon restart or a reap has
-  // no working directory until its next prompt, and ignore_projects is
-  // matched on the directory: the reply stored below would be kept even for
-  // an ignored project. This hook's own payload carries the directory.
-  await restoreSessionCwd(store, session, payload);
+  // The answer is a turn write under way from now on, not only once
+  // ingestTurn below starts it: the working directory is awaited first, and
+  // an end that came meanwhile would not see the answer at all
+  // (SessionState.holdTurnWrite). Released as soon as ingestTurn has
+  // registered the write, or when there is none to make.
+  const releaseHold = session.holdTurnWrite("assistant");
+  let answerWrite: Promise<void> | undefined;
+  try {
+    // A session recreated by a tool call after a daemon restart or a reap has
+    // no working directory until its next prompt, and ignore_projects is
+    // matched on the directory: the reply stored below would be kept even for
+    // an ignored project. This hook's own payload carries the directory.
+    await restoreSessionCwd(store, session, payload);
 
-  // Pull the assistant's response text from the transcript. Stop is the
-  // only place where the just-completed response is observable, and it
-  // doesn't ride in the hook payload — only `transcript_path` does. This
-  // replaces the previous reliance on `session.lastAssistantText`, which
-  // was never populated in production (the engine-side llm-output handler
-  // that sets it is test-only).
-  const transcriptPath = (payload.transcript_path as string) ?? "";
-  const assistantText = transcriptPath ? readLatestAssistantText(transcriptPath) : "";
-  if (assistantText) session.lastAssistantText = assistantText;
+    // Pull the assistant's response text from the transcript. Stop is the
+    // only place where the just-completed response is observable, and it
+    // doesn't ride in the hook payload — only `transcript_path` does. This
+    // replaces the previous reliance on `session.lastAssistantText`, which
+    // was never populated in production (the engine-side llm-output handler
+    // that sets it is test-only).
+    const transcriptPath = (payload.transcript_path as string) ?? "";
+    const assistantText = transcriptPath ? readLatestAssistantText(transcriptPath) : "";
+    if (assistantText) session.lastAssistantText = assistantText;
 
-  // Pull per-turn token usage from the transcript and bump the cumulative
-  // session counters. Without this, _pendingInputTokens stays at 0 (the
-  // engine-side llm-output handler that bumps it is test-only), the delta
-  // math below always yields 0, and postflight stamps every
-  // orchestrator_metrics row with actual_tokens_in/out=0. Same dead-code
-  // pattern as the v0.4.2 Stop fix — close the loop via transcript_path.
-  if (transcriptPath) {
-    const usage = readTurnTokenUsage(transcriptPath);
-    if (usage) {
-      session._pendingInputTokens += usage.inputTokens;
-      session._pendingOutputTokens += usage.outputTokens;
+    // Pull per-turn token usage from the transcript and bump the cumulative
+    // session counters. Without this, _pendingInputTokens stays at 0 (the
+    // engine-side llm-output handler that bumps it is test-only), the delta
+    // math below always yields 0, and postflight stamps every
+    // orchestrator_metrics row with actual_tokens_in/out=0. Same dead-code
+    // pattern as the v0.4.2 Stop fix — close the loop via transcript_path.
+    if (transcriptPath) {
+      const usage = readTurnTokenUsage(transcriptPath);
+      if (usage) {
+        session._pendingInputTokens += usage.inputTokens;
+        session._pendingOutputTokens += usage.outputTokens;
+      }
     }
-  }
 
-  // Ingest assistant response (await — evaluateRetrieval below needs the
-  // assistant turn id this call sets on the session). Previously this was
-  // fire-and-forget, so the very next line read an empty turn id and
-  // skipped retrieval evaluation entirely.
-  if (session.lastAssistantText) {
+    // Ingest assistant response (await — evaluateRetrieval below needs the
+    // assistant turn id this call sets on the session). Previously this was
+    // fire-and-forget, so the very next line read an empty turn id and
+    // skipped retrieval evaluation entirely.
+    if (session.lastAssistantText) {
+      try {
+        answerWrite = ingestTurn(state, session, "assistant", session.lastAssistantText);
+      } catch (e) {
+        swallow.warn("stop:ingestAssistant", e);
+      }
+    }
+  } finally {
+    releaseHold();
+  }
+  if (answerWrite) {
     try {
-      await ingestTurn(state, session, "assistant", session.lastAssistantText);
+      await answerWrite;
     } catch (e) {
       swallow.warn("stop:ingestAssistant", e);
     }

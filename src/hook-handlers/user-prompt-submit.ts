@@ -9,7 +9,7 @@
  * work and instructs Claude to spawn a subagent to process it.
  */
 
-import type { GlobalPluginState } from "../engine/state.js";
+import type { GlobalPluginState, SessionState } from "../engine/state.js";
 import { makeHookOutput, type HookResponse } from "../http-api.js";
 import { assembleContextString, ingestTurn } from "../context-assembler.js";
 import { swallow } from "../engine/errors.js";
@@ -194,8 +194,40 @@ async function computeUserPromptContext(
   // untrusted. Injecting recalled memory, previous-session turns or directives
   // into its session would hand it stored text as trusted system context.
   if (payload.laqrumcode_drain_session === true) return undefined;
-  const session = state.getSession(sessionId) ?? state.getOrCreateSession(sessionId, sessionId);
+  // A prompt that comes while this id's end is still running is the next run
+  // of the conversation (a resume): it gets a state of its own
+  // (SessionState.ending).
+  const found = state.getSession(sessionId);
+  const session = found && !found.ending
+    ? found
+    : state.getOrCreateSession(sessionId, sessionId, { replaceEnding: true });
 
+  // Claude Code sends the user's text in `prompt`. Earlier code read
+  // `payload.user_prompt`, which never existed in the actual hook payload —
+  // the handler silently early-returned on every prompt for ~20 days,
+  // killing turn ingestion and the entire retrieval pipeline.
+  const userPrompt = (payload.prompt as string) ?? (payload.user_prompt as string) ?? "";
+  // The prompt is a turn write under way from now on, not only once
+  // ingestTurn below starts it: the session's project and row may be awaited
+  // first, and an end that came meanwhile would not see the prompt at all
+  // (SessionState.holdTurnWrite). Released as soon as ingestTurn has
+  // registered the write, and in any case when this hook is done.
+  const releaseHold = userPrompt ? session.holdTurnWrite("user") : () => {};
+  try {
+    return await promptContext(state, payload, session, userPrompt, releaseHold);
+  } finally {
+    releaseHold();
+  }
+}
+
+async function promptContext(
+  state: GlobalPluginState,
+  payload: Record<string, unknown>,
+  session: SessionState,
+  userPrompt: string,
+  releaseHold: () => void,
+): Promise<string | undefined> {
+  const sessionId = (payload.session_id as string) ?? "default";
   if (typeof payload.cwd === "string" && payload.cwd) session.cwd = payload.cwd;
 
   // Lazy project resolution: a session that never saw SessionStart (resumed,
@@ -228,11 +260,16 @@ async function computeUserPromptContext(
       if (!session.agentId) {
         session.agentId = await state.store.ensureAgent("laqrumcode", "claude");
       }
-      session.surrealSessionId = await state.store.ensureSessionRow(
-        session.sessionId,
-        session.agentId,
-        session.projectId || undefined,
-      );
+      // A session made while its previous run's end was still running gets
+      // a row of its own: the conversation's newest is that run's, and the
+      // end may not have claimed it yet (SessionState.afterEnd).
+      session.surrealSessionId = session.afterEnd
+        ? await state.store.createSession(session.agentId, session.sessionId, session.projectId || undefined)
+        : await state.store.ensureSessionRow(
+          session.sessionId,
+          session.agentId,
+          session.projectId || undefined,
+        );
       log.info(`[user-prompt-submit] backfilled session row for ${sessionId} → ${session.surrealSessionId}`);
     } catch (e) {
       // T5: a failed session row orphans every turn written under this
@@ -257,11 +294,6 @@ async function computeUserPromptContext(
     void reopenRowTakenByCleanup(state.store, session.surrealSessionId, "userPromptSubmit");
   }
 
-  // Claude Code sends the user's text in `prompt`. Earlier code read
-  // `payload.user_prompt`, which never existed in the actual hook payload —
-  // the handler silently early-returned on every prompt for ~20 days,
-  // killing turn ingestion and the entire retrieval pipeline.
-  const userPrompt = (payload.prompt as string) ?? (payload.user_prompt as string) ?? "";
   if (!userPrompt) return undefined;
 
   session.lastUserText = userPrompt;
@@ -277,6 +309,8 @@ async function computeUserPromptContext(
   // retrieval pipeline downstream (turn_count undercount, missing context).
   ingestTurn(state, session, "user", userPrompt)
     .catch(e => swallow.warn("user-prompt:ingestTurn", e));
+  // ingestTurn has registered the write with the session: the hold goes.
+  releaseHold();
 
   // 0.7.44: bypass sigil. Prefix with `*` or `/raw` to suppress laqrumcode's
   // injection for that turn. Turn ingestion still fires (we want history

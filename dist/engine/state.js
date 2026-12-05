@@ -28,13 +28,28 @@ export class SessionState {
      *  which a /clear or a resume in the same client leaves behind. */
     lastSeenMs = Date.now();
     userTurnCount = 0;
+    /** Set when the session's end begins (handleSessionEnd). A session start or
+     *  a prompt of the same id that comes while that end is still running
+     *  belongs to the next run of the conversation (a resume): it gets a
+     *  SessionState of its own (GlobalPluginState.getOrCreateSession with
+     *  replaceEnding), and the end keeps the row, task, project and counts of
+     *  the run it ends. Until 0.9.4 the next run took this state over: the end
+     *  then queued its extraction under the new run's row, left its own row's
+     *  claim open, and dropped the new run's state from memory. */
+    ending = false;
+    /** Made by a session start or a prompt that came while the previous run's
+     *  end was still running (getOrCreateSession with replaceEnding). Its row
+     *  is a new one, never the conversation's newest: that is the ending run's,
+     *  which its end may not have claimed yet. */
+    afterEnd = false;
     /** The turn writes of this session that are still under way (ingestTurn
-     *  registers each one), with the role of the turn. A prompt is stored after
-     *  the hook that brought it has answered, as UserPromptSubmit does not wait
-     *  for it, and the answer of a turn can still be on its way once its Stop
-     *  hook has timed out; until it is stored, no count of stored turns, nor
-     *  userTurnCount, includes it. The session's end waits for these before it
-     *  counts (settleTurnWrites). */
+     *  registers each one, and holdTurnWrite one whose hook has not started it
+     *  yet), with the role of the turn. UserPromptSubmit does not wait for its
+     *  prompt's write, which can end after the hook has answered, and the answer
+     *  of a turn can still be on its way once its Stop hook has timed out; until
+     *  a turn is stored, no count of stored turns, nor userTurnCount, includes
+     *  it. The session's end waits for these before it counts
+     *  (settleTurnWrites). */
     turnWrites = new Map();
     /** Register a turn write of this session; it is dropped once it settles,
      *  either way. The caller keeps its own rejection handling. */
@@ -42,6 +57,28 @@ export class SessionState {
         this.turnWrites.set(write, role);
         const done = () => { this.turnWrites.delete(write); };
         write.then(done, done);
+    }
+    /** Count a turn write of this session as under way before it has started.
+     *  The hook that will write the turn calls this as soon as it has the
+     *  session, and calls the function it returns once the write is registered
+     *  (ingestTurn, which registers it before it returns) or once it knows there
+     *  is nothing to write. Meanwhile the hook may await other work (the
+     *  session's project, its row, its working directory), and an end that came
+     *  then would not see the turn at all. The mark is dropped at once when the
+     *  function is called, so a turn is never counted as two; calling it again
+     *  does nothing. */
+    holdTurnWrite(role) {
+        let resolveHold;
+        const hold = new Promise((resolve) => { resolveHold = resolve; });
+        this.trackTurnWrite(role, hold);
+        let released = false;
+        return () => {
+            if (released)
+                return;
+            released = true;
+            this.turnWrites.delete(hold);
+            resolveHold();
+        };
     }
     /** How many of this session's turn writes are still under way; with a role,
      *  those of that role only. */
@@ -54,19 +91,36 @@ export class SessionState {
                 n++;
         return n;
     }
-    /** Wait until the turn writes under way when it is called have settled, or
-     *  timeoutMs has passed, whichever comes first. */
+    /** Wait until none of this session's turn writes is under way, those that
+     *  start meanwhile included (a held turn whose write then starts), or until
+     *  timeoutMs has passed, whichever comes first. A write that fails counts as
+     *  settled. */
     async settleTurnWrites(timeoutMs) {
-        const writes = [...this.turnWrites.keys()];
-        if (writes.length === 0)
+        if (this.turnWrites.size === 0)
             return;
+        let timedOut = false;
         let timer;
         const timeout = new Promise((resolve) => {
-            timer = setTimeout(resolve, timeoutMs);
+            timer = setTimeout(() => { timedOut = true; resolve(); }, timeoutMs);
             timer.unref?.();
         });
         try {
-            await Promise.race([Promise.allSettled(writes), timeout]);
+            // Each round waits for the writes under way that no round before it
+            // waited for: one that starts during the wait (a held turn whose write
+            // then starts) is waited for by the next round, and the wait ends when
+            // a round finds none. It never goes round without waiting: a write that
+            // has settled leaves the map (trackTurnWrite), but were one still
+            // listed, waiting for every listed write again would never yield to the
+            // event loop.
+            const waited = new Set();
+            while (!timedOut) {
+                const round = [...this.turnWrites.keys()].filter((w) => !waited.has(w));
+                if (round.length === 0)
+                    break;
+                for (const w of round)
+                    waited.add(w);
+                await Promise.race([Promise.allSettled(round), timeout]);
+            }
         }
         finally {
             if (timer)
@@ -301,9 +355,20 @@ export class GlobalPluginState {
         this.store = store;
         this.embeddings = embeddings;
     }
-    /** Get or create a SessionState for the given session key. */
-    getOrCreateSession(sessionKey, sessionId) {
+    /** Get or create a SessionState for the given session key. With
+     *  replaceEnding (a session start, a prompt), a state whose end is still
+     *  running (SessionState.ending) is let go as removeSession would, and the
+     *  caller gets a new one: the next run of the conversation. The end keeps
+     *  its own reference to the old one. */
+    getOrCreateSession(sessionKey, sessionId, opts = {}) {
         let session = this.sessions.get(sessionKey);
+        let afterEnd = false;
+        if (session?.ending && opts.replaceEnding) {
+            this.sessions.delete(sessionKey);
+            this.fireSessionRemovedCallbacks(session.sessionId, session.surrealSessionId);
+            session = undefined;
+            afterEnd = true;
+        }
         if (!session) {
             // K1 backstop: evict the COLDEST session(s) before inserting a new one if
             // we're at the cap. Fires onSessionRemoved for each eviction so
@@ -329,6 +394,7 @@ export class GlobalPluginState {
                 }
             }
             session = new SessionState(sessionId, sessionKey);
+            session.afterEnd = afterEnd;
             session.midSessionCleanupThreshold = this.config.thresholds.midSessionCleanupThreshold;
             this.sessions.set(sessionKey, session);
         }
@@ -416,8 +482,13 @@ export class GlobalPluginState {
      * Callback errors are caught and never block removal — a single buggy
      * callback shouldn't strand other modules in a half-cleaned state.
      */
-    removeSession(sessionKey) {
+    removeSession(sessionKey, only) {
         const session = this.sessions.get(sessionKey);
+        // With `only`, the entry goes only while it is still that state: a
+        // session's end passes its own, which the next run of the conversation
+        // may have replaced meanwhile (getOrCreateSession, replaceEnding).
+        if (only && session !== only)
+            return;
         this.sessions.delete(sessionKey);
         if (!session)
             return;
@@ -533,6 +604,26 @@ export class GlobalPluginState {
             if (timer)
                 clearTimeout(timer);
         }
+    }
+    /**
+     * The last part of a graceful shutdown: wait for the registered tasks (the
+     * turn writes and session ends under way, Stop's retrieval evaluation),
+     * then close the shared resources (shutdown). The wait is maxWaitMs at
+     * most, and with a deadline (the daemon's watchdog) no more than what is
+     * left before it once closeReserveMs is kept for the closes that follow;
+     * nothing is waited for when that is nothing. Until 0.9.4 the daemon waited
+     * three seconds whatever the steps before it had taken, and its watchdog
+     * could end the process before the store was closed; the single-process
+     * server waited for nothing.
+     */
+    async drainAndShutdown(opts = {}) {
+        const maxWaitMs = opts.maxWaitMs ?? 3_000;
+        const waitMs = opts.deadline === undefined
+            ? maxWaitMs
+            : Math.min(maxWaitMs, Math.max(0, opts.deadline - Date.now() - (opts.closeReserveMs ?? 0)));
+        if (waitMs > 0)
+            await this.awaitPendingTasks(waitMs);
+        await this.shutdown();
     }
     /** Shut down all shared resources. */
     async shutdown() {

@@ -198,6 +198,9 @@ export declare function patchOrderByFields(sql: string): string;
 /** Who claims a session row for cleanup: the session's own end, or the
  *  cleanup that another session's start runs (deferred-cleanup.ts). */
 export type CleanupClaimant = "session_end" | "deferred";
+/** How long closing a store waits for its connection at most
+ *  (SurrealStore.CLOSE_TIMEOUT_MS); a graceful shutdown keeps time for it. */
+export declare const STORE_CLOSE_TIMEOUT_MS = 2000;
 /**
  * SurrealDB store — wraps all database operations for the LaqrumCode plugin.
  * Replaces the module-level singleton pattern from standalone LaqrumCode.

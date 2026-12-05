@@ -148,6 +148,7 @@ describe("a queue write the database refuses", () => {
         workspaceDir: "/tmp",
         getSession: (k: string) => (k === "sess-queue" ? session : undefined),
         removeSession,
+        registerPendingTask: () => {},
       } as unknown as GlobalPluginState;
 
       vi.mocked(triggerDrainCheck).mockClear();
@@ -160,7 +161,7 @@ describe("a queue write the database refuses", () => {
       expect(s.released).toEqual([]);
       expect(s.cleared).toEqual(["session:ending1"]);
       expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
-      expect(removeSession).toHaveBeenCalledWith("sess-queue");
+      expect(removeSession).toHaveBeenCalledWith("sess-queue", session);
       expect(watch.seen).toEqual([]);
     } finally {
       watch.stop();
@@ -181,6 +182,7 @@ describe("a queue write the database refuses", () => {
         workspaceDir: "/tmp",
         getSession: (k: string) => (k === "sess-fail" ? session : undefined),
         removeSession,
+        registerPendingTask: () => {},
       } as unknown as GlobalPluginState;
 
       vi.mocked(triggerDrainCheck).mockClear();
@@ -193,7 +195,7 @@ describe("a queue write the database refuses", () => {
       expect(s.released).toEqual(["session:ending3"]);
       expect(s.cleared).toEqual([]);
       expect(vi.mocked(triggerDrainCheck)).not.toHaveBeenCalled();
-      expect(removeSession).toHaveBeenCalledWith("sess-fail");
+      expect(removeSession).toHaveBeenCalledWith("sess-fail", session);
       expect(watch.seen).toEqual([]);
     } finally {
       watch.stop();
@@ -220,6 +222,7 @@ describe("a queue write the database refuses", () => {
         workspaceDir: "/tmp",
         getSession: (k: string) => (k === "sess-soul" ? session : undefined),
         removeSession,
+        registerPendingTask: () => {},
       } as unknown as GlobalPluginState;
 
       const out = await handleSessionEnd(state, { session_id: "sess-soul", hook_event_name: "SessionEnd" });
@@ -229,7 +232,7 @@ describe("a queue write the database refuses", () => {
       expect(vi.mocked(ensureSoulConsolidationQueued)).toHaveBeenCalledTimes(1);
       expect(s.released).toEqual([]);
       expect(s.cleared).toEqual(["session:ending2"]);
-      expect(removeSession).toHaveBeenCalledWith("sess-soul");
+      expect(removeSession).toHaveBeenCalledWith("sess-soul", session);
       expect(watch.seen).toEqual([]);
     } finally {
       watch.stop();

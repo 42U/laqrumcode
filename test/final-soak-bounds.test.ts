@@ -95,7 +95,7 @@ function fakeStore(opts: {
 const noEmbeddings = { isAvailable: () => false, embed: vi.fn(async () => { throw new Error("no embedder"); }) } as never;
 
 function session(fields: Partial<SessionState> = {}): SessionState {
-  return { sessionId: "sess-1", projectId: "", surrealSessionId: "", trackTurnWrite: () => {}, ...fields } as unknown as SessionState;
+  return { sessionId: "sess-1", projectId: "", surrealSessionId: "", trackTurnWrite: () => {}, holdTurnWrite: () => () => {}, ...fields } as unknown as SessionState;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

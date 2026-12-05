@@ -28,22 +28,49 @@ export declare class SessionState {
      *  which a /clear or a resume in the same client leaves behind. */
     lastSeenMs: number;
     userTurnCount: number;
+    /** Set when the session's end begins (handleSessionEnd). A session start or
+     *  a prompt of the same id that comes while that end is still running
+     *  belongs to the next run of the conversation (a resume): it gets a
+     *  SessionState of its own (GlobalPluginState.getOrCreateSession with
+     *  replaceEnding), and the end keeps the row, task, project and counts of
+     *  the run it ends. Until 0.9.4 the next run took this state over: the end
+     *  then queued its extraction under the new run's row, left its own row's
+     *  claim open, and dropped the new run's state from memory. */
+    ending: boolean;
+    /** Made by a session start or a prompt that came while the previous run's
+     *  end was still running (getOrCreateSession with replaceEnding). Its row
+     *  is a new one, never the conversation's newest: that is the ending run's,
+     *  which its end may not have claimed yet. */
+    afterEnd: boolean;
     /** The turn writes of this session that are still under way (ingestTurn
-     *  registers each one), with the role of the turn. A prompt is stored after
-     *  the hook that brought it has answered, as UserPromptSubmit does not wait
-     *  for it, and the answer of a turn can still be on its way once its Stop
-     *  hook has timed out; until it is stored, no count of stored turns, nor
-     *  userTurnCount, includes it. The session's end waits for these before it
-     *  counts (settleTurnWrites). */
+     *  registers each one, and holdTurnWrite one whose hook has not started it
+     *  yet), with the role of the turn. UserPromptSubmit does not wait for its
+     *  prompt's write, which can end after the hook has answered, and the answer
+     *  of a turn can still be on its way once its Stop hook has timed out; until
+     *  a turn is stored, no count of stored turns, nor userTurnCount, includes
+     *  it. The session's end waits for these before it counts
+     *  (settleTurnWrites). */
     private readonly turnWrites;
     /** Register a turn write of this session; it is dropped once it settles,
      *  either way. The caller keeps its own rejection handling. */
     trackTurnWrite(role: "user" | "assistant", write: Promise<unknown>): void;
+    /** Count a turn write of this session as under way before it has started.
+     *  The hook that will write the turn calls this as soon as it has the
+     *  session, and calls the function it returns once the write is registered
+     *  (ingestTurn, which registers it before it returns) or once it knows there
+     *  is nothing to write. Meanwhile the hook may await other work (the
+     *  session's project, its row, its working directory), and an end that came
+     *  then would not see the turn at all. The mark is dropped at once when the
+     *  function is called, so a turn is never counted as two; calling it again
+     *  does nothing. */
+    holdTurnWrite(role: "user" | "assistant"): () => void;
     /** How many of this session's turn writes are still under way; with a role,
      *  those of that role only. */
     turnWritesUnderWay(role?: "user" | "assistant"): number;
-    /** Wait until the turn writes under way when it is called have settled, or
-     *  timeoutMs has passed, whichever comes first. */
+    /** Wait until none of this session's turn writes is under way, those that
+     *  start meanwhile included (a held turn whose write then starts), or until
+     *  timeoutMs has passed, whichever comes first. A write that fails counts as
+     *  settled. */
     settleTurnWrites(timeoutMs: number): Promise<void>;
     /** Monotonic count of UserPromptSubmit events handled for this session.
      *  Unlike userTurnCount (bumped asynchronously after the turn row lands) this
@@ -244,8 +271,14 @@ export declare class GlobalPluginState {
      */
     private readonly pendingTasks;
     constructor(config: MemoryConfig, store: SurrealStore, embeddings: EmbeddingService);
-    /** Get or create a SessionState for the given session key. */
-    getOrCreateSession(sessionKey: string, sessionId: string): SessionState;
+    /** Get or create a SessionState for the given session key. With
+     *  replaceEnding (a session start, a prompt), a state whose end is still
+     *  running (SessionState.ending) is let go as removeSession would, and the
+     *  caller gets a new one: the next run of the conversation. The end keeps
+     *  its own reference to the old one. */
+    getOrCreateSession(sessionKey: string, sessionId: string, opts?: {
+        replaceEnding?: boolean;
+    }): SessionState;
     /** Current number of live in-memory sessions. Exposed for the periodic
      *  reaper's logging and for tests asserting the K1 size cap. */
     get sessionCount(): number;
@@ -293,7 +326,7 @@ export declare class GlobalPluginState {
      * Callback errors are caught and never block removal — a single buggy
      * callback shouldn't strand other modules in a half-cleaned state.
      */
-    removeSession(sessionKey: string): void;
+    removeSession(sessionKey: string, only?: SessionState): void;
     /**
      * Reap sessions that have been idle for longer than maxAgeMs.
      *
@@ -355,6 +388,22 @@ export declare class GlobalPluginState {
      * are not awaited (shutdown is in progress — no new Stop hooks should arrive).
      */
     awaitPendingTasks(timeoutMs?: number): Promise<void>;
+    /**
+     * The last part of a graceful shutdown: wait for the registered tasks (the
+     * turn writes and session ends under way, Stop's retrieval evaluation),
+     * then close the shared resources (shutdown). The wait is maxWaitMs at
+     * most, and with a deadline (the daemon's watchdog) no more than what is
+     * left before it once closeReserveMs is kept for the closes that follow;
+     * nothing is waited for when that is nothing. Until 0.9.4 the daemon waited
+     * three seconds whatever the steps before it had taken, and its watchdog
+     * could end the process before the store was closed; the single-process
+     * server waited for nothing.
+     */
+    drainAndShutdown(opts?: {
+        deadline?: number;
+        closeReserveMs?: number;
+        maxWaitMs?: number;
+    }): Promise<void>;
     /** Shut down all shared resources. */
     shutdown(): Promise<void>;
 }

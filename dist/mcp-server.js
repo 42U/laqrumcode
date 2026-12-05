@@ -575,7 +575,10 @@ async function shutdown() {
     log.info("Shutting down LaqrumCode MCP server...");
     await stopHttpApi();
     if (globalState) {
-        await globalState.shutdown();
+        // The work still under way (turn writes, a session's end) before the
+        // store is closed, three seconds at most, as the daemon does. Until 0.9.4
+        // this server waited for none of it.
+        await globalState.drainAndShutdown();
         globalState = null;
     }
     shutdownManagedSurreal();

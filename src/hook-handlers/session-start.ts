@@ -115,7 +115,10 @@ async function computeSessionStartBriefing(
   payload: Record<string, unknown>,
 ): Promise<string | undefined> {
   const sessionId = (payload.session_id as string) ?? "default";
-  const session = state.getOrCreateSession(sessionId, sessionId);
+  // A session start that comes while this id's end is still running is the
+  // next run of the conversation (a resume): it gets a state of its own
+  // (SessionState.ending).
+  const session = state.getOrCreateSession(sessionId, sessionId, { replaceEnding: true });
   // A hook of this session: it is running (state.runningSessionRowIds).
   session.lastSeenMs = Date.now();
 

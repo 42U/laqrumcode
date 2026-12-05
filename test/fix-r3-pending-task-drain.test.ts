@@ -20,6 +20,9 @@
  * so the set can't grow unbounded on a long-lived daemon. CI-safe — no DB.
  */
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { GlobalPluginState } from "../src/engine/state.js";
 import type { MemoryConfig } from "../src/engine/config.js";
 
@@ -90,5 +93,40 @@ describe("R3: detached pending-task drain on shutdown", () => {
     const t0 = Date.now();
     await state.awaitPendingTasks(5_000);
     expect(Date.now() - t0).toBeLessThan(100);
+  });
+});
+
+// 0.9.4: the turn writes and the session ends under way are pending tasks too,
+// and both shutdowns wait for them through drainAndShutdown. Nothing here can
+// run a whole graceful exit, so these read the two call sites.
+describe("the shutdowns drain through drainAndShutdown (0.9.4)", () => {
+  const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+  // A checkout may have CRLF line endings (Windows).
+  const source = (...parts: string[]) => readFileSync(join(ROOT, ...parts), "utf8").replace(/\r\n/g, "\n");
+  const codeOf = (body: string) => body.split(/\r?\n/).filter((l) => !l.trim().startsWith("//")).join("\n");
+  it("the daemon's graceful exit drains within what its watchdog leaves once the store closes have their time, and closes the state only through the drain", () => {
+    const src = source("src", "daemon", "index.ts");
+    const start = src.indexOf("const WATCHDOG_MS = 8_000;");
+    expect(start).toBeGreaterThan(-1);
+    const end = src.indexOf("disposeReranker()", start);
+    expect(end).toBeGreaterThan(start);
+    const body = src.slice(start, end);
+    expect(body).toContain("const shutdownDeadline = Date.now() + WATCHDOG_MS;");
+    expect(body).toMatch(/const watchdog = setTimeout\(\(\) => \{[\s\S]*?\}, WATCHDOG_MS\);/);
+    expect(body).toContain("await globalState.drainAndShutdown({ deadline: shutdownDeadline, closeReserveMs: 2 * STORE_CLOSE_TIMEOUT_MS + 500 });");
+    const code = codeOf(body);
+    expect(code).not.toMatch(/globalState\.(shutdown|awaitPendingTasks)\(/);
+  });
+
+  it("the single-process server drains before it closes, as the daemon does", () => {
+    const src = source("src", "mcp-server.ts");
+    const start = src.indexOf("async function shutdown(): Promise<void> {");
+    expect(start).toBeGreaterThan(-1);
+    const end = src.indexOf("\n}\n", start);
+    expect(end).toBeGreaterThan(start);
+    const body = src.slice(start, end);
+    expect(body).toContain("await globalState.drainAndShutdown();");
+    const code = codeOf(body);
+    expect(code).not.toMatch(/globalState\.shutdown\(/);
   });
 });

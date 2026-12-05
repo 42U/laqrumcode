@@ -520,6 +520,9 @@ export function patchOrderByFields(sql) {
  *  writes, which take seconds). The row is then taken again. SurrealQL
  *  duration; only claims made by 0.9.4 or later are read this way. */
 const STRANDED_CLAIM_AFTER = "15m";
+/** How long closing a store waits for its connection at most
+ *  (SurrealStore.CLOSE_TIMEOUT_MS); a graceful shutdown keeps time for it. */
+export const STORE_CLOSE_TIMEOUT_MS = 2_000;
 /**
  * SurrealDB store — wraps all database operations for the LaqrumCode plugin.
  * Replaces the module-level singleton pattern from standalone LaqrumCode.
@@ -805,7 +808,7 @@ export class SurrealStore {
      *  them: retireInFlight and close() do that for the store's queries), and
      *  the socket is left to the server or the network: nothing here can close
      *  it harder. */
-    static CLOSE_TIMEOUT_MS = 2_000;
+    static CLOSE_TIMEOUT_MS = STORE_CLOSE_TIMEOUT_MS;
     /** Close the current client, waiting CLOSE_TIMEOUT_MS at most; a client
      *  that has not closed by then is released. Never throws. */
     async closeClient() {
