@@ -934,8 +934,8 @@ describe("D2 — auth-token self-heal and the proxy's 401 warning (finding 6)", 
     return srv;
   }
 
-  it("a 401 on the Unix socket becomes a visible warning (context events) instead of the raw body", async () => {
-    if (!posix) return;
+  it("a 401 on the Unix socket becomes a visible warning (context events) instead of the raw body", async (testCtx) => {
+    if (!posix) return testCtx.skip();
     const home = tmp("fsb-401-");
     const srv = await udsServer(home, 401, JSON.stringify({ error: "unauthorized" }));
     try {
@@ -949,8 +949,8 @@ describe("D2 — auth-token self-heal and the proxy's 401 warning (finding 6)", 
     } finally { await new Promise<void>((r) => srv.close(() => r())); }
   }, 30_000);
 
-  it("any other non-2xx body never reaches stdout", async () => {
-    if (!posix) return;
+  it("any other non-2xx body never reaches stdout", async (ctx) => {
+    if (!posix) return ctx.skip();
     const home = tmp("fsb-500-");
     const srv = await udsServer(home, 500, "Internal error");
     try {

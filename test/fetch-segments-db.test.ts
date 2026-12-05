@@ -70,7 +70,7 @@ beforeEach(async () => {
 });
 
 const itDb = (name: string, fn: (s: SurrealStore) => Promise<void>) =>
-  it(name, async () => { if (!store) return; await fn(store); }, 60_000);
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(store); }, 60_000);
 
 type Res = { content: Array<{ type: "text"; text: string }> };
 const sess = (sessionId: string) => ({ sessionId }) as any;

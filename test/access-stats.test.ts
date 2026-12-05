@@ -41,8 +41,8 @@ afterAll(async () => {
 });
 
 function itDb(name: string, fn: () => Promise<void>) {
-  it(name, async () => {
-    if (!available) return; // no live DB — skip silently (CI)
+  it(name, async (ctx) => {
+    if (!available) return ctx.skip(); // no live DB — skip silently (CI)
     await fn();
   }, 30_000);
 }

@@ -209,10 +209,10 @@ describe("R6: ensureDaemon returns a UDS endpoint in default (linux/macOS) mode"
     else process.env.LAQRUMCODE_DAEMON_TRANSPORT = prevTransport;
   });
 
-  it("fast-path reaches an existing Unix socket and returns no tcpPort", async () => {
+  it("fast-path reaches an existing Unix socket and returns no tcpPort", async (ctx) => {
     // Skip on win32 (no Unix sockets there — and resolveTransport would force
     // tcp anyway, which is its own test above).
-    if (process.platform === "win32") return;
+    if (process.platform === "win32") return ctx.skip();
     delete process.env.LAQRUMCODE_DAEMON_TRANSPORT;
     dir = mkdtempSync(join(tmpdir(), "kc-r6-uds-"));
     const socketPath = join(dir, "d.sock");
@@ -277,7 +277,7 @@ const daemonScript = (() => {
 // transport tests above. (Without this, the gate never skipped and CI went red.)
 const DAEMON_AVAILABLE = !!daemonScript && existsSync(daemonScript) && !process.env.CI;
 const itDaemon = (name: string, fn: () => Promise<void>, timeout?: number) =>
-  it(name, async () => { if (!DAEMON_AVAILABLE) return; await fn(); }, timeout);
+  it(name, async (ctx) => { if (!DAEMON_AVAILABLE) return ctx.skip(); await fn(); }, timeout);
 
 describe("R6 (gated): spawning the real daemon in tcp mode is reachable over TCP", () => {
   const prevTransport = process.env.LAQRUMCODE_DAEMON_TRANSPORT;

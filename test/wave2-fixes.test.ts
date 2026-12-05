@@ -107,7 +107,7 @@ afterAll(async () => {
 }, 20_000);
 
 function itDb(name: string, fn: () => Promise<void>, t = 30_000) {
-  it(name, async () => { if (!store) return; await fn(); }, t);
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(); }, t);
 }
 
 describe("W2-05/06 — UNIQUE edge indexes + tolerant relate", () => {

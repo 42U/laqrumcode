@@ -248,8 +248,8 @@ describe("cmdlineLooksLikeLaqrumcodeMcp — contract", () => {
     expect(result).toBe(false);
   });
 
-  it("returns false for a process that doesn't contain 'node' in cmdline (bash)", async () => {
-    if (process.platform !== "linux") return;
+  it("returns false for a process that doesn't contain 'node' in cmdline (bash)", async (ctx) => {
+    if (process.platform !== "linux") return ctx.skip();
     const proc = await new Promise<ChildProcess>((resolve, reject) => {
       const c = spawn("bash", ["-c", "sleep 30"], { stdio: "ignore", detached: false });
       c.on("error", reject);
@@ -346,8 +346,8 @@ describe("auth-token tmpfile sweep — startHttpApi inline sweep contract", () =
     expect(existsSync(join(dir, "auth-token.99999999.tmp"))).toBe(false);
   });
 
-  it("does NOT unlink a tmpfile whose PID is alive AND cmdline matches laqrumcode MCP", async () => {
-    if (process.platform !== "linux") return; // cmdline check is Linux-only
+  it("does NOT unlink a tmpfile whose PID is alive AND cmdline matches laqrumcode MCP", async (ctx) => {
+    if (process.platform !== "linux") return ctx.skip(); // cmdline check is Linux-only
     // Spawn a node process with a laqrumcode-mcp argv marker so
     // cmdlineLooksLikeLaqrumcodeMcp returns true.
     const proc = await new Promise<ChildProcess>((resolve, reject) => {
@@ -372,8 +372,8 @@ describe("auth-token tmpfile sweep — startHttpApi inline sweep contract", () =
     }
   });
 
-  it("unlinks a live PID's tmpfile when cmdline does NOT match laqrumcode (recycled-PID guard)", async () => {
-    if (process.platform !== "linux") return;
+  it("unlinks a live PID's tmpfile when cmdline does NOT match laqrumcode (recycled-PID guard)", async (ctx) => {
+    if (process.platform !== "linux") return ctx.skip();
     // bash sleep — alive PID, cmdline does NOT contain node + laqrumcode markers.
     const proc = await new Promise<ChildProcess>((resolve, reject) => {
       const c = spawn("bash", ["-c", "sleep 30"], { stdio: "ignore", detached: false });

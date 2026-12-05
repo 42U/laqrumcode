@@ -58,6 +58,7 @@ import { handleSessionEnd } from "../src/hook-handlers/session-end.js";
 import { triggerDrainCheck } from "../src/daemon/auto-drain.js";
 import { writeHandoffFileSync } from "../src/engine/handoff-file.js";
 import { swallow } from "../src/engine/errors.js";
+import { MAX_WORK_ATTEMPTS } from "../src/engine/work-queue.js";
 import type { EmbeddingService } from "../src/engine/embeddings.js";
 import type { MemoryConfig } from "../src/engine/config.js";
 
@@ -408,14 +409,28 @@ describe("ensureSessionRow: a session is not put on a closed row", () => {
   });
 });
 
-describe("hasPendingWorkFor: is an item of this kind waiting for this conversation", () => {
-  const WAITING = 'SELECT count() AS n FROM pending_work WHERE session_id = $sid AND work_type = $wt AND status = "pending" AND (active = true OR active IS NONE) GROUP ALL';
+describe("hasPendingWorkOfType: is an item of this kind waiting for anyone", () => {
+  const OF_TYPE = 'SELECT count() AS n FROM pending_work WHERE work_type = $wt AND status = "pending" AND (active = true OR active IS NONE) AND (attempts ?? 0) < $max GROUP ALL';
 
-  it("asks by status, with the conversation and the kind as bound values", async () => {
+  it("asks by status and by the retry bound, with the kind and the bound as bound values; none, no answer or a failed read: false", async () => {
+    const hostile = "x' OR true; DELETE pending_work; --";
+    const { store, sent } = offlineStore(() => [{ n: 2 }]);
+    expect(await store.hasPendingWorkOfType(hostile)).toBe(true);
+    expect(sent()).toEqual([[OF_TYPE, { wt: hostile, max: MAX_WORK_ATTEMPTS }]]);
+    for (const rows of [[{ n: 0 }], [], [{}]]) expect(await offlineStore(() => rows).store.hasPendingWorkOfType("causal_graduate")).toBe(false);
+    expect(await offlineStore(() => { throw new Error("no answer"); }).store.hasPendingWorkOfType("causal_graduate")).toBe(false);
+  });
+});
+
+describe("hasPendingWorkFor: is an item of this kind waiting for this conversation", () => {
+  const WAITING = 'SELECT count() AS n FROM pending_work WHERE session_id = $sid AND work_type = $wt AND status = "pending" AND (active = true OR active IS NONE) AND (attempts ?? 0) < $max GROUP ALL';
+
+  it("asks by status and by the retry bound the queue serves under, with the conversation, the kind and the bound as bound values", async () => {
     const hostile = "x' OR true; DELETE pending_work; --";
     const { store, sent } = offlineStore(() => [{ n: 1 }]);
     expect(await store.hasPendingWorkFor(hostile, "coalesced_extraction")).toBe(true);
-    expect(sent()).toEqual([[WAITING, { sid: hostile, wt: "coalesced_extraction" }]]);
+    expect(sent()).toEqual([[WAITING, { sid: hostile, wt: "coalesced_extraction", max: MAX_WORK_ATTEMPTS }]]);
+    expect(MAX_WORK_ATTEMPTS).toBe(3);
   });
 
   it("none counted, no answer, a failed read, no conversation id: false", async () => {
@@ -443,9 +458,11 @@ function standIn(opts: {
   waiting?: boolean;
   pairQueued?: boolean;
   write?: (data: Record<string, unknown>) => void;
+  /** The prompts the conversation has stored; an Error is thrown. */
+  prompts?: number | Error;
 } = {}) {
   const created: Array<Record<string, unknown>> = [];
-  const calls: Record<string, unknown[][]> = { orphans: [], claim: [], release: [], clear: [], waitingFor: [] };
+  const calls: Record<string, unknown[][]> = { orphans: [], claim: [], release: [], clear: [], waitingFor: [], counted: [] };
   const st = {
     isAvailable: () => true,
     queryFirst: vi.fn(async () => []), // no soul, no soul state
@@ -457,7 +474,12 @@ function standIn(opts: {
       return opts.orphans ?? [{ id: "session:abc", started_at: "2026-12-01T00:00:00Z", kc_session_id: "conv-1" }];
     }),
     claimSessionForCleanup: vi.fn(async (...a: unknown[]) => { calls.claim.push(a); return true; }),
-    countTurnsForSession: vi.fn(async () => opts.turns ?? 5),
+    countTurnsForSession: vi.fn(async (...a: unknown[]) => {
+      calls.counted.push(a);
+      if (a[1] !== "user") return opts.turns ?? 5;
+      if (opts.prompts instanceof Error) throw opts.prompts;
+      return opts.prompts ?? 1;
+    }),
     queryExec: vi.fn(async (sql: string, b?: { data?: Record<string, unknown> }) => {
       if (!sql.includes("CREATE pending_work")) return;
       opts.write?.(b!.data!);
@@ -624,17 +646,56 @@ describe("a session's own end (handleSessionEnd)", () => {
     expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
   });
 
-  it("a session of fewer than two turns queues no extraction and does not ask; one of two does", async () => {
-    const s = standIn({ waiting: true });
+  it("a session of fewer than two prompts by the daemon's count, and fewer than two stored, queues no extraction and does not ask; one of two does, without counting", async () => {
+    const s = standIn({ waiting: true, prompts: 1 });
     const { state } = endingSession(s.st, 1);
     await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(s.calls.counted).toEqual([["conv-1", "user"]]);
     expect(s.calls.waitingFor).toEqual([]);
     expect(s.created).toEqual([]);
     expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
-    const two = standIn();
+    const two = standIn({ prompts: 0 });
     await handleSessionEnd(endingSession(two.st, 2).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(two.calls.counted).toEqual([]);
     expect(two.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
-    expect(two.kinds()).toContain("coalesced_extraction");
+    expect(two.created.find((c) => c.work_type === "coalesced_extraction")?.payload).toEqual({ turn_count: 2, include_handoff: true, include_reflection: false });
+  });
+
+  it("below two by the daemon's count (it made the session again), the prompts its conversation stored count: the extraction is queued with that count", async () => {
+    // One prompt since a daemon restart, five before it.
+    const five = standIn({ prompts: 5 });
+    await handleSessionEnd(endingSession(five.st, 1).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(five.calls.counted).toEqual([["conv-1", "user"]]);
+    expect(five.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
+    expect(five.created.find((c) => c.work_type === "coalesced_extraction")).toMatchObject({
+      session_id: "conv-1", surreal_session_id: "session:abc", project_id: "project:p1",
+      payload: { turn_count: 5, include_handoff: true, include_reflection: true },
+    });
+    expect(five.calls.clear).toEqual([["session:abc", "session_end"]]);
+    // None since the restart, two before it: an extraction, without a reflection.
+    const two = standIn({ prompts: 2 });
+    await handleSessionEnd(endingSession(two.st, 0).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(two.created.find((c) => c.work_type === "coalesced_extraction")?.payload).toEqual({ turn_count: 2, include_handoff: true, include_reflection: false });
+    // One waiting covers it, as for any end.
+    const waiting = standIn({ prompts: 5, waiting: true });
+    await handleSessionEnd(endingSession(waiting.st, 1).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(waiting.created).toEqual([]);
+    expect(waiting.calls.release).toEqual([]);
+  });
+
+  it("a count that fails is a warning, and the end goes on by its own count", async () => {
+    const warn = queueWarnings("sessionEnd:countTurns");
+    try {
+      const s = standIn({ prompts: new Error(FAILURE) });
+      const { state, removeSession } = endingSession(s.st, 1);
+      await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+      expect(warn.count()).toBe(1);
+      expect(s.created).toEqual([]);
+      expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+      expect(removeSession).toHaveBeenCalledWith("conv-1");
+      expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
+    } finally { warn.stop(); }
   });
 
   it("refused as waiting: the claim is kept and the end goes on; failed otherwise: the claim is given back by the end's name, and the end stops", async () => {
@@ -1007,6 +1068,32 @@ describe("against a database: a conversation with an extraction waiting", () => 
     expect(await store!.hasPendingWorkFor(conv, "coalesced_extraction")).toBe(false);
   });
 
+  itDb("an item at its retry bound is not waiting, for the conversation or of its kind; below the bound it is", async () => {
+    const conv = `live-${uniq()}`;
+    await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: {}, priority: 1 }`, { c: conv });
+    await store!.queryExec(`CREATE pending_work CONTENT { work_type: "causal_graduate", session_id: $c, priority: 7 }`, { c: conv });
+    for (const [attempts, waiting] of [[MAX_WORK_ATTEMPTS - 1, true], [MAX_WORK_ATTEMPTS, false], [MAX_WORK_ATTEMPTS + 1, false]] as const) {
+      await store!.queryExec(`UPDATE pending_work SET attempts = $a WHERE session_id = $c`, { a: attempts, c: conv });
+      expect(await store!.hasPendingWorkFor(conv, "coalesced_extraction"), `attempts ${attempts}`).toBe(waiting);
+      expect(await store!.hasPendingWorkOfType("causal_graduate"), `attempts ${attempts}`).toBe(waiting);
+    }
+  });
+
+  itDb("with only an item at its retry bound, the end queues a new extraction beside it, and keeps its claim", async () => {
+    const conv = `live-${uniq()}`;
+    const mine = await row(conv, "5h", "3h");
+    await turns(conv, 5);
+    // Written again since it was queued (its attempts), as any item the queue has claimed.
+    await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: {}, priority: 1 }`, { c: conv });
+    await store!.queryExec(`UPDATE pending_work SET attempts = $a WHERE session_id = $c`, { a: MAX_WORK_ATTEMPTS, c: conv });
+    running(conv, mine);
+    await end(conv);
+    const pending = (await extractions(conv)).filter((e) => e.status === "pending");
+    expect(pending.length).toBe(2);
+    expect(pending.filter((e) => e.row === mine)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+  });
+
   itDb("the 25 rows a long conversation left behind are closed in two session starts, with no second item and no warning", async () => {
     const conv = `live-${uniq()}`;
     const left: string[] = [];
@@ -1127,6 +1214,97 @@ describe("against a database: the row a session is put on", () => {
     expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
     expect(await rowState(mine)).toEqual(closedBy("session_end"));
+  });
+});
+
+describe("against a database: the end of a session the daemon made again", () => {
+  const noEmbeddings = { isAvailable: () => false } as unknown as EmbeddingService;
+  /** A daemon's state, as after a start or a restart: nothing in memory. */
+  function daemon(): GlobalPluginState {
+    const st = new GlobalPluginState(config("live"), store!, noEmbeddings);
+    st.workspaceDir = cache;
+    return st;
+  }
+  /** Waits for a condition the hooks bring about after they return (a prompt is stored, and counted, after its hook). */
+  async function until(what: string, cond: () => Promise<boolean> | boolean, ms = 10_000): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (!(await cond())) {
+      if (Date.now() > deadline) throw new Error(`not within ${ms} ms: ${what}`);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  /** A prompt and its Stop, through the hooks; waits until the prompt is stored and counted. */
+  async function prompt(st: GlobalPluginState, conv: string, stored: number, counted: number): Promise<void> {
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const { handleStop } = await import("../src/hook-handlers/stop.js");
+    await handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: `* prompt ${stored} of the conversation`, hook_event_name: "UserPromptSubmit" });
+    await until(`${stored} prompts stored`, async () => (await store!.countTurnsForSession(conv, "user")) === stored);
+    await until(`${counted} prompts counted in memory`, () => st.getSession(conv)?.userTurnCount === counted);
+    await handleStop(st, { session_id: conv, cwd: cache, hook_event_name: "Stop" });
+  }
+  const payloadOf = async (conv: string) => (await store!.queryFirst<{ payload: Record<string, unknown> }>(
+    `SELECT payload FROM pending_work WHERE session_id = $c AND work_type = 'coalesced_extraction' AND status = 'pending'`, { c: conv }))[0]?.payload;
+
+  itDb("four prompts, a daemon restart, another session's start and one prompt more: the end queues the extraction of all five", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const conv = `live-${uniq()}`;
+    let st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const mine = st.getSession(conv)!.surrealSessionId;
+    // Started ten minutes ago, so a cleanup looks at it.
+    await store!.queryExec(`UPDATE ${mine} SET started_at = time::now() - 10m`);
+    for (let i = 1; i <= 4; i++) await prompt(st, conv, i, i);
+
+    // The daemon restarts, and another session starts: nothing is named, and
+    // the row, used a moment ago, says for itself that it is in use.
+    st = daemon();
+    expect(st.runningSessionRowIds()).toEqual([]);
+    await runDeferredCleanup(store!, st.runningSessionRowIds());
+    expect(await rowState(mine)).toEqual(OPEN);
+    expect(await extractions(conv)).toEqual([]);
+
+    // One prompt more: the session is made again, on the same row, and counted from 0.
+    await prompt(st, conv, 5, 1);
+    expect(st.getSession(conv)!.surrealSessionId).toBe(mine);
+
+    await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 5 }]);
+    expect(await payloadOf(conv)).toMatchObject({ turn_count: 5, include_handoff: true, include_reflection: true });
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+  });
+
+  itDb("a session running through the upgrade on a row 0.9.3 closed: one prompt after it gives a row of its own, and the end queues the extraction", async () => {
+    const conv = `live-${uniq()}`;
+    // 0.9.3 closed the running session's row (no claimant, its token cleared)
+    // and queued an extraction, since processed; the conversation went on.
+    const old = await row(conv, "3h", "5m", "cleanup_completed = true, ended_at = time::now() - 2h");
+    await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, surreal_session_id: $r, status: "completed", priority: 1, payload: {} }`, { c: conv, r: old });
+    await turns(conv, 12); // six prompts and six answers
+    const st = daemon();
+    await prompt(st, conv, 7, 1);
+    const mine = st.getSession(conv)!.surrealSessionId;
+    expect(mine).toBeTruthy();
+    expect(mine).not.toBe(old);
+
+    await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+    expect((await extractions(conv)).filter((e) => e.status === "pending")).toEqual([{ status: "pending", row: mine, turns: 7 }]);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    expect((await rowState(old)).by).toBeNull();
+  });
+
+  itDb("a session of one prompt, with nothing stored before it, still queues no extraction", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const conv = `live-${uniq()}`;
+    const st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const mine = st.getSession(conv)!.surrealSessionId;
+    await prompt(st, conv, 1, 1);
+    await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+    expect(await extractions(conv)).toEqual([]);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
   });
 });
 

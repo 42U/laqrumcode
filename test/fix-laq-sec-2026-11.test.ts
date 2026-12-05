@@ -300,8 +300,8 @@ describe("LAQ-SEC-010: a TCP client only uses a daemon that proves it holds the 
     } finally { try { client?.close(); } catch { /* ignore */ } await closeNet(squat); }
   });
 
-  it("a Unix-socket client still reconnects transparently (the filesystem authenticates that transport)", async () => {
-    if (!posix) return;
+  it("a Unix-socket client still reconnects transparently (the filesystem authenticates that transport)", async (ctx) => {
+    if (!posix) return ctx.skip();
     const dir = tmp("lu-");
     const sockPath = join(dir, "d.sock");
     const mk = async () => { const s = new DaemonServer({ socketPath: sockPath, tcpPort: null, log: SILENT }); s.register("tool.recall", async () => ({ ok: 1 })); await s.listen(); return s; };
@@ -542,8 +542,8 @@ describe("LAQ-SEC-012: unauthenticated TCP sockets are bounded", () => {
     authed.close();
   });
 
-  it("a UDS-only daemon applies neither limit (its socket mode already admitted only this user)", async () => {
-    if (!posix) return;
+  it("a UDS-only daemon applies neither limit (its socket mode already admitted only this user)", async (testCtx) => {
+    if (!posix) return testCtx.skip();
     setEnv("LAQRUMCODE_DAEMON_AUTH_DEADLINE_MS", "150");
     const dir = tmp("laqsec-uds-");
     const sockPath = join(dir, "d.sock");
@@ -575,8 +575,8 @@ describe("LAQ-SEC-012: unauthenticated TCP sockets are bounded", () => {
 
 // ═════════════════════════════════════════════════════════════════════════════
 describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist", () => {
-  it("binds inside a private 0700 directory and publishes the socket 0600 — without touching the process umask", async () => {
-    if (!posix) return;
+  it("binds inside a private 0700 directory and publishes the socket 0600 — without touching the process umask", async (ctx) => {
+    if (!posix) return ctx.skip();
     const dir = tmp("ls-");
     const p = join(dir, "s.sock");
     if (Buffer.byteLength(join(dir, ".kcb-XXXXXX", "s")) > 100) return; // TMPDIR too deep: fallback route, covered separately
@@ -606,8 +606,8 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     }
   });
 
-  it("does not disturb the mode of files other code creates concurrently (the rejected umask approach did)", async () => {
-    if (!posix) return;
+  it("does not disturb the mode of files other code creates concurrently (the rejected umask approach did)", async (ctx) => {
+    if (!posix) return ctx.skip();
     const { mkdir, rm } = await import("node:fs/promises");
     const dir = tmp("lc-");
     // Read the umask ONCE, up front: process.umask() with no argument is
@@ -644,8 +644,8 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     expect(wrong).toBe(0);
   }, 30_000);
 
-  it("replaces a stale socket file at the final path", async () => {
-    if (!posix) return;
+  it("replaces a stale socket file at the final path", async (ctx) => {
+    if (!posix) return ctx.skip();
     const dir = tmp("lr-");
     const p = join(dir, "s.sock");
     writeFileSync(p, "stale");
@@ -655,8 +655,8 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     await new Promise<void>((r) => server.close(() => r()));
   });
 
-  it("when the directory is too deep for a private bind it falls back to bind-then-chmod and leaves no temp dir", async () => {
-    if (!posix) return;
+  it("when the directory is too deep for a private bind it falls back to bind-then-chmod and leaves no temp dir", async (ctx) => {
+    if (!posix) return ctx.skip();
     // The private-dir route adds "/.kcb-XXXXXX/s" to the DIRECTORY path; make
     // that exceed the budget while the final socket path itself still fits.
     const root = tmp("lp-");
@@ -676,8 +676,8 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     await new Promise<void>((r) => server.close(() => r()));
   });
 
-  it("a synchronous listen() failure leaves no private directory behind", async () => {
-    if (!posix) return;
+  it("a synchronous listen() failure leaves no private directory behind", async (ctx) => {
+    if (!posix) return ctx.skip();
     const dir = tmp("ly-");
     const server = createNetServer();
     await new Promise<void>((r) => listenPrivateUnixSocket(server, join(dir, "a.sock"), () => r()));
@@ -697,8 +697,8 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     expect(http).not.toMatch(/\.listen\((sock|socketPath)\b/);
   });
 
-  it("DaemonServer's real UDS bind yields a 0600 socket under a permissive umask, never visible with a looser mode", async () => {
-    if (!posix) return;
+  it("DaemonServer's real UDS bind yields a 0600 socket under a permissive umask, never visible with a looser mode", async (ctx) => {
+    if (!posix) return ctx.skip();
     const dir = tmp("ld-");
     const p = join(dir, "d.sock");
     if (Buffer.byteLength(join(dir, ".kcb-XXXXXX", "s")) > 100) return; // TMPDIR too deep: fallback route, covered separately
@@ -821,8 +821,8 @@ describe("LAQ-SEC-015: a background extraction session cannot reach directive-wr
     expect(cfg2.mcpServers.plugin_laqrumcode_laqrumcode.env.LAQRUMCODE_DRAIN_SESSION).toBe("1");
   });
 
-  it("the relay launched from that config really is scoped: a real MCP client sees two tools and core_memory is refused", async () => {
-    if (!existsSync(join(REPO, "dist", "mcp-client", "index.js"))) return;
+  it("the relay launched from that config really is scoped: a real MCP client sees two tools and core_memory is refused", async (ctx) => {
+    if (!existsSync(join(REPO, "dist", "mcp-client", "index.js"))) return ctx.skip();
     const { __testing } = await import("../src/daemon/auto-drain.js");
     const cache = tmp("laqsec-relay-");
     const cfg = JSON.parse(readFileSync(__testing.writeDrainMcpConfig(cache, REPO, "s-1"), "utf8"));
@@ -1044,7 +1044,7 @@ describe("LAQ-SEC-011 / 016: web UI auth and hardening", () => {
 
   // ── the launcher, end to end, as a child process ──
   const launcherBuilt = existsSync(join(REPO, "dist", "shared", "auth-proof.js")) && existsSync(join(REPO, "dist", "ui-server.js"));
-  const itBuilt = (name: string, fn: () => Promise<void>) => it(name, async () => { if (!launcherBuilt || !posix) return; await fn(); }, 30_000);
+  const itBuilt = (name: string, fn: () => Promise<void>) => it(name, async (ctx) => { if (!launcherBuilt || !posix) return ctx.skip(); await fn(); }, 30_000);
 
   function runLauncher(home: string, port: number, binDir: string) {
     return new Promise<{ code: number | null; out: string }>((resolve) => {
@@ -1391,8 +1391,8 @@ describe("LAQ-SEC-013 / 002: hook proxy ↔ hook API", () => {
     } finally { await new Promise<void>((r) => squat.close(() => r())); }
   }, 30_000);
 
-  it("Unix socket: unchanged Bearer path works, and the socket is 0600", async () => {
-    if (!posix) return;
+  it("Unix socket: unchanged Bearer path works, and the socket is 0600", async (ctx) => {
+    if (!posix) return ctx.skip();
     const home = tmp("laqsec-hook-uds-");
     const sock = join(home, `.laqrumcode-${process.pid}.sock`); // the proxy picks per-PID sockets whose PID is alive
     await startApi(home, sock);
@@ -1414,8 +1414,8 @@ describe("LAQ-SEC-013 / 002: hook proxy ↔ hook API", () => {
     }
   });
 
-  it("LAQ-SEC-002: a cold start through the hook proxy creates daemon.log 0600 inside 0700 directories", async () => {
-    if (!posix) return;
+  it("LAQ-SEC-002: a cold start through the hook proxy creates daemon.log 0600 inside 0700 directories", async (ctx) => {
+    if (!posix) return ctx.skip();
     const home = tmp("laqsec-hook-cold-");
     const pluginRoot = tmp("laqsec-fakeplugin-");
     mkdirSync(join(pluginRoot, "dist", "daemon"), { recursive: true });
@@ -1498,8 +1498,8 @@ describe("database discovery never sends a credential to a listener it cannot vo
    *  18765 …) reports a foreign uid so the test never talks to them. */
   const resolver = (port: number, uidForFake: number | null) => (p: number) => (p === port ? uidForFake : 4242);
 
-  it("a listener owned by ANOTHER unprivileged user receives nothing at all — not even a health probe", async () => {
-    if (!posix) return;
+  it("a listener owned by ANOTHER unprivileged user receives nothing at all — not even a health probe", async (ctx) => {
+    if (!posix) return ctx.skip();
     const { findExistingLaqrumcodeSurreal } = await import("../src/engine/bootstrap.js");
     const f = await fakeSurreal();
     try {
@@ -1509,8 +1509,8 @@ describe("database discovery never sends a credential to a listener it cannot vo
     } finally { await f.close(); }
   });
 
-  it("a listener whose owner cannot be determined receives nothing (was: allowed on 8000/8042)", async () => {
-    if (!posix) return;
+  it("a listener whose owner cannot be determined receives nothing (was: allowed on 8000/8042)", async (ctx) => {
+    if (!posix) return ctx.skip();
     const { findExistingLaqrumcodeSurreal } = await import("../src/engine/bootstrap.js");
     const f = await fakeSurreal();
     try {
@@ -1521,8 +1521,8 @@ describe("database discovery never sends a credential to a listener it cannot vo
     } finally { await f.close(); }
   });
 
-  it("our own listener, and a root-owned one (a Docker-published port), are still adopted", async () => {
-    if (!posix) return;
+  it("our own listener, and a root-owned one (a Docker-published port), are still adopted", async (ctx) => {
+    if (!posix) return ctx.skip();
     const { findExistingLaqrumcodeSurreal } = await import("../src/engine/bootstrap.js");
     for (const owner of [ourUid, 0]) {
       const f = await fakeSurreal();
@@ -1534,8 +1534,8 @@ describe("database discovery never sends a credential to a listener it cannot vo
     }
   });
 
-  it("reads the owner of a real listener from /proc/net/tcp — including one whose fds we could not inspect", async () => {
-    if (process.platform !== "linux") return;
+  it("reads the owner of a real listener from /proc/net/tcp — including one whose fds we could not inspect", async (ctx) => {
+    if (process.platform !== "linux") return ctx.skip();
     const { listenerUidFromProcNet, findListenerUidViaProc } = await import("../src/engine/bootstrap.js");
     const srv = createNetServer();
     const port = await new Promise<number>((r) => srv.listen(0, "127.0.0.1", () => r((srv.address() as any).port)));
@@ -1561,8 +1561,8 @@ describe("database discovery never sends a credential to a listener it cannot vo
 
 // ═════════════════════════════════════════════════════════════════════════════
 describe("2026-12 Opus review round: contained fixes", () => {
-  it("the handoff file is written through a fresh file + rename and never follows a planted symlink", async () => {
-    if (!posix) return;
+  it("the handoff file is written through a fresh file + rename and never follows a planted symlink", async (ctx) => {
+    if (!posix) return ctx.skip();
     const { writeHandoffFileSync, readAndDeleteHandoffFile } = await import("../src/engine/handoff-file.js");
     const dir = tmp("ho-");
     const victim = join(dir, "victim.bashrc");
@@ -1685,8 +1685,8 @@ describe("2026-12 Opus review round: contained fixes", () => {
     expect(src).toMatch(/row\.active = false/);
   });
 
-  it("maintenance scripts use the default database endpoint only when its listener is ours or root's", async () => {
-    if (process.platform !== "linux") return;
+  it("maintenance scripts use the default database endpoint only when its listener is ours or root's", async (ctx) => {
+    if (process.platform !== "linux") return ctx.skip();
     const { listenerUid } = await import("../scripts/surreal-cred.mjs" as string);
     const srv = createNetServer();
     const port = await new Promise<number>((r) => srv.listen(0, "127.0.0.1", () => r((srv.address() as any).port)));
@@ -1800,8 +1800,8 @@ describe("2026-12 independent review of the Opus round", () => {
     expect(isIgnoredProject({ cwd: "/home/u" }, cfg)).toBe(false);
   });
 
-  it("migration ignores files reached through a symlinked parent directory and refuses a symlinked archive folder", async () => {
-    if (!posix) return;
+  it("migration ignores files reached through a symlinked parent directory and refuses a symlinked archive folder", async (ctx) => {
+    if (!posix) return ctx.skip();
     const { hasMigratableFiles, migrateWorkspace } = await import("../src/engine/workspace-migrate.js");
     const { symlinkSync, mkdirSync: mk, existsSync: ex } = await import("node:fs");
     const priv = tmp("priv-");

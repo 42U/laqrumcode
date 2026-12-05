@@ -135,8 +135,8 @@ afterAll(async () => {
 }, 15_000);
 
 function itDb(name: string, fn: () => Promise<void>, timeout = 60_000) {
-  it(name, async () => {
-    if (SKIP || !available) return;
+  it(name, async (ctx) => {
+    if (SKIP || !available) return ctx.skip();
     await fn();
   }, timeout);
 }

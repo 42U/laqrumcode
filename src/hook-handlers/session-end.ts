@@ -79,9 +79,11 @@ export async function handleSessionEnd(
     won = await store.claimSessionForCleanup(session.surrealSessionId, "session_end");
   } catch (e) {
     swallow.warn("sessionEnd:claim", e);
-    // Claim failed for an unexpected reason — don't proceed. Don't remove
-    // session state either: the next SessionEnd retry (or deferredCleanup
-    // on the next boot) needs a chance to handle it.
+    // Claim failed for an unexpected reason — don't proceed. The session is
+    // left in memory, as when the store is not available above: its row,
+    // used a moment ago, is then cleaned up by the first session start two
+    // hours or more after this end, which queues its extraction (the
+    // release notes of 0.9.4, Known limits).
     return {};
   }
   if (!won) {
@@ -111,7 +113,24 @@ export async function handleSessionEnd(
   // it is queued, so one already waiting (queued when an earlier row of this
   // conversation was cleaned up) covers this session too: no second one is
   // written, and the rest of the end's work goes on.
-  const wantsExtraction = session.userTurnCount >= 2;
+  //
+  // The daemon counts a session's prompts in memory from when it last made
+  // the session: after a daemon restart, or once it dropped a session it had
+  // not heard from for two hours, that count starts again at 0. Since 0.9.4
+  // the cleanup of another session's start leaves a running session's row
+  // alone, so this end is the one to queue the extraction of the prompts
+  // before that as well: below two, the prompts its conversation has stored
+  // count too (each is stored when it is made, and again at a compaction's
+  // flush, as the count in memory counts it).
+  let userTurns = session.userTurnCount;
+  if (userTurns < 2) {
+    try {
+      userTurns = Math.max(userTurns, Number(await store.countTurnsForSession(session.sessionId, "user")) || 0);
+    } catch (e) {
+      swallow.warn("sessionEnd:countTurns", e);
+    }
+  }
+  const wantsExtraction = userTurns >= 2;
   const covered = wantsExtraction && await store.hasPendingWorkFor(session.sessionId, "coalesced_extraction");
   if (wantsExtraction && !covered) {
     queue(
@@ -123,9 +142,9 @@ export async function handleSessionEnd(
           task_id: session.taskId,
           project_id: session.projectId,
           payload: {
-            turn_count: session.userTurnCount,
+            turn_count: userTurns,
             include_handoff: true,
-            include_reflection: session.userTurnCount >= 3,
+            include_reflection: userTurns >= 3,
           },
           priority: 1,
         },

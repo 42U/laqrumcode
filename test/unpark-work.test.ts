@@ -74,7 +74,7 @@ beforeEach(async () => {
   if (db) await db.query(`DELETE pending_work; DELETE maintenance_runs;`);
 });
 
-const itDb = (name: string, fn: () => Promise<void>) => it(name, async () => { if (!db) return; await fn(); }, 60_000);
+const itDb = (name: string, fn: () => Promise<void>) => it(name, async (ctx) => { if (!db) return ctx.skip(); await fn(); }, 60_000);
 
 describe("scripts/unpark-work.mjs", () => {
   itDb("lists parked items and changes nothing without --commit", async () => {

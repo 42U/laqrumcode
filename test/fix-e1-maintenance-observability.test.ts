@@ -370,7 +370,7 @@ afterAll(async () => {
 }, 15_000);
 
 function itDb(name: string, fn: () => Promise<void>, timeout?: number) {
-  it(name, async () => { if (SKIP || !liveStore?.isAvailable()) return; await fn(); }, timeout);
+  it(name, async (ctx) => { if (SKIP || !liveStore?.isAvailable()) return ctx.skip(); await fn(); }, timeout);
 }
 
 describe("E1/E6/E7 live-DB smoke", () => {

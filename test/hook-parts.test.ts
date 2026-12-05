@@ -275,8 +275,8 @@ describe("hook-parts: end to end through the real hook proxy and hook API", () =
     });
   }
 
-  it("all commands of one turn, fired in parallel, together deliver the whole context — each under the limit", async () => {
-    if (!posix) return;
+  it("all commands of one turn, fired in parallel, together deliver the whole context — each under the limit", async (testCtx) => {
+    if (!posix) return testCtx.skip();
     _resetHookPartsForTest();
     const home = mkdtempSync(join(tmpdir(), "hp-")); dirs.push(home);
     process.env.HOME = home;

@@ -149,8 +149,8 @@ const run = (script: string, args: string[], db: string, extra: Record<string, s
   });
 
 describe("restore-jsonl round trip of rows carrying every pending_work / monologue datetime", () => {
-  it("parked, claimed and requeued work items and an accessed monologue restore with real datetimes", async () => {
-    if (!available) return;
+  it("parked, claimed and requeued work items and an accessed monologue restore with real datetimes", async (ctx) => {
+    if (!available) return ctx.skip();
     const src = await open(SRC_DB);
     try {
       await src.query(`

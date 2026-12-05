@@ -96,7 +96,7 @@ afterAll(async () => {
 }, 15_000);
 
 const itDb = (name: string, fn: () => Promise<void>) =>
-  it(name, async () => { if (!store) return; await fn(); }, 30_000);
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(); }, 30_000);
 
 describe("boot reconcile of shipped skills", () => {
   itDb("creates, upgrades in place, restamps, forks (never losing a body), de-duplicates and retires", async () => {

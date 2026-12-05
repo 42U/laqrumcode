@@ -125,8 +125,8 @@ beforeEach(async () => {
 });
 
 function itDb(name: string, fn: () => Promise<void>, timeout = 30_000) {
-  it(name, async () => {
-    if (SKIP || !store?.isAvailable() || !state) return;
+  it(name, async (ctx) => {
+    if (SKIP || !store?.isAvailable() || !state) return ctx.skip();
     await fn();
   }, timeout);
 }

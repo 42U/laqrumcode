@@ -213,8 +213,8 @@ afterAll(async () => {
 }, 15_000);
 
 describe("tier-1 writer and reader agree on session identity", () => {
-  it("a directive written by the core_memory tool is visible to the renderer's scoped read", async () => {
-    if (SKIP || !store?.isAvailable()) return;
+  it("a directive written by the core_memory tool is visible to the renderer's scoped read", async (ctx) => {
+    if (SKIP || !store?.isAvailable()) return ctx.skip();
     // The id the relay now sends is Claude Code's session UUID, and the hook
     // path keys on the same value — so this is the SAME string on both sides.
     // Before the unification the tool wrote `mcp-client-<pid>` while the

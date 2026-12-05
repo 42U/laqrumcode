@@ -85,7 +85,7 @@ beforeEach(async () => {
 });
 
 const itDb = (name: string, fn: (s: SurrealStore) => Promise<void>) =>
-  it(name, async () => { if (!store) return; await fn(store); }, 120_000);
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(store); }, 120_000);
 
 // ── a realistic legacy soul (~74K chars) ────────────────────────────────────
 

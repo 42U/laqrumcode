@@ -154,7 +154,7 @@ afterAll(async () => {
 }, 20_000);
 
 function itDb(name: string, fn: () => Promise<void>, t = 30_000) {
-  it(name, async () => { if (!store) return; await fn(); }, t);
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(); }, t);
 }
 
 describe("R8 — live fetch claim bounds + persists, no-op commit re-opens", () => {

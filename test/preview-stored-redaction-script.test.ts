@@ -79,8 +79,8 @@ afterAll(async () => {
 }, 15_000);
 
 describe("preview-stored-redaction.mjs (read-only preview)", () => {
-  it("prints counts and masked samples, but never any text of a match — even of adjacent secrets — and changes nothing", async () => {
-    if (!store) return;
+  it("prints counts and masked samples, but never any text of a match — even of adjacent secrets — and changes nothing", async (ctx) => {
+    if (!store) return ctx.skip();
     const s = store;
     // Adjacent secrets: every pair sits well inside the 40-character sample window.
     await s.queryExec(`CREATE memory CONTENT $d`, { d: { text: `${ENV_A} plain words ${ENV_B} end`, importance: 5, category: "fact" } });

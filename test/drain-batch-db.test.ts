@@ -68,7 +68,7 @@ afterAll(async () => {
 }, 15_000);
 
 const itDb = (name: string, fn: (s: SurrealStore) => Promise<void>, timeout = 30_000) =>
-  it(name, async () => { if (!store) return; await fn(store); }, timeout);
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(store); }, timeout);
 
 const sess = (sessionId: string) => ({ sessionId }) as unknown as SessionState;
 const parse = (r: { content: Array<{ text: string }> }) => {

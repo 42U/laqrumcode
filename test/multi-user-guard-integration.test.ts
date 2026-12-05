@@ -132,8 +132,8 @@ afterAll(async () => {
 }, 10_000);
 
 function itLive(name: string, fn: () => Promise<void>, timeout?: number) {
-  it(name, async () => {
-    if (!available) return;
+  it(name, async (ctx) => {
+    if (!available) return ctx.skip();
     await fn();
   }, timeout);
 }

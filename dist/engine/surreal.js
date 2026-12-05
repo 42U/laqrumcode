@@ -1,4 +1,5 @@
 import { Surreal, RecordId } from "surrealdb";
+import { MAX_WORK_ATTEMPTS } from "./work-queue.js";
 import { randomUUID, createHash } from "node:crypto";
 import { swallow, isUniqueViolation, safeId, RECORD_ID_RE } from "./errors.js";
 import { log } from "./log.js";
@@ -1908,10 +1909,13 @@ export class SurrealStore {
          AND <string>id NOT IN $skip
        ORDER BY started_at DESC LIMIT $lim`, { lim: limit, skip: [...skip] });
     }
-    async countTurnsForSession(kcSessionId) {
+    /** The turns a conversation has stored; with a role, those of that role only. */
+    async countTurnsForSession(kcSessionId, role) {
         if (!kcSessionId)
             return 0;
-        const rows = await this.queryFirst(`SELECT count() AS count FROM turn WHERE session_id = $sid GROUP ALL`, { sid: kcSessionId });
+        const rows = await this.queryFirst(role
+            ? `SELECT count() AS count FROM turn WHERE session_id = $sid AND role = $role GROUP ALL`
+            : `SELECT count() AS count FROM turn WHERE session_id = $sid GROUP ALL`, role ? { sid: kcSessionId, role } : { sid: kcSessionId });
         return rows[0]?.count ?? 0;
     }
     async linkSessionToTask(sessionId, taskId) {
@@ -3301,11 +3305,15 @@ export class SurrealStore {
      * (the recurring empty-drain report, 2026-06-18). Checks `pending` ONLY (not
      * `processing`): a stuck processing row is recovered by the 10-min stale-
      * recovery in fetch_pending_work, so this gate cannot starve graduation.
+     * Only an item the queue would serve counts: one below its retry bound, as
+     * the queue's claim asks (MAX_WORK_ATTEMPTS). One pending at the bound is
+     * parked by the next claim and does no work (since 0.9.4).
      */
     async hasPendingWorkOfType(workType) {
         try {
             const rows = await this.queryFirst(`SELECT count() AS n FROM pending_work
-           WHERE work_type = $wt AND status = "pending" AND (active = true OR active IS NONE) GROUP ALL`, { wt: workType });
+           WHERE work_type = $wt AND status = "pending" AND (active = true OR active IS NONE)
+             AND (attempts ?? 0) < $max GROUP ALL`, { wt: workType, max: MAX_WORK_ATTEMPTS });
             return (rows[0]?.n ?? 0) > 0;
         }
         catch {
@@ -3322,6 +3330,9 @@ export class SurrealStore {
      * new item's key ends in "NONE" until the item is next written, so the
      * index refuses a second item only for as long as the first was never
      * touched. "pending" only: an item being processed has read its turns.
+     * And one below its retry bound, as above: one at the bound is parked by
+     * the next claim and reads nothing, and the index accepts a new item beside
+     * it once it has been written again.
      */
     async hasPendingWorkFor(conversationId, workType) {
         if (!conversationId)
@@ -3329,7 +3340,7 @@ export class SurrealStore {
         try {
             const rows = await this.queryFirst(`SELECT count() AS n FROM pending_work
            WHERE session_id = $sid AND work_type = $wt AND status = "pending"
-             AND (active = true OR active IS NONE) GROUP ALL`, { sid: conversationId, wt: workType });
+             AND (active = true OR active IS NONE) AND (attempts ?? 0) < $max GROUP ALL`, { sid: conversationId, wt: workType, max: MAX_WORK_ATTEMPTS });
             return (rows[0]?.n ?? 0) > 0;
         }
         catch {

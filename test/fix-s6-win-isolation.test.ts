@@ -284,8 +284,8 @@ describe("S6 + LAQ-SEC-010: a TCP daemon and its client authenticate EACH OTHER"
     expect(auth.verifyHandshake({ handshake: SECRET }, {})).toBe(true);
   });
 
-  it("a UDS daemon with NO token accepts a tokenless handshake (back-compat unchanged)", async () => {
-    if (process.platform === "win32") return;
+  it("a UDS daemon with NO token accepts a tokenless handshake (back-compat unchanged)", async (ctx) => {
+    if (process.platform === "win32") return ctx.skip();
     // The Unix-socket daemon is already 0600-isolated: no token, no challenge.
     dir = mkdtempSync(join(tmpdir(), "kc-s6-uds-"));
     process.env.HOME = dir; // no token file readable → nothing attached

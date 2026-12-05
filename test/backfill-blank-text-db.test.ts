@@ -54,16 +54,16 @@ afterAll(async () => {
 }, 15_000);
 
 describe("embedding backfills and blank text", () => {
-  it("nonBlank() selects only text that is non-empty after trimming and never errors on NONE / NULL / numbers", async () => {
-    if (!store) return;
+  it("nonBlank() selects only text that is non-empty after trimming and never errors on NONE / NULL / numbers", async (ctx) => {
+    if (!store) return ctx.skip();
     const rows = await store.queryFirst<{ x: number }>(
       `SELECT x FROM [{x:1, t:'  '}, {x:2, t:''}, {x:3, t:'a'}, {x:4, t:' \\n\\t '}, {x:5}, {x:6, t: NULL}, {x:7, t:' b '}] WHERE ${nonBlank("t")} ORDER BY x`,
     );
     expect(rows.map((r) => r.x)).toEqual([3, 7]);
   });
 
-  it("whitespace-only rows are never selected, never passed to embed(), and not counted as backlog; real rows are embedded", async () => {
-    if (!store) return;
+  it("whitespace-only rows are never selected, never passed to embed(), and not counted as backlog; real rows are embedded", async (ctx) => {
+    if (!store) return ctx.skip();
     const s = store;
     const real: Record<string, string> = {};
     const mk = async (table: string, field: string, extra: Record<string, unknown>) => {

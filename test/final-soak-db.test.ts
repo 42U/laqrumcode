@@ -47,7 +47,7 @@ afterAll(async () => {
 }, 15_000);
 
 const itDb = (name: string, fn: (s: SurrealStore) => Promise<void>) =>
-  it(name, async () => { if (!store) return; await fn(store); }, 30_000);
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(store); }, 30_000);
 
 describe("final soak: new SurrealQL against a real database", () => {
   itDb("the schema applies twice without error (idempotent, new fields and indexes included)", async (s) => {

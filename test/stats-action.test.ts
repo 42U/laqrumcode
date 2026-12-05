@@ -236,8 +236,8 @@ function makeState(cacheDir: string, dataDir: string): GlobalPluginState {
 }
 
 function itDb(name: string, fn: () => Promise<void>, timeout?: number) {
-  it(name, async () => {
-    if (SKIP || !store?.isAvailable()) return;
+  it(name, async (ctx) => {
+    if (SKIP || !store?.isAvailable()) return ctx.skip();
     await fn();
   }, timeout);
 }

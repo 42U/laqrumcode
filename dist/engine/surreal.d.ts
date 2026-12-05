@@ -686,7 +686,8 @@ export declare class SurrealStore {
         kc_session_id: string | null;
         project_id?: unknown;
     }[]>;
-    countTurnsForSession(kcSessionId: string): Promise<number>;
+    /** The turns a conversation has stored; with a role, those of that role only. */
+    countTurnsForSession(kcSessionId: string, role?: "user" | "assistant"): Promise<number>;
     linkSessionToTask(sessionId: string, taskId: string): Promise<void>;
     linkTaskToProject(taskId: string, projectId: string): Promise<void>;
     linkAgentToTask(agentId: string, taskId: string): Promise<void>;
@@ -897,6 +898,9 @@ export declare class SurrealStore {
      * (the recurring empty-drain report, 2026-06-18). Checks `pending` ONLY (not
      * `processing`): a stuck processing row is recovered by the 10-min stale-
      * recovery in fetch_pending_work, so this gate cannot starve graduation.
+     * Only an item the queue would serve counts: one below its retry bound, as
+     * the queue's claim asks (MAX_WORK_ATTEMPTS). One pending at the bound is
+     * parked by the next claim and does no work (since 0.9.4).
      */
     hasPendingWorkOfType(workType: string): Promise<boolean>;
     /**
@@ -909,6 +913,9 @@ export declare class SurrealStore {
      * new item's key ends in "NONE" until the item is next written, so the
      * index refuses a second item only for as long as the first was never
      * touched. "pending" only: an item being processed has read its turns.
+     * And one below its retry bound, as above: one at the bound is parked by
+     * the next claim and reads nothing, and the index accepts a new item beside
+     * it once it has been written again.
      */
     hasPendingWorkFor(conversationId: string, workType: string): Promise<boolean>;
     /**

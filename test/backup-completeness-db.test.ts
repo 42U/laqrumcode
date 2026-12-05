@@ -66,7 +66,7 @@ afterAll(async () => {
   try { await store.dispose(); } catch { /* ok */ }
 }, 15_000);
 
-const itDb = (name: string, fn: () => Promise<void>) => it(name, async () => { if (!store) return; await fn(); }, 90_000);
+const itDb = (name: string, fn: () => Promise<void>) => it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(); }, 90_000);
 
 describe("backups read in bounded batches and say so when they are incomplete", () => {
   itDb("backup-jsonl exports every row across many small batches and reports completion", async () => {

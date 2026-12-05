@@ -106,7 +106,7 @@ afterAll(async () => {
 }, 15_000);
 
 function itDb(name: string, fn: () => Promise<void>) {
-  it(name, async () => { if (!db) return; await fn(); }, 30_000);
+  it(name, async (ctx) => { if (!db) return ctx.skip(); await fn(); }, 30_000);
 }
 
 describe("audit-supersedes (live, laqrum_test)", () => {

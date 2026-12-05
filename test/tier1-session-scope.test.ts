@@ -46,7 +46,7 @@ afterAll(async () => {
 }, 15_000);
 
 function itDb(name: string, fn: () => Promise<void>, timeout?: number) {
-  it(name, async () => { if (SKIP || !store?.isAvailable()) return; await fn(); }, timeout);
+  it(name, async (ctx) => { if (SKIP || !store?.isAvailable()) return ctx.skip(); await fn(); }, timeout);
 }
 
 describe("getAllCoreMemory — tier 1 is scoped to the asking session", () => {

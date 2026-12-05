@@ -16,9 +16,22 @@
  *
  * Exit code: 0 if all synapses pass, 1 if any fail.
  *
- * NON-DESTRUCTIVE — read paths and idempotent writes only. Test session
- * id `live-fire-<timestamp>` is used for any per-session tool calls so
- * production data is untouched.
+ * It WRITES to the graph of the daemon it reaches, so run it only where
+ * that is wanted. Its per-session calls use the session id
+ * `live-fire-<timestamp>`, but what they write is not kept apart:
+ *   - tool.fetchPendingWork claims the next real item of the work queue and
+ *     charges it an attempt. The item is not committed: the queue's
+ *     stale-claim recovery puts it back ten minutes later, and parks it
+ *     once it has used its attempts (three).
+ *   - The write tools add a memory, two linked concepts, a supersede of one
+ *     of them, a hierarchy link and a directive. The directive is
+ *     deactivated afterwards; nothing else is deleted (the cleanup step
+ *     below only lists what it wrote, each tagged [live-fire]).
+ *   - The hooks run as for a session of that id: the session start runs its
+ *     cleanup of left-behind session rows, the others store a session row
+ *     and turns, and the session end queues that session's work.
+ *   - `introspect migrate backfill_derived_from` adds provenance edges, and
+ *     placeholder tasks, where they are missing.
  *
  * One call is not fired unless asked for: `introspect migrate
  * backfill_project_id`. It gives rows of the running daemon's graph a
@@ -115,7 +128,8 @@ await fire("tool.coreMemory:list",  () => rpc("tool.coreMemory", { sessionId: SE
 await fire("tool.fetchPendingWork", () => rpc("tool.fetchPendingWork", { sessionId: SESSION_ID, args: {} }));
 
 // ── Write-path tools (tagged [live-fire] for cleanup) ───────────────
-// These create real DB rows. The cleanup section at the end deletes them.
+// These create real DB rows. The cleanup section at the end deletes none of
+// them: it lists them (the directive is deactivated just below).
 console.log("\n[3/5] tool.* write path (6 — tagged [live-fire], cleaned up after)");
 let liveFindingId = null;
 await fire("tool.recordFinding", async () => {

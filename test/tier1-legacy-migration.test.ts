@@ -48,8 +48,8 @@ afterAll(async () => {
 }, 15_000);
 
 describe("legacy tier-1 session-id migration", () => {
-  it("archives mcp-client-* rows, keeps global and current-session ones", async () => {
-    if (SKIP || !store?.isAvailable()) return;
+  it("archives mcp-client-* rows, keeps global and current-session ones", async (ctx) => {
+    if (SKIP || !store?.isAvailable()) return ctx.skip();
 
     await store.createCoreMemory("legacy pin A", "rules", 100, 1, "mcp-client-1844630");
     await store.createCoreMemory("legacy pin B", "operations", 90, 1, "mcp-client-2682608");
@@ -75,8 +75,8 @@ describe("legacy tier-1 session-id migration", () => {
     expect(t0.map((e) => e.text)).toContain("a tier-0 rule");
   }, 30_000);
 
-  it("is idempotent — a second run archives nothing new and throws nothing", async () => {
-    if (SKIP || !store?.isAvailable()) return;
+  it("is idempotent — a second run archives nothing new and throws nothing", async (ctx) => {
+    if (SKIP || !store?.isAvailable()) return ctx.skip();
     const before = (await store.getAllCoreMemory(1)).length;
     await seedCognitiveBootstrap(store, { isAvailable: () => false } as never);
     expect((await store.getAllCoreMemory(1)).length).toBe(before);
