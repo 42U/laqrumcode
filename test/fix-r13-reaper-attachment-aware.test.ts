@@ -45,6 +45,7 @@ describe("R13: stale-session reaper skips live + in-progress sessions", () => {
     const state = makeState();
     const s = state.getOrCreateSession("sk-idle", "claude-idle");
     s.turnStartMs = Date.now() - STALE_MS - 1; // older than threshold
+    s.lastSeenMs = s.turnStartMs; // and not heard from since (0.9.4: the reaper counts from the last hook)
     const reaped = state.reapStaleSessions(STALE_MS, () => false);
     expect(reaped).toBe(1);
     expect(state.getSession("sk-idle")).toBeUndefined();
@@ -54,6 +55,7 @@ describe("R13: stale-session reaper skips live + in-progress sessions", () => {
     const state = makeState();
     const s = state.getOrCreateSession("sk-live", "claude-live");
     s.turnStartMs = Date.now() - STALE_MS - 1; // a long agentic turn
+    s.lastSeenMs = s.turnStartMs; // and not heard from since (0.9.4: the reaper counts from the last hook)
 
     // isLive mirrors what daemon/index.ts builds from server.attachedSessionIds().
     const attached = new Set<string>(["claude-live"]);
@@ -68,6 +70,7 @@ describe("R13: stale-session reaper skips live + in-progress sessions", () => {
     const state = makeState();
     const s = state.getOrCreateSession("sk-subagent", "claude-subagent");
     s.turnStartMs = Date.now() - STALE_MS - 1;
+    s.lastSeenMs = s.turnStartMs; // and not heard from since (0.9.4: the reaper counts from the last hook)
     // A PreToolUse(Agent) wrote a subagent row that SubagentStop hasn't closed.
     s._activeSubagents.set("toolu_123", "subagent:abc");
 
@@ -81,6 +84,7 @@ describe("R13: stale-session reaper skips live + in-progress sessions", () => {
     const state = makeState();
     const s = state.getOrCreateSession("sk-pending", "claude-pending");
     s.turnStartMs = Date.now() - STALE_MS - 1;
+    s.lastSeenMs = s.turnStartMs; // and not heard from since (0.9.4: the reaper counts from the last hook)
     s.pendingToolArgs.set("toolu_456", { file_path: "/x.ts" });
 
     const reaped = state.reapStaleSessions(STALE_MS, () => false);
@@ -93,7 +97,9 @@ describe("R13: stale-session reaper skips live + in-progress sessions", () => {
     const idle = state.getOrCreateSession("sk-i", "claude-i");
     const live = state.getOrCreateSession("sk-l", "claude-l");
     idle.turnStartMs = Date.now() - STALE_MS - 1;
+    idle.lastSeenMs = idle.turnStartMs; // and not heard from since (0.9.4: the reaper counts from the last hook)
     live.turnStartMs = Date.now() - STALE_MS - 1;
+    live.lastSeenMs = live.turnStartMs; // and not heard from since (0.9.4: the reaper counts from the last hook)
 
     const attached = new Set<string>(["claude-l"]);
     const reaped = state.reapStaleSessions(STALE_MS, (sid) => attached.has(sid));
@@ -107,6 +113,7 @@ describe("R13: stale-session reaper skips live + in-progress sessions", () => {
     const state = makeState();
     const s = state.getOrCreateSession("sk-old", "claude-old");
     s.turnStartMs = Date.now() - STALE_MS - 1;
+    s.lastSeenMs = s.turnStartMs; // and not heard from since (0.9.4: the reaper counts from the last hook)
     // No isLive, no in-progress turn → reaped, exactly as round-1 did.
     const reaped = state.reapStaleSessions(STALE_MS);
     expect(reaped).toBe(1);

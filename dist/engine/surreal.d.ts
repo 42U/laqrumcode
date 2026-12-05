@@ -584,7 +584,13 @@ export declare class SurrealStore {
      * start runs ("deferred"). The one claim that succeeds on a row already
      * closed is a session's own end on a row the cleanup closed: that cleanup
      * can only guess that a session is over, the session's end knows it, and
-     * its work (the handoff file, the drain) is done by nobody else.
+     * its work (the handoff file, the drain) is done by nobody else. The same
+     * holds for a row closed with no claimant recorded. Only code of a version
+     * before 0.9.4 closes a row so (markSessionEnded has no caller), and a
+     * session this version holds is never put on a closed row (session start
+     * writes a new one; ensureSessionRow reopens the cleanup's or writes one):
+     * such code, at work on the same database, closed it under the running
+     * session, as the cleanup of 0.9.3 did.
      *
      * And a stranded claim: one that still carries its token
      * STRANDED_CLAIM_AFTER after it was made. Whoever finishes its work clears
@@ -617,13 +623,18 @@ export declare class SurrealStore {
      *
      * Only the claim `by` made is given back: when the session's own end has
      * taken the cleanup's claim over in the meantime, the cleanup's release
-     * changes nothing.
+     * changes nothing. A claim is told by who made it, not by its token: a
+     * cleanup held up for longer than STRANDED_CLAIM_AFTER gives back the claim
+     * of the cleanup that took the row again in the meantime, and the next
+     * session start takes the row once more.
      */
     releaseSessionClaim(sessionId: string, by: CleanupClaimant): Promise<void>;
     /**
      * Open again a row that the cleanup of another session's start closed
      * while this row's session was still running. Called at that session's
-     * prompts and Stops. True when the row was reopened.
+     * prompts and Stops. True when the row was reopened. (A row closed with no
+     * claimant, by code of an earlier version, is not opened here: the
+     * session's own end takes it over, see claimSessionForCleanup.)
      *
      * Only a row the cleanup closed (never one the session's own end closed,
      * so a write that arrives after the end changes nothing), and only the
@@ -643,6 +654,9 @@ export declare class SurrealStore {
      * STRANDED_CLAIM_AFTER later, as a claim nobody finished. So only the
      * claim `by` made is cleared: the cleanup that finishes after the
      * session's own end took its claim over leaves that end's token alone.
+     * (Told by who made it, as in releaseSessionClaim. A cleanup clears only
+     * after its own writes for the row are settled, so a token it clears for
+     * another cleanup is still the token of a row whose work is queued.)
      */
     clearSessionClaim(sessionId: string, by: CleanupClaimant): Promise<void>;
     /**

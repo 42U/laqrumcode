@@ -280,6 +280,15 @@ export declare class GlobalPluginState {
     /**
      * Reap sessions that have been idle for longer than maxAgeMs.
      *
+     * Idle is counted from the session's last hook (lastSeenMs), since 0.9.4.
+     * Until then it was counted from the start of its turn, so a session in one
+     * turn of more than maxAgeMs was dropped between two tool calls unless one
+     * of the guards below held it. A session that is not in this map is not
+     * named to the cleanup of a session start (runningSessionRowIds), and has
+     * no state for its Stop or its end to work with: its row was taken while
+     * it ran. The default is the span runningSessionRowIds goes by, so a
+     * session that is listed there is never dropped here.
+     *
      * R13: the bare turnStartMs-age test could drop a session that is still
      * LIVE — a long agentic turn (turnStartMs is only reset at turn start, so a
      * single multi-hour turn looks "stale") or a session whose client socket is

@@ -65,6 +65,8 @@ export async function handleSessionEnd(state, payload) {
     // session's start had closed while this session was still running
     // (claimSessionForCleanup): that cleanup wrote no handoff file and started
     // no drain, and what the session said afterwards has to be queued here.
+    // So does a row closed under it, with no claimant recorded, by code of a
+    // version before 0.9.4 at work on the same database.
     let won = false;
     try {
         won = await store.claimSessionForCleanup(session.surrealSessionId, "session_end");

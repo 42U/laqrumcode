@@ -129,6 +129,58 @@ describe("which sessions count as running (GlobalPluginState.runningSessionRowId
     expect(state.runningSessionRowIds()).toEqual(["session:a1"]);
   });
 
+  it("the reaper counts from the last hook too: a session in a long turn is kept in memory, and so stays listed", () => {
+    const state = plainState();
+    const a = state.getOrCreateSession("a", "a");
+    a.surrealSessionId = "session:a1";
+    const removed: string[] = [];
+    state.onSessionRemoved((_sid, row) => { removed.push(row); });
+    // Its turn began ten hours ago; its last tool call was a moment ago. No
+    // client is attached under its id and no tool call is under way.
+    a.turnStartMs = Date.now() - 5 * TWO_HOURS;
+    state.getSession("a");
+    expect(state.reapStaleSessions(TWO_HOURS, () => false)).toBe(0);
+    expect(state.reapStaleSessions()).toBe(0);
+    expect(state.runningSessionRowIds()).toEqual(["session:a1"]);
+    expect(state.getSession("a")).toBe(a);
+    // Not heard from for longer than that, it is dropped.
+    a.lastSeenMs = Date.now() - TWO_HOURS - 1_000;
+    expect(state.reapStaleSessions(TWO_HOURS, () => false)).toBe(1);
+    expect(removed).toEqual(["session:a1"]);
+    expect(state.runningSessionRowIds()).toEqual([]);
+  });
+
+  it("a turn that began a moment ago keeps its session too, whatever its last hook says", () => {
+    const state = plainState();
+    const a = state.getOrCreateSession("a", "a");
+    a.lastSeenMs = 0;
+    a.turnStartMs = Date.now();
+    expect(state.reapStaleSessions(TWO_HOURS, () => false)).toBe(0);
+  });
+
+  it("with its default span the reaper never drops a session that is listed as running", () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_800_000_000_000;
+      vi.setSystemTime(t0);
+      const state = plainState();
+      const a = state.getOrCreateSession("a", "a");
+      a.surrealSessionId = "session:a1";
+      // Exactly the grace after its last hook: still listed, and kept.
+      vi.setSystemTime(t0 + SESSION_RUNNING_GRACE_MS);
+      expect(state.runningSessionRowIds()).toEqual(["session:a1"]);
+      expect(state.reapStaleSessions()).toBe(0);
+      expect(state.sessionCount).toBe(1);
+      // One millisecond later it is neither.
+      vi.setSystemTime(t0 + SESSION_RUNNING_GRACE_MS + 1);
+      expect(state.runningSessionRowIds()).toEqual([]);
+      expect(state.reapStaleSessions()).toBe(1);
+      expect(state.sessionCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a tool call does not count: it arrives under the id its client started with, which may be a session that is over", () => {
     const state = plainState();
     const a = state.getOrCreateSession("a", "a");
@@ -164,7 +216,7 @@ function offlineStore(answer: (sql: string, b?: Record<string, unknown>) => unkn
 const RECENT = "SELECT <string>id AS id, kc_session_id FROM session WHERE last_active >= time::now() - duration::from_millis($recentMs) AND kc_session_id IS NOT NONE";
 const NEWEST = "SELECT <string>id AS id, kc_session_id, started_at FROM session WHERE kc_session_id IN $convs ORDER BY started_at DESC";
 const ORPHANS = "SELECT id, started_at, kc_session_id, project_id FROM session WHERE (cleanup_completed != true OR (cleanup_by IS NOT NONE AND cleanup_claim_token IS NOT NONE AND ended_at < time::now() - 15m)) AND started_at < time::now() - 2m AND <string>id NOT IN $skip ORDER BY started_at DESC LIMIT $lim";
-const CLAIM = 'UPDATE session:r1 SET cleanup_completed = true, ended_at = time::now(), cleanup_claim_token = $myToken, cleanup_by = $by WHERE cleanup_completed != true OR cleanup_claim_token = $myToken OR ($by = "session_end" AND cleanup_by = "deferred") OR (cleanup_by IS NOT NONE AND cleanup_claim_token IS NOT NONE AND ended_at < time::now() - 15m) RETURN BEFORE';
+const CLAIM = 'UPDATE session:r1 SET cleanup_completed = true, ended_at = time::now(), cleanup_claim_token = $myToken, cleanup_by = $by WHERE cleanup_completed != true OR cleanup_claim_token = $myToken OR ($by = "session_end" AND (cleanup_by = "deferred" OR cleanup_by IS NONE)) OR (cleanup_by IS NOT NONE AND cleanup_claim_token IS NOT NONE AND ended_at < time::now() - 15m) RETURN BEFORE';
 const REOPEN = 'LET $me = (SELECT kc_session_id, started_at FROM session:r1)[0]; LET $newer = (SELECT VALUE id FROM session WHERE kc_session_id = $me.kc_session_id AND started_at > $me.started_at LIMIT 1); UPDATE session:r1 SET cleanup_completed = false, ended_at = NONE, cleanup_claim_token = NONE, cleanup_by = NONE, reopen_count += 1 WHERE cleanup_by = "deferred" AND $me.kc_session_id IS NOT NONE AND array::len($newer) = 0 RETURN AFTER';
 const ROW_OF = "SELECT id, started_at, cleanup_completed, cleanup_by FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1";
 
@@ -248,7 +300,11 @@ describe("claimSessionForCleanup: who may hold a row", () => {
       ["closed and finished by the session's own end", "deferred", () => ({ cleanup_completed: true, cleanup_by: "session_end" }), false],
       ["closed and finished by the session's own end, a second end", "session_end", () => ({ cleanup_completed: true, cleanup_by: "session_end" }), false],
       ["closed before 0.9.4 with its token left on", "deferred", () => ({ cleanup_completed: true, cleanup_claim_token: "other" }), false],
-      ["closed before 0.9.4 with its token left on, the session's own end", "session_end", () => ({ cleanup_completed: true, cleanup_claim_token: "other" }), false],
+      ["closed before 0.9.4, finished", "deferred", () => ({ cleanup_completed: true }), false],
+      // No claimant: only code before 0.9.4 closes a row so, and on the row of a
+      // session this version holds, it closed it while that session ran.
+      ["closed with no claimant, its token still on, the session's own end", "session_end", () => ({ cleanup_completed: true, cleanup_claim_token: "other" }), true],
+      ["closed with no claimant, finished, the session's own end", "session_end", () => ({ cleanup_completed: true }), true],
     ];
     for (const [what, by, before, expected] of cases) expect((await claim(by, before)).won, what).toBe(expected);
   });
@@ -337,12 +393,18 @@ describe("ensureSessionRow: a session is not put on a closed row", () => {
     }
   });
 
-  it("the project is given to the row that is used", async () => {
+  it("the project is given to the row that is used, an open one or one opened again", async () => {
+    const given = [["UPDATE session:old1 SET project_id = IF project_id IS NONE THEN $pid ELSE project_id END", { pid: "project:p1" }]];
     const s = lookup({ id: "session:old1" });
     await s.store.ensureSessionRow("conv-1", "agent:test", "project:p1");
-    expect(s.queryExec.mock.calls.map((c) => [flat(c[0]), c[1]])).toEqual([
-      ["UPDATE session:old1 SET project_id = IF project_id IS NONE THEN $pid ELSE project_id END", { pid: "project:p1" }],
-    ]);
+    expect(s.queryExec.mock.calls.map((c) => [flat(c[0]), c[1]])).toEqual(given);
+    const again = lookup({ id: "session:old1", cleanup_completed: true, cleanup_by: "deferred" }, true);
+    expect(await again.store.ensureSessionRow("conv-1", "agent:test", "project:p1")).toBe("session:old1");
+    expect(again.queryExec.mock.calls.map((c) => [flat(c[0]), c[1]])).toEqual(given);
+    // With no project to give, nothing is written to either.
+    const none = lookup({ id: "session:old1", cleanup_completed: true, cleanup_by: "deferred" }, true);
+    await none.store.ensureSessionRow("conv-1", "agent:test");
+    expect(none.queryExec).not.toHaveBeenCalled();
   });
 });
 
@@ -454,6 +516,14 @@ describe("the cleanup of a session start (runDeferredCleanup)", () => {
     expect(await runDeferredCleanup(s.st, [])).toBe(1);
     expect(s.kinds()).toEqual(["coalesced_extraction"]);
     expect(s.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
+    // Two turns are enough, and a reflection is asked for from three.
+    const two = standIn({ turns: 2 });
+    expect(await runDeferredCleanup(two.st, [])).toBe(1);
+    expect(two.kinds()).toEqual(["coalesced_extraction"]);
+    expect(two.created[0].payload).toMatchObject({ turn_count: 2, include_reflection: false });
+    const three = standIn({ turns: 3 });
+    await runDeferredCleanup(three.st, []);
+    expect(three.created[0].payload).toMatchObject({ turn_count: 3, include_reflection: true });
     const short = standIn({ turns: 1 });
     expect(await runDeferredCleanup(short.st, [])).toBe(0);
     expect(short.calls.waitingFor).toEqual([]);
@@ -554,13 +624,17 @@ describe("a session's own end (handleSessionEnd)", () => {
     expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
   });
 
-  it("a session of fewer than two turns queues no extraction and does not ask", async () => {
+  it("a session of fewer than two turns queues no extraction and does not ask; one of two does", async () => {
     const s = standIn({ waiting: true });
     const { state } = endingSession(s.st, 1);
     await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
     expect(s.calls.waitingFor).toEqual([]);
     expect(s.created).toEqual([]);
     expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+    const two = standIn();
+    await handleSessionEnd(endingSession(two.st, 2).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(two.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
+    expect(two.kinds()).toContain("coalesced_extraction");
   });
 
   it("refused as waiting: the claim is kept and the end goes on; failed otherwise: the claim is given back by the end's name, and the end stops", async () => {
@@ -796,6 +870,28 @@ describe("against a database: a running session and another session's start", ()
     // The conversation's extraction is queued for the row it left behind.
     expect(await extractions(a)).toEqual([{ status: "pending", row: aOld, turns: 3 }]);
     expect((await extractions(b)).length).toBe(1);
+  });
+
+  itDb("a session in a turn of many hours, heard from a moment ago, is kept in memory and keeps its row, and its own end does its work", async () => {
+    const conv = `live-${uniq()}`;
+    const mine = await row(conv, "5h", "3h");
+    await turns(conv, 5);
+    const session = running(conv, mine);
+    // Its turn began ten hours ago; its last tool call was a moment ago.
+    session.turnStartMs = Date.now() - 10 * 60 * 60_000;
+    state!.getSession(conv);
+    // The daemon's reaper, with no client attached under the session's id.
+    state!.reapStaleSessions(undefined, () => false);
+    expect(state!.getSession(conv)).toBe(session);
+    expect(state!.runningSessionRowIds()).toContain(mine);
+    // Another session starts.
+    await runDeferredCleanup(store!, state!.runningSessionRowIds());
+    expect(await rowState(mine)).toEqual(OPEN);
+    await end(conv);
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
+    expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
   });
 
   itDb("a row closed while its session was running: the next prompt opens it again, and the end does its own work without a second extraction", async () => {
@@ -1056,15 +1152,69 @@ describe("against a database: rows from before the upgrade", () => {
       expect(await old.claimSessionForCleanup(openRow, "session_end")).toBe(true);
       expect(await rowState(openRow, old)).toMatchObject({ closed: true, by: "session_end" });
 
-      // The session that was running through the upgrade: its next prompt
-      // gives it a row it can claim at its end.
+      // The session that was running through the upgrade is not in the
+      // daemon's memory (the upgrade restarted the daemon): its next prompt
+      // gives it a row of its own, which it claims at its end. A prompt does
+      // not open the old row, and the cleanup does not take it.
       expect(await old.reopenSessionTakenByCleanup(takenRow)).toBe(false);
-      expect(await old.claimSessionForCleanup(takenRow, "session_end")).toBe(false);
+      expect(await old.claimSessionForCleanup(takenRow, "deferred")).toBe(false);
       const mine = await old.ensureSessionRow(taken093, "agent:test");
       expect(mine).not.toBe(takenRow);
       expect(await old.claimSessionForCleanup(mine, "session_end")).toBe(true);
     } finally {
       try { await old.close(); } catch { /* ok */ }
     }
+  });
+
+  itDb("code of 0.9.3 at work on the same database closes a running session's row: the session's own end takes it over and does its work", async () => {
+    // The claim and the token clear of 0.9.3's cleanup, as that version sends them.
+    const claim093 = async (id: string) => (await store!.queryFirst(
+      `UPDATE ${id} SET cleanup_completed = true, ended_at = time::now(), cleanup_claim_token = $myToken WHERE cleanup_completed != true OR cleanup_claim_token = $myToken RETURN BEFORE`,
+      { myToken: `t093-${uniq()}` })).length === 1;
+    const clear093 = (id: string) => store!.queryExec(`UPDATE ${id} SET cleanup_claim_token = NONE`);
+
+    // Finished before the session ends: claimed, its extraction queued, its token cleared.
+    const conv = `live-${uniq()}`;
+    const mine = await row(conv, "5h", "3h");
+    await turns(conv, 4);
+    running(conv, mine);
+    expect(await claim093(mine)).toBe(true);
+    await store!.queryExec(`CREATE pending_work CONTENT $data`, { data: {
+      work_type: "coalesced_extraction", session_id: conv, surreal_session_id: mine,
+      payload: { turn_count: 4, include_handoff: true, include_reflection: true, source: "deferred_cleanup" }, priority: 1 } });
+    await clear093(mine);
+    expect(await rowState(mine)).toEqual({ ...closedBy("session_end"), by: null });
+    // Neither a prompt of the session nor the cleanup of this version opens or takes it.
+    expect(await store!.reopenSessionTakenByCleanup(mine)).toBe(false);
+    expect(await listed([])).toEqual([]);
+    expect(await store!.claimSessionForCleanup(mine, "deferred")).toBe(false);
+    // The session ends: it takes the row over and does its work, with no second extraction (one is waiting).
+    await end(conv);
+    expect((await extractions(conv)).map((e) => [e.status, e.row])).toEqual([["pending", mine]]);
+    expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    // A second end of the same session finds the row its own already: nothing more.
+    running(conv, mine);
+    await end(conv);
+    expect((await extractions(conv)).length).toBe(1);
+    expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+
+    // Still at work when the session ends: 0.9.3 clears its token after the end took the row over.
+    const conv2 = `live-${uniq()}`;
+    const theirs = await row(conv2, "5h", "3h");
+    await turns(conv2, 4);
+    running(conv2, theirs);
+    expect(await claim093(theirs)).toBe(true);
+    await end(conv2);
+    await clear093(theirs);
+    expect(await rowState(theirs)).toEqual(closedBy("session_end"));
+    expect((await extractions(conv2)).map((e) => [e.status, e.row])).toEqual([["pending", theirs]]);
+
+    // Two ends at once on such a row: one holds it.
+    const third = await row(`live-${uniq()}`, "5h", "3h");
+    expect(await claim093(third)).toBe(true);
+    const both = await Promise.all([store!.claimSessionForCleanup(third, "session_end"), store!.claimSessionForCleanup(third, "session_end")]);
+    expect(both.filter(Boolean).length).toBe(1);
   });
 });

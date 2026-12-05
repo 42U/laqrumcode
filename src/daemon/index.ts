@@ -319,9 +319,10 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
     sessionReaperTimer = setInterval(() => {
       try {
         // R13: pass an attachment-aware predicate so a session whose client
-        // socket is still attached is never reaped — protects a long agentic
-        // turn (turnStartMs only resets at turn START, so one multi-hour turn
-        // looks "stale") and any still-live client from being dropped mid-turn.
+        // socket is still attached is never reaped. (Since 0.9.4 the reaper
+        // counts from a session's last hook, not from the start of its turn,
+        // so a long agentic turn no longer looks stale; this guard is for a
+        // session not heard from for that long whose client is still there.)
         // The in-progress-turn guard (active subagents / pending tool args)
         // lives inside reapStaleSessions itself. If the server isn't up yet the
         // predicate is omitted (degrades to the prior age-only behavior).

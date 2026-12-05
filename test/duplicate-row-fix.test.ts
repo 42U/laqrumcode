@@ -349,6 +349,7 @@ describe("GlobalPluginState.onSessionRemoved", () => {
     session.surrealSessionId = "session:stale";
     // Force the session to look stale (turnStartMs in the deep past).
     session.turnStartMs = Date.now() - 10 * 60 * 60_000;
+    session.lastSeenMs = session.turnStartMs; // and not heard from since
 
     const spy = vi.fn();
     state.onSessionRemoved(spy);

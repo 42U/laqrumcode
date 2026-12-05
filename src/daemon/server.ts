@@ -937,8 +937,10 @@ export class DaemonServer {
   /** R13: the set of Claude Code session ids whose client socket is currently
    *  attached. The stale-session reaper uses this to skip reaping any session
    *  whose client is still connected (a live socket means the session is not
-   *  idle, regardless of how old its turnStartMs looks — e.g. a long agentic
-   *  turn). Prunes phantom (destroyed-but-not-closed) sockets first so a
+   *  idle, however long ago it was last heard from: since 0.9.4 the reaper
+   *  counts from a session's last hook, and before, when it counted from the
+   *  start of a session's turn, a long agentic turn was the case this
+   *  guarded). Prunes phantom (destroyed-but-not-closed) sockets first so a
    *  stuck Map entry can't keep a session pinned forever. Anonymous clients
    *  (null ClientInfo, pre-handshake or pre-0.7.9) contribute no id — they're
    *  not yet associated with a session, so they can't protect one from reaping. */
