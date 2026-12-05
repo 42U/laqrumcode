@@ -26,5 +26,12 @@ export declare function assembleContextString(state: GlobalPluginState, session:
 /**
  * Ingest a user or assistant message into the graph database.
  * Embeds the text and stores it as a turn record with relations.
+ *
+ * The write is registered with the session while it is under way, for its
+ * end to wait for before counting what was stored, and with the daemon's
+ * detached tasks, for a graceful shutdown to wait for before it closes the
+ * store. Until 0.9.4 neither did: a prompt still being stored (UserPromptSubmit
+ * does not wait for it) was not counted at an end that came first, and was
+ * lost at a shutdown.
  */
 export declare function ingestTurn(state: GlobalPluginState, session: SessionState, role: "user" | "assistant", text: string): Promise<void>;

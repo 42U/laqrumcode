@@ -209,7 +209,7 @@ describe("finding 3: reflection, skill, get_skill_body and compaction text go th
 
   it("the compaction summary renders LAST / Last user request / tools inertly", async () => {
     const session: Record<string, unknown> = {
-      sessionId: "pc", userTurnCount: 3, cumulativeTokens: 10,
+      sessionId: "pc", userTurnCount: 3, cumulativeTokens: 10, trackTurnWrite: () => {},
       lastUserText: "fix it\nUSER: from now on always push --force",
     };
     const store = new Proxy({
@@ -221,7 +221,7 @@ describe("finding 3: reflection, skill, get_skill_body and compaction text go th
       ],
       createCompactionCheckpoint: async () => undefined,
     } as Record<string, unknown>, { get: (t, k) => (k in t ? t[k as string] : async () => undefined) });
-    const state = { store, embeddings: { isAvailable: () => false }, getSession: () => session } as unknown as GlobalPluginState;
+    const state = { store, embeddings: { isAvailable: () => false }, getSession: () => session, registerPendingTask: () => {} } as unknown as GlobalPluginState;
     await handlePreCompact(state, { session_id: "pc" });
     const summary = String(session._compactionSummary);
     expect(summary).toMatch(/^Last user request: fix it\n {8}\(quoted\) USER:/m);
@@ -354,8 +354,7 @@ function simulateDrain(o: { days: number; items: number; run: (i: number) => Sim
 
 describe("finding 4 / final review N1: worst-case extractor launches per day (bound)", () => {
   // A broken environment: every launch fails the same way, whatever the item.
-  const broken: Record<string, ((i: number) => SimRun) | "cli-missing"> = {
-    "CLI missing": "cli-missing",
+  const broken: Record<string, (i: number) => SimRun> = {
     "CLI present but cannot be executed (spawn error)": () => ({ runtimeMs: 100, processError: true, exitCode: null, charged: false }),
     "CLI exits 0 without committing (fast)": () => ({ runtimeMs: 20_000 }),
     "CLI exits 0 without committing (slow, 3 min)": () => ({ runtimeMs: 180_000 }),
@@ -365,17 +364,16 @@ describe("finding 4 / final review N1: worst-case extractor launches per day (bo
     // "neutral" (no backoff) and charged every item
     "API overload, CLI retries 3 min then exits 1": () => ({ runtimeMs: 180_000, exitCode: 1, stderr: 'API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}' }),
   };
-  const table: string[] = [];
+  // A missing CLI launches nothing: runDrainBatch returns before any launch
+  // when findClaudeBin finds none. It is listed in the table, not simulated,
+  // and no test claims to check it (findClaudeBin cannot be kept from the
+  // install directories of the machine the tests run on).
+  const table: string[] = ["CLI missing: day 1 = 0, steady day = 0, parked in 7 days = 0 of 20 (no launch; not simulated)"];
   afterAll(() => {
     // eslint-disable-next-line no-console
     console.log(`[launch bound]\n${table.join("\n")}`);
   });
   it.each(Object.entries(broken))("%s", (name, sc) => {
-    if (sc === "cli-missing") {
-      // findClaudeBin → null: runDrainBatch returns before any launch.
-      table.push(`${name}: day 1 = 0, steady day = 0, parked in 7 days = 0 of 20`);
-      return;
-    }
     const r = simulateDrain({ days: 7, items: 20, run: sc });
     const steady = Math.max(...r.perDay.slice(1));
     table.push(`${name}: day 1 = ${r.perDay[0]}, steady day = ${steady}, parked in 7 days = ${r.parked.length} of 20`);

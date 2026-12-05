@@ -126,15 +126,15 @@ describe("SurrealDB integration", () => {
     const t1 = await store.upsertTurn({ session_id: "int-s1", role: "user", text: "first", embedding: null });
     const t2 = await store.upsertTurn({ session_id: "int-s1", role: "assistant", text: "second", embedding: null });
 
-    if (t1 && t2) {
-      await store.relate(t2, "responds_to", t1);
+    expect(t1, "the first turn was stored").toBeTruthy();
+    expect(t2, "the second turn was stored").toBeTruthy();
+    await store.relate(t2, "responds_to", t1);
 
-      // Verify edge exists (RELATE creates in→edge→out, query traversal)
-      const neighbors = await store.queryFirst<{ id: string }>(
-        `SELECT id FROM ${t2}->responds_to->? LIMIT 1`,
-      );
-      expect(neighbors.length).toBeGreaterThan(0);
-    }
+    // Verify edge exists (RELATE creates in→edge→out, query traversal)
+    const neighbors = await store.queryFirst<{ id: string }>(
+      `SELECT id FROM ${t2}->responds_to->? LIMIT 1`,
+    );
+    expect(neighbors.length).toBeGreaterThan(0);
   });
 
   // ── Core memory ──
@@ -199,9 +199,9 @@ describe("SurrealDB integration", () => {
     // "Vector test A" should score higher (closer to queryVec)
     const testA = results.find(r => r.text === "Vector test A");
     const testB = results.find(r => r.text === "Vector test B");
-    if (testA && testB) {
-      expect(testA.score).toBeGreaterThan(testB.score);
-    }
+    expect(testA, "turn A was found").toBeDefined();
+    expect(testB, "turn B was found").toBeDefined();
+    expect(testA!.score).toBeGreaterThan(testB!.score);
   }, 10_000);
 
   // ── graphExpand ──
@@ -211,15 +211,15 @@ describe("SurrealDB integration", () => {
     const t1 = await store.upsertTurn({ session_id: "graph-test", role: "user", text: "Graph seed", embedding: new Array(1024).fill(0.01) });
     const { id: conceptId } = await store.upsertConcept("graph-test-concept", new Array(1024).fill(0.02), "test");
 
-    if (t1 && conceptId) {
-      await store.relate(t1, "mentions", conceptId);
+    expect(t1, "the turn was stored").toBeTruthy();
+    expect(conceptId, "the concept was stored").toBeTruthy();
+    await store.relate(t1, "mentions", conceptId);
 
-      const neighbors = await store.graphExpand([t1], new Array(1024).fill(0.01));
+    const neighbors = await store.graphExpand([t1], new Array(1024).fill(0.01));
 
-      // Should find the concept via the mentions edge
-      const found = neighbors.find(n => n.text?.includes("graph-test-concept") || n.id === conceptId);
-      expect(found).toBeDefined();
-    }
+    // Should find the concept via the mentions edge
+    const found = neighbors.find(n => n.text?.includes("graph-test-concept") || n.id === conceptId);
+    expect(found).toBeDefined();
   }, 10_000);
 
   // ── bumpAccessCounts ──

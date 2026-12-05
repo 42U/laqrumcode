@@ -1909,15 +1909,6 @@ export class SurrealStore {
          AND <string>id NOT IN $skip
        ORDER BY started_at DESC LIMIT $lim`, { lim: limit, skip: [...skip] });
     }
-    /** The turns a conversation has stored; with a role, those of that role only. */
-    async countTurnsForSession(kcSessionId, role) {
-        if (!kcSessionId)
-            return 0;
-        const rows = await this.queryFirst(role
-            ? `SELECT count() AS count FROM turn WHERE session_id = $sid AND role = $role GROUP ALL`
-            : `SELECT count() AS count FROM turn WHERE session_id = $sid GROUP ALL`, role ? { sid: kcSessionId, role } : { sid: kcSessionId });
-        return rows[0]?.count ?? 0;
-    }
     /**
      * The turns a conversation has stored since its last extraction was queued
      * (with a role, those of that role only); all of them when none ever was.

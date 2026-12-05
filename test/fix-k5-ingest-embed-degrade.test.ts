@@ -73,7 +73,7 @@ function makeFakes(opts: { embedThrows: boolean }) {
       return [0.1, 0.2, 0.3];
     }),
   };
-  const state = { store, embeddings } as any;
+  const state = { store, embeddings, registerPendingTask: () => {} } as any;
   const session = {
     sessionId: "sess-1",
     surrealSessionId: "",
@@ -83,6 +83,7 @@ function makeFakes(opts: { embedThrows: boolean }) {
     lastAssistantTurnId: "",
     lastUserEmbedding: null,
     userTurnCount: 0,
+    trackTurnWrite: () => {},
   } as any;
   return { state, session, store, embeddings, upsertCalls };
 }

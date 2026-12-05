@@ -24,6 +24,13 @@ import { log } from "../engine/log.js";
 import { triggerDrainCheck } from "../daemon/auto-drain.js";
 import { DRAIN_MAX_DAILY_DEFAULT } from "../engine/work-queue.js";
 
+/** How long a session's end waits for its turn writes still under way
+ *  (SessionState.settleTurnWrites) before it counts what was stored. A turn
+ *  is stored within a second or two; an answer whose Stop hook timed out has
+ *  taken ten seconds already. The hook proxy gives up on the end after three
+ *  seconds, but the daemon finishes the end's work regardless. */
+export const TURN_WRITE_WAIT_MS = 10_000;
+
 export async function handleSessionEnd(
   state: GlobalPluginState,
   payload: Record<string, unknown>,
@@ -125,14 +132,24 @@ export async function handleSessionEnd(
   // counts it). Not all it has stored: a conversation that goes on under the
   // same id after an extraction would otherwise have the turns that
   // extraction read queued again, with no prompt of its own or one.
+  //
+  // Every count here, the one in memory included, sees a turn once it is
+  // stored. A prompt is stored after its hook has answered, and the answer of
+  // a turn can still be on its way once its Stop hook timed out, so the end
+  // first waits, bounded, for this session's turn writes under way; a prompt
+  // still being written after that counts as the prompt it will be.
+  await session.settleTurnWrites(TURN_WRITE_WAIT_MS);
+  const userWriting = session.turnWritesUnderWay("user");
+  const writing = session.turnWritesUnderWay();
   let userTurns = session.userTurnCount;
-  if (userTurns < 2) {
+  if (userTurns + userWriting < 2) {
     try {
       userTurns = Math.max(userTurns, Number(await store.countTurnsSinceLastExtraction(session.sessionId, "user")) || 0);
     } catch (e) {
       swallow.warn("sessionEnd:countTurns", e);
     }
   }
+  userTurns += userWriting;
   const wantsExtraction = userTurns >= 2;
   const covered = wantsExtraction && await store.hasPendingWorkFor(session.sessionId, "coalesced_extraction");
   // From two prompts on by its own count, the end queues the extraction only
@@ -142,9 +159,10 @@ export async function handleSessionEnd(
   // a session it has not heard from for two hours, and once that item has
   // been processed, an end with nothing said since would have the same turns
   // read again. A prompt, or the answer of a turn that ran on, stored since
-  // is queued as before; so is everything when the count fails.
+  // is queued as before; so is everything when the count fails, and when a
+  // turn of the session is still being written (the count cannot see it).
   let nothingSince = false;
-  if (wantsExtraction && !covered && session.userTurnCount >= 2) {
+  if (wantsExtraction && !covered && session.userTurnCount >= 2 && writing === 0) {
     try {
       nothingSince = Number(await store.countTurnsSinceLastExtraction(session.sessionId)) === 0;
     } catch (e) {

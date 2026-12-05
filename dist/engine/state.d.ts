@@ -28,6 +28,23 @@ export declare class SessionState {
      *  which a /clear or a resume in the same client leaves behind. */
     lastSeenMs: number;
     userTurnCount: number;
+    /** The turn writes of this session that are still under way (ingestTurn
+     *  registers each one), with the role of the turn. A prompt is stored after
+     *  the hook that brought it has answered, as UserPromptSubmit does not wait
+     *  for it, and the answer of a turn can still be on its way once its Stop
+     *  hook has timed out; until it is stored, no count of stored turns, nor
+     *  userTurnCount, includes it. The session's end waits for these before it
+     *  counts (settleTurnWrites). */
+    private readonly turnWrites;
+    /** Register a turn write of this session; it is dropped once it settles,
+     *  either way. The caller keeps its own rejection handling. */
+    trackTurnWrite(role: "user" | "assistant", write: Promise<unknown>): void;
+    /** How many of this session's turn writes are still under way; with a role,
+     *  those of that role only. */
+    turnWritesUnderWay(role?: "user" | "assistant"): number;
+    /** Wait until the turn writes under way when it is called have settled, or
+     *  timeoutMs has passed, whichever comes first. */
+    settleTurnWrites(timeoutMs: number): Promise<void>;
     /** Monotonic count of UserPromptSubmit events handled for this session.
      *  Unlike userTurnCount (bumped asynchronously after the turn row lands) this
      *  increments synchronously at the top of the hook, so context assembly can

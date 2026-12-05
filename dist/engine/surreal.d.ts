@@ -686,8 +686,6 @@ export declare class SurrealStore {
         kc_session_id: string | null;
         project_id?: unknown;
     }[]>;
-    /** The turns a conversation has stored; with a role, those of that role only. */
-    countTurnsForSession(kcSessionId: string, role?: "user" | "assistant"): Promise<number>;
     /**
      * The turns a conversation has stored since its last extraction was queued
      * (with a role, those of that role only); all of them when none ever was.

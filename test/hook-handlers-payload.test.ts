@@ -46,6 +46,7 @@ function makeState(session: SessionState): GlobalPluginState {
     embeddings,
     config: { thresholds: { midSessionCleanupThreshold: 25_000 } },
     workspaceDir: "/tmp",
+    registerPendingTask: () => {},
   } as unknown as GlobalPluginState;
 
   // Wire session lookup to return our prepared session

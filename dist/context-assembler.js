@@ -240,8 +240,21 @@ export async function assembleContextString(state, session, userPrompt, opts = {
 /**
  * Ingest a user or assistant message into the graph database.
  * Embeds the text and stores it as a turn record with relations.
+ *
+ * The write is registered with the session while it is under way, for its
+ * end to wait for before counting what was stored, and with the daemon's
+ * detached tasks, for a graceful shutdown to wait for before it closes the
+ * store. Until 0.9.4 neither did: a prompt still being stored (UserPromptSubmit
+ * does not wait for it) was not counted at an end that came first, and was
+ * lost at a shutdown.
  */
-export async function ingestTurn(state, session, role, text) {
+export function ingestTurn(state, session, role, text) {
+    const write = writeTurn(state, session, role, text);
+    session.trackTurnWrite(role, write);
+    state.registerPendingTask(write);
+    return write;
+}
+async function writeTurn(state, session, role, text) {
     const { store, embeddings } = state;
     // C3: clear the assistant-turn pointer up front. If this assistant turn is
     // empty / ignored-project / filler and early-returns below without creating a

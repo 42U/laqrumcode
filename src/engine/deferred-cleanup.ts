@@ -109,7 +109,10 @@ export async function runDeferredCleanup(
       // queued, of every role. Until 0.9.4 every turn it had ever stored: a
       // row the conversation left behind (it compacted or was resumed) after
       // that extraction had the turns it read queued again, with nothing new.
-      const turnCount = kcSid ? await store.countTurnsSinceLastExtraction(kcSid).catch(() => 0) : 0;
+      // A count that fails gives the claim back (the catch below), for a
+      // later session start to take the row again. Until 0.9.4 it counted as
+      // no turns, and the row was closed with nothing queued for it.
+      const turnCount = kcSid ? Number(await store.countTurnsSinceLastExtraction(kcSid)) || 0 : 0;
       // The project the session row records. SessionEnd stamps the session's
       // project on the extraction it queues; until 0.9.4 this path did not, so
       // everything extracted from an unfinished session row (which is every

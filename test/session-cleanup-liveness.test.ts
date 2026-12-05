@@ -54,7 +54,8 @@ vi.mock("../src/engine/maintenance.js", () => ({ runBootstrapMaintenance: vi.fn(
 import { SurrealStore } from "../src/engine/surreal.js";
 import { GlobalPluginState, SessionState, SESSION_RUNNING_GRACE_MS } from "../src/engine/state.js";
 import { runDeferredCleanup, reopenRowTakenByCleanup } from "../src/engine/deferred-cleanup.js";
-import { handleSessionEnd } from "../src/hook-handlers/session-end.js";
+import { handleSessionEnd, TURN_WRITE_WAIT_MS } from "../src/hook-handlers/session-end.js";
+import { ingestTurn } from "../src/context-assembler.js";
 import { triggerDrainCheck } from "../src/daemon/auto-drain.js";
 import { writeHandoffFileSync } from "../src/engine/handoff-file.js";
 import { swallow } from "../src/engine/errors.js";
@@ -220,6 +221,80 @@ const ORPHANS = "SELECT id, started_at, kc_session_id, project_id FROM session W
 const CLAIM = 'UPDATE session:r1 SET cleanup_completed = true, ended_at = time::now(), cleanup_claim_token = $myToken, cleanup_by = $by WHERE cleanup_completed != true OR cleanup_claim_token = $myToken OR ($by = "session_end" AND (cleanup_by = "deferred" OR cleanup_by IS NONE)) OR (cleanup_by IS NOT NONE AND cleanup_claim_token IS NOT NONE AND ended_at < time::now() - 15m) RETURN BEFORE';
 const REOPEN = 'LET $me = (SELECT kc_session_id, started_at FROM session:r1)[0]; LET $newer = (SELECT VALUE id FROM session WHERE kc_session_id = $me.kc_session_id AND started_at > $me.started_at LIMIT 1); UPDATE session:r1 SET cleanup_completed = false, ended_at = NONE, cleanup_claim_token = NONE, cleanup_by = NONE, reopen_count += 1 WHERE cleanup_by = "deferred" AND $me.kc_session_id IS NOT NONE AND array::len($newer) = 0 RETURN AFTER';
 const ROW_OF = "SELECT id, started_at, cleanup_completed, cleanup_by FROM session WHERE kc_session_id = $kc ORDER BY started_at DESC LIMIT 1";
+
+/** A write that settles when the test says so. */
+function heldWrite() {
+  let release!: () => void;
+  let fail!: (e: Error) => void;
+  const p = new Promise<void>((res, rej) => { release = res; fail = rej; });
+  return { p, release, fail };
+}
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+describe("a session's turn writes under way (SessionState, ingestTurn)", () => {
+  it("are counted, of a role or of all, until each settles, stored or failed", async () => {
+    const s = new SessionState("conv-w", "conv-w");
+    const a = heldWrite(), b = heldWrite(), c = heldWrite();
+    s.trackTurnWrite("user", a.p);
+    s.trackTurnWrite("assistant", b.p);
+    s.trackTurnWrite("user", c.p);
+    expect([s.turnWritesUnderWay(), s.turnWritesUnderWay("user"), s.turnWritesUnderWay("assistant")]).toEqual([3, 2, 1]);
+    a.release();
+    c.fail(new Error("refused"));
+    await tick();
+    expect([s.turnWritesUnderWay(), s.turnWritesUnderWay("user"), s.turnWritesUnderWay("assistant")]).toEqual([1, 0, 1]);
+    b.release();
+    await s.settleTurnWrites(1_000);
+    expect(s.turnWritesUnderWay()).toBe(0);
+  });
+
+  it("the wait ends once they have settled, or at its bound with one still under way", async () => {
+    const s = new SessionState("conv-w", "conv-w");
+    const t0 = Date.now();
+    await s.settleTurnWrites(5_000);
+    expect(Date.now() - t0, "none under way: no wait").toBeLessThan(1_000);
+    const quick = heldWrite();
+    s.trackTurnWrite("user", quick.p);
+    setTimeout(() => quick.release(), 20);
+    const t1 = Date.now();
+    await s.settleTurnWrites(5_000);
+    expect(Date.now() - t1).toBeLessThan(2_000);
+    expect(s.turnWritesUnderWay()).toBe(0);
+    const stuck = heldWrite();
+    s.trackTurnWrite("assistant", stuck.p);
+    const t2 = Date.now();
+    await s.settleTurnWrites(50);
+    expect(Date.now() - t2).toBeGreaterThanOrEqual(40);
+    expect(s.turnWritesUnderWay("assistant")).toBe(1);
+    stuck.release();
+  });
+
+  it("ingestTurn registers its write with the session, for its end, and with the daemon, for a shutdown, until it is stored; a turn with nothing to store is never under way", async () => {
+    const write = heldWrite();
+    const upsertTurn = vi.fn(async () => { await write.p; return "turn:1"; });
+    const st = { isAvailable: () => true, upsertTurn, relate: vi.fn(async () => true) } as unknown as SurrealStore;
+    const daemonState = new GlobalPluginState({ thresholds: { midSessionCleanupThreshold: 25_000 } } as never, st, { isAvailable: () => false } as never);
+    const session = daemonState.getOrCreateSession("conv-w", "conv-w");
+    const stored = ingestTurn(daemonState, session, "user", "a prompt that is still being stored");
+    await tick();
+    expect([session.turnWritesUnderWay("user"), daemonState.pendingTaskCount, session.userTurnCount]).toEqual([1, 1, 0]);
+    // A graceful shutdown waits for it before it closes the store.
+    let drained = false;
+    const drain = daemonState.awaitPendingTasks(5_000).then(() => { drained = true; });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(drained).toBe(false);
+    write.release();
+    await stored;
+    await drain;
+    expect([session.turnWritesUnderWay(), daemonState.pendingTaskCount, session.userTurnCount, drained]).toEqual([0, 0, 1, true]);
+    // Filler returns before anything is written.
+    const filler = ingestTurn(daemonState, session, "user", "ok");
+    await tick();
+    expect([session.turnWritesUnderWay(), daemonState.pendingTaskCount]).toEqual([0, 0]);
+    await filler;
+    expect(upsertTurn).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("getOrphanedSessions: the rows a session start may take", () => {
   it("asks which rows were used lately, which of them is the newest of its conversation, and lists the rest", async () => {
@@ -615,6 +690,20 @@ describe("the cleanup of a session start (runDeferredCleanup)", () => {
     } finally { warn.stop(); }
   });
 
+  it("a count that fails gives the claim back, by the cleanup's name, queues nothing and is a warning: a later session start takes the row again", async () => {
+    const warn = queueWarnings("deferredCleanup:session");
+    try {
+      const s = standIn({ turns: new Error(FAILURE), pairQueued: false });
+      expect(await runDeferredCleanup(s.st, [])).toBe(0);
+      expect(s.calls.claim).toEqual([["session:abc", "deferred"]]);
+      expect(s.calls.counted).toEqual([["conv-1"]]);
+      expect(s.created).toEqual([]);
+      expect(s.calls.release).toEqual([["session:abc", "deferred"]]);
+      expect(s.calls.clear).toEqual([]);
+      expect(warn.count()).toBe(1);
+    } finally { warn.stop(); }
+  });
+
   it("some written, or some refused as waiting: the claim is kept, and only the real failures are warnings", async () => {
     const warn = queueWarnings("deferred:queue");
     try {
@@ -752,6 +841,55 @@ describe("a session's own end (handleSessionEnd)", () => {
     } finally { warn.stop(); }
   });
 
+  it("waits for its session's turn writes still under way before it counts: a prompt still being stored when the end comes is counted once it is", async () => {
+    // Two prompts counted, everything before read by an extraction; the third
+    // prompt is stored while the end waits, and its extraction is queued.
+    const opts: { turns?: number | Error } = { turns: 0 };
+    const s = standIn(opts);
+    const { state, session } = endingSession(s.st, 2);
+    const write = heldWrite();
+    session.trackTurnWrite("user", write.p.then(() => { opts.turns = 1; session.userTurnCount = 3; }));
+    setTimeout(() => write.release(), 30);
+    await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(s.calls.counted).toEqual([["conv-1"]]);
+    expect(s.created.find((c) => c.work_type === "coalesced_extraction")?.payload).toEqual({ turn_count: 3, include_handoff: true, include_reflection: true });
+    expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
+  });
+
+  it("a turn still being written once that wait is over counts as what it will be: a prompt as a prompt, and nothing is taken for having nothing stored since", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const endAfterTheWait = async (s: ReturnType<typeof standIn>, counted: number, writes: Array<"user" | "assistant">) => {
+        const { state, session } = endingSession(s.st, counted);
+        for (const role of writes) session.trackTurnWrite(role, new Promise<void>(() => { /* never settles */ }));
+        const ended = handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+        await vi.advanceTimersByTimeAsync(TURN_WRITE_WAIT_MS);
+        await ended;
+      };
+      const payload = (s: ReturnType<typeof standIn>) => s.created.find((c) => c.work_type === "coalesced_extraction")?.payload;
+      // Two prompts counted, nothing stored since the last extraction, a third still being stored: queued with three, nothing asked.
+      const third = standIn({ turns: 0 });
+      await endAfterTheWait(third, 2, ["user"]);
+      expect(third.calls.counted).toEqual([]);
+      expect(payload(third)).toEqual({ turn_count: 3, include_handoff: true, include_reflection: true });
+      // The answer of the last turn still being written: queued by the prompts counted, nothing asked.
+      const answer = standIn({ turns: 0 });
+      await endAfterTheWait(answer, 3, ["assistant"]);
+      expect(answer.calls.counted).toEqual([]);
+      expect(payload(answer)).toEqual({ turn_count: 3, include_handoff: true, include_reflection: true });
+      // One prompt counted and one still being stored: two, without asking what was stored.
+      const second = standIn({ prompts: 0 });
+      await endAfterTheWait(second, 1, ["user"]);
+      expect(second.calls.counted).toEqual([]);
+      expect(payload(second)).toEqual({ turn_count: 2, include_handoff: true, include_reflection: false });
+      // None counted (the daemon made the session again), one stored since the last extraction and one still being stored: two.
+      const again = standIn({ prompts: 1 });
+      await endAfterTheWait(again, 0, ["user"]);
+      expect(again.calls.counted).toEqual([["conv-1", "user"]]);
+      expect(payload(again)).toEqual({ turn_count: 2, include_handoff: true, include_reflection: false });
+    } finally { vi.useRealTimers(); }
+  });
+
   it("a count that fails is a warning, and the end goes on by its own count", async () => {
     const warn = queueWarnings("sessionEnd:countTurns");
     try {
@@ -831,7 +969,7 @@ describe("the hooks of a running session", () => {
     const session = new SessionState("conv-p", "conv-p");
     Object.assign(session, { surrealSessionId: "session:p1", projectId: "project:p1", agentId: "agent:a1" });
     const { store, calls } = recordingStore({ getPreviousSessionTurns: async () => [], upsertTurn: async () => "turn:1", relate: async () => true });
-    const state = { store, embeddings: { isAvailable: () => false }, getSession: () => session, getOrCreateSession: () => session } as unknown as GlobalPluginState;
+    const state = { store, embeddings: { isAvailable: () => false }, getSession: () => session, getOrCreateSession: () => session, registerPendingTask: () => {} } as unknown as GlobalPluginState;
     // `* ` is the bypass sigil: the turn is stored, retrieval is skipped.
     await handleUserPromptSubmit(state, { session_id: "conv-p", cwd: cache, prompt: "* a prompt of a session that is running" });
     await wait(20);
@@ -876,6 +1014,14 @@ const config = (db: string): MemoryConfig => ({
 }) as unknown as MemoryConfig;
 
 let store: SurrealStore | undefined;
+/** Every turn a conversation has stored, of a role or of all, whatever was queued. */
+async function storedTurns(conv: string, role?: "user" | "assistant"): Promise<number> {
+  const rows = await store!.queryFirst<{ count: number }>(
+    `SELECT count() AS count FROM turn WHERE session_id = $sid${role ? " AND role = $role" : ""} GROUP ALL`,
+    role ? { sid: conv, role } : { sid: conv },
+  );
+  return rows[0]?.count ?? 0;
+}
 let state: GlobalPluginState | undefined;
 
 beforeAll(async () => {
@@ -1046,7 +1192,7 @@ describe("against a database: a running session and another session's start", ()
     running(conv, mine);
     await end(conv);
     expect(await extractions(conv)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
-    expect(await store!.countTurnsForSession(conv)).toBe(5);
+    expect(await storedTurns(conv)).toBe(5);
     expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
     expect(await rowState(mine)).toEqual({ ...closedBy("session_end"), reopened: 1 });
@@ -1393,7 +1539,7 @@ describe("against a database: the end of a session the daemon made again", () =>
     const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
     const { handleStop } = await import("../src/hook-handlers/stop.js");
     await handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: `* prompt ${stored} of the conversation`, hook_event_name: "UserPromptSubmit" });
-    await until(`${stored} prompts stored`, async () => (await store!.countTurnsForSession(conv, "user")) === stored);
+    await until(`${stored} prompts stored`, async () => (await storedTurns(conv, "user")) === stored);
     await until(`${counted} prompts counted in memory`, () => st.getSession(conv)?.userTurnCount === counted);
     await handleStop(st, { session_id: conv, cwd: cache, hook_event_name: "Stop" });
   }
@@ -1465,6 +1611,35 @@ describe("against a database: the end of a session the daemon made again", () =>
       await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
       const waiting = (await extractions(conv)).filter((e) => e.status === "pending").map((e) => e.turns);
       expect(waiting, `${read}, ${n} prompt(s)`).toEqual(n >= 2 ? [n] : []);
+    }
+  });
+
+  itDb("an end that comes while its session's last prompt is still being stored waits for it, and counts it: after an extraction that read all before it, and below two alike", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const own = store!.upsertTurn.bind(store!);
+    // A slow embedding or a busy database: the prompt takes 800 ms to be
+    // stored, and its hook does not wait for it.
+    (store as unknown as { upsertTurn: typeof own }).upsertTurn = async (t) => {
+      if (t.text.includes("slow")) await new Promise((r) => setTimeout(r, 800));
+      return own(t);
+    };
+    try {
+      for (const before of [2, 1]) {
+        const conv = `live-${uniq()}`;
+        const st = daemon();
+        await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+        for (let i = 1; i <= before; i++) await prompt(st, conv, i, i);
+        // With two before it, an extraction queued early by another session's cleanup has read them.
+        if (before === 2) await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: { turn_count: 2 }, priority: 1, status: "completed" }`, { c: conv });
+        await handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: `* slow prompt ${before + 1} of the conversation`, hook_event_name: "UserPromptSubmit" });
+        expect(await storedTurns(conv, "user"), "still being stored when the end comes").toBe(before);
+        await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+        expect(await storedTurns(conv, "user")).toBe(before + 1);
+        expect((await extractions(conv)).filter((e) => e.status === "pending").map((e) => e.turns), `${before} before it`).toEqual([before + 1]);
+      }
+    } finally {
+      delete (store as unknown as { upsertTurn?: unknown }).upsertTurn;
     }
   });
 

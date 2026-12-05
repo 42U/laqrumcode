@@ -28,6 +28,51 @@ export class SessionState {
      *  which a /clear or a resume in the same client leaves behind. */
     lastSeenMs = Date.now();
     userTurnCount = 0;
+    /** The turn writes of this session that are still under way (ingestTurn
+     *  registers each one), with the role of the turn. A prompt is stored after
+     *  the hook that brought it has answered, as UserPromptSubmit does not wait
+     *  for it, and the answer of a turn can still be on its way once its Stop
+     *  hook has timed out; until it is stored, no count of stored turns, nor
+     *  userTurnCount, includes it. The session's end waits for these before it
+     *  counts (settleTurnWrites). */
+    turnWrites = new Map();
+    /** Register a turn write of this session; it is dropped once it settles,
+     *  either way. The caller keeps its own rejection handling. */
+    trackTurnWrite(role, write) {
+        this.turnWrites.set(write, role);
+        const done = () => { this.turnWrites.delete(write); };
+        write.then(done, done);
+    }
+    /** How many of this session's turn writes are still under way; with a role,
+     *  those of that role only. */
+    turnWritesUnderWay(role) {
+        if (!role)
+            return this.turnWrites.size;
+        let n = 0;
+        for (const r of this.turnWrites.values())
+            if (r === role)
+                n++;
+        return n;
+    }
+    /** Wait until the turn writes under way when it is called have settled, or
+     *  timeoutMs has passed, whichever comes first. */
+    async settleTurnWrites(timeoutMs) {
+        const writes = [...this.turnWrites.keys()];
+        if (writes.length === 0)
+            return;
+        let timer;
+        const timeout = new Promise((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+            timer.unref?.();
+        });
+        try {
+            await Promise.race([Promise.allSettled(writes), timeout]);
+        }
+        finally {
+            if (timer)
+                clearTimeout(timer);
+        }
+    }
     /** Monotonic count of UserPromptSubmit events handled for this session.
      *  Unlike userTurnCount (bumped asynchronously after the turn row lands) this
      *  increments synchronously at the top of the hook, so context assembly can

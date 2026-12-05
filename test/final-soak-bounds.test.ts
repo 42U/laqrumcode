@@ -95,7 +95,7 @@ function fakeStore(opts: {
 const noEmbeddings = { isAvailable: () => false, embed: vi.fn(async () => { throw new Error("no embedder"); }) } as never;
 
 function session(fields: Partial<SessionState> = {}): SessionState {
-  return { sessionId: "sess-1", projectId: "", surrealSessionId: "", ...fields } as unknown as SessionState;
+  return { sessionId: "sess-1", projectId: "", surrealSessionId: "", trackTurnWrite: () => {}, ...fields } as unknown as SessionState;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -745,7 +745,7 @@ describe("C3 — lazy project resolution", () => {
     };
     const state = {
       store, embeddings: { isAvailable: () => false },
-      getSession: () => sess, getOrCreateSession: () => sess,
+      getSession: () => sess, getOrCreateSession: () => sess, registerPendingTask: () => {},
     } as unknown as GlobalPluginState;
     // `* ` is the bypass sigil: ingestion still runs, retrieval is skipped.
     await handleUserPromptSubmit(state, { session_id: "kc-ups", cwd, prompt: "* please remember this prompt" });
@@ -760,7 +760,7 @@ describe("C3 — lazy project resolution", () => {
 describe("C4 — turn stamping, full-text predicate, schema", () => {
   it("ingestTurn stamps project_id when known and omits the key when not", async () => {
     const upsertTurn = vi.fn(async () => "");
-    const state = { store: { isAvailable: () => true, upsertTurn }, embeddings: { isAvailable: () => false } } as unknown as GlobalPluginState;
+    const state = { store: { isAvailable: () => true, upsertTurn }, embeddings: { isAvailable: () => false }, registerPendingTask: () => {} } as unknown as GlobalPluginState;
     await ingestTurn(state, session({ projectId: "project:a" }), "user", "a turn with enough text");
     await ingestTurn(state, session(), "user", "another turn with enough text");
     const [withP, withoutP] = upsertTurn.mock.calls.map((c) => (c as unknown as [Record<string, unknown>])[0]);

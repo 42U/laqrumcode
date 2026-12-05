@@ -14,4 +14,10 @@
  */
 import type { GlobalPluginState } from "../engine/state.js";
 import type { HookResponse } from "../http-api.js";
+/** How long a session's end waits for its turn writes still under way
+ *  (SessionState.settleTurnWrites) before it counts what was stored. A turn
+ *  is stored within a second or two; an answer whose Stop hook timed out has
+ *  taken ten seconds already. The hook proxy gives up on the end after three
+ *  seconds, but the daemon finishes the end's work regardless. */
+export declare const TURN_WRITE_WAIT_MS = 10000;
 export declare function handleSessionEnd(state: GlobalPluginState, payload: Record<string, unknown>): Promise<HookResponse>;

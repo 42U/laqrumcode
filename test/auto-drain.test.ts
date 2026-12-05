@@ -71,7 +71,7 @@ describe("auto-drain: findClaudeBin", () => {
       // Either result is acceptable — we're just verifying the fn doesn't
       // throw and returns null-or-string.
       const result = findClaudeBin();
-      if (result !== null) expect(result.length).toBeGreaterThan(0);
+      expect(result === null || (typeof result === "string" && result.length > 0), "null, or a path").toBe(true);
     } finally {
       if (original !== undefined) process.env.LAQRUMCODE_CLAUDE_BIN = original;
     }
