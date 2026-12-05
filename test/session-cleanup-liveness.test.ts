@@ -444,6 +444,30 @@ describe("hasPendingWorkFor: is an item of this kind waiting for this conversati
   });
 });
 
+describe("countTurnsSinceLastExtraction: what a conversation has stored since its last extraction was queued", () => {
+  const SINCE = 'LET $since = time::max((SELECT VALUE created_at FROM pending_work WITH INDEX pw_session_idx WHERE session_id = $sid AND work_type = "coalesced_extraction"));';
+  const USER = `${SINCE} SELECT count() AS count FROM turn WHERE session_id = $sid AND role = $role AND ($since IS NONE OR timestamp > $since) GROUP ALL`;
+  const ALL = `${SINCE} SELECT count() AS count FROM turn WHERE session_id = $sid AND ($since IS NONE OR timestamp > $since) GROUP ALL`;
+
+  it("bounds the count by the newest extraction item of the conversation, whatever its status, by the conversation's index; the conversation and the role are bound values", async () => {
+    const hostile = "x' OR true; DELETE pending_work; --";
+    const user = offlineStore(() => [{ count: 4 }]);
+    expect(await user.store.countTurnsSinceLastExtraction(hostile, "user")).toBe(4);
+    expect(user.sent()).toEqual([[USER, { sid: hostile, role: "user" }]]);
+    const all = offlineStore(() => [{ count: 7 }]);
+    expect(await all.store.countTurnsSinceLastExtraction("conv-1")).toBe(7);
+    expect(all.sent()).toEqual([[ALL, { sid: "conv-1" }]]);
+  });
+
+  it("no conversation id: 0, and nothing asked; no answer: 0; a failed read is the caller's", async () => {
+    const none = offlineStore(() => [{ count: 3 }]);
+    expect(await none.store.countTurnsSinceLastExtraction("", "user")).toBe(0);
+    expect(none.queryFirst).not.toHaveBeenCalled();
+    for (const rows of [[], [{}]]) expect(await offlineStore(() => rows).store.countTurnsSinceLastExtraction("conv-1")).toBe(0);
+    await expect(offlineStore(() => { throw new Error("no answer"); }).store.countTurnsSinceLastExtraction("conv-1")).rejects.toThrow("no answer");
+  });
+});
+
 // ═════════════════════════════════════════════════════════════════════════
 // The cleanup and the hooks, on a stand-in store
 // ═════════════════════════════════════════════════════════════════════════
@@ -454,11 +478,12 @@ const FAILURE = "The query was not executed due to a failed transaction";
 /** The store as runDeferredCleanup and handleSessionEnd use it, recording what they do. */
 function standIn(opts: {
   orphans?: Array<Record<string, unknown>> | Error;
-  turns?: number;
+  /** The turns of every role the conversation has stored since its last extraction was queued; an Error is thrown. */
+  turns?: number | Error;
   waiting?: boolean;
   pairQueued?: boolean;
   write?: (data: Record<string, unknown>) => void;
-  /** The prompts the conversation has stored; an Error is thrown. */
+  /** The prompts the conversation has stored since its last extraction was queued; an Error is thrown. */
   prompts?: number | Error;
 } = {}) {
   const created: Array<Record<string, unknown>> = [];
@@ -474,9 +499,12 @@ function standIn(opts: {
       return opts.orphans ?? [{ id: "session:abc", started_at: "2026-12-01T00:00:00Z", kc_session_id: "conv-1" }];
     }),
     claimSessionForCleanup: vi.fn(async (...a: unknown[]) => { calls.claim.push(a); return true; }),
-    countTurnsForSession: vi.fn(async (...a: unknown[]) => {
+    countTurnsSinceLastExtraction: vi.fn(async (...a: unknown[]) => {
       calls.counted.push(a);
-      if (a[1] !== "user") return opts.turns ?? 5;
+      if (a[1] !== "user") {
+        if (opts.turns instanceof Error) throw opts.turns;
+        return opts.turns ?? 5;
+      }
       if (opts.prompts instanceof Error) throw opts.prompts;
       return opts.prompts ?? 1;
     }),
@@ -538,6 +566,9 @@ describe("the cleanup of a session start (runDeferredCleanup)", () => {
     expect(await runDeferredCleanup(s.st, [])).toBe(1);
     expect(s.kinds()).toEqual(["coalesced_extraction"]);
     expect(s.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
+    // The turns of every role its conversation stored since its last extraction was queued.
+    expect(s.calls.counted).toEqual([["conv-1"]]);
+    expect(s.created[0].payload).toMatchObject({ turn_count: 5, include_reflection: true });
     // Two turns are enough, and a reflection is asked for from three.
     const two = standIn({ turns: 2 });
     expect(await runDeferredCleanup(two.st, [])).toBe(1);
@@ -629,6 +660,8 @@ describe("a session's own end (handleSessionEnd)", () => {
     await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
     expect(s.calls.claim).toEqual([["session:abc", "session_end"]]);
     expect(s.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
+    // Its own count is three: it asks only whether anything was stored since the last extraction was queued.
+    expect(s.calls.counted).toEqual([["conv-1"]]);
     expect(s.kinds()).toEqual(["coalesced_extraction"]);
     expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
   });
@@ -638,6 +671,7 @@ describe("a session's own end (handleSessionEnd)", () => {
     const { state, removeSession } = endingSession(s.st);
     await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
     expect(s.created).toEqual([]);
+    expect(s.calls.counted).toEqual([]);
     expect(s.calls.release).toEqual([]);
     expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(writeHandoffFileSync).mock.calls[0][0]).toMatchObject({ sessionId: "conv-1", userTurnCount: 3 });
@@ -646,7 +680,7 @@ describe("a session's own end (handleSessionEnd)", () => {
     expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
   });
 
-  it("a session of fewer than two prompts by the daemon's count, and fewer than two stored, queues no extraction and does not ask; one of two does, without counting", async () => {
+  it("a session of fewer than two prompts by the daemon's count, and fewer than two stored since its conversation's last extraction was queued, queues no extraction and does not ask; one of two does, counting only what was stored since that extraction", async () => {
     const s = standIn({ waiting: true, prompts: 1 });
     const { state } = endingSession(s.st, 1);
     await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
@@ -656,13 +690,13 @@ describe("a session's own end (handleSessionEnd)", () => {
     expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
     const two = standIn({ prompts: 0 });
     await handleSessionEnd(endingSession(two.st, 2).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
-    expect(two.calls.counted).toEqual([]);
+    expect(two.calls.counted).toEqual([["conv-1"]]);
     expect(two.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
     expect(two.created.find((c) => c.work_type === "coalesced_extraction")?.payload).toEqual({ turn_count: 2, include_handoff: true, include_reflection: false });
   });
 
-  it("below two by the daemon's count (it made the session again), the prompts its conversation stored count: the extraction is queued with that count", async () => {
-    // One prompt since a daemon restart, five before it.
+  it("below two by the daemon's count (it made the session again), the prompts its conversation stored since its last extraction was queued count: the extraction is queued with that count", async () => {
+    // One prompt since a daemon restart, five before it, none extracted.
     const five = standIn({ prompts: 5 });
     await handleSessionEnd(endingSession(five.st, 1).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
     expect(five.calls.counted).toEqual([["conv-1", "user"]]);
@@ -675,12 +709,47 @@ describe("a session's own end (handleSessionEnd)", () => {
     // None since the restart, two before it: an extraction, without a reflection.
     const two = standIn({ prompts: 2 });
     await handleSessionEnd(endingSession(two.st, 0).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(two.calls.counted).toEqual([["conv-1", "user"]]);
     expect(two.created.find((c) => c.work_type === "coalesced_extraction")?.payload).toEqual({ turn_count: 2, include_handoff: true, include_reflection: false });
+    // None since the restart, and none since the last extraction was queued
+    // (the conversation went on under its id after its end): nothing.
+    const none = standIn({ prompts: 0 });
+    await handleSessionEnd(endingSession(none.st, 0).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(none.calls.counted).toEqual([["conv-1", "user"]]);
+    expect(none.calls.waitingFor).toEqual([]);
+    expect(none.created).toEqual([]);
     // One waiting covers it, as for any end.
     const waiting = standIn({ prompts: 5, waiting: true });
     await handleSessionEnd(endingSession(waiting.st, 1).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
     expect(waiting.created).toEqual([]);
     expect(waiting.calls.release).toEqual([]);
+  });
+
+  it("from two prompts on by its own count, with nothing stored since its conversation's last extraction was queued, it queues none and does the rest of its work; anything stored since, or a count that fails, and it queues one", async () => {
+    const s = standIn({ turns: 0 });
+    const { state, removeSession } = endingSession(s.st, 3);
+    await handleSessionEnd(state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(s.calls.waitingFor).toEqual([["conv-1", "coalesced_extraction"]]);
+    expect(s.calls.counted).toEqual([["conv-1"]]);
+    expect(s.created).toEqual([]);
+    expect(s.calls.release).toEqual([]);
+    expect(s.calls.clear).toEqual([["session:abc", "session_end"]]);
+    expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+    expect(removeSession).toHaveBeenCalledWith("conv-1");
+    // One turn stored since (the answer of a turn that ran on): queued, by the end's own count.
+    const one = standIn({ turns: 1 });
+    await handleSessionEnd(endingSession(one.st, 3).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+    expect(one.created.find((c) => c.work_type === "coalesced_extraction")?.payload).toEqual({ turn_count: 3, include_handoff: true, include_reflection: true });
+    // The count fails: a warning, and the extraction is queued.
+    const warn = queueWarnings("sessionEnd:countSince");
+    try {
+      const failing = standIn({ turns: new Error(FAILURE) });
+      await handleSessionEnd(endingSession(failing.st, 2).state, { session_id: "conv-1", hook_event_name: "SessionEnd" });
+      expect(warn.count()).toBe(1);
+      expect(failing.created.find((c) => c.work_type === "coalesced_extraction")?.payload).toEqual({ turn_count: 2, include_handoff: true, include_reflection: false });
+      expect(failing.calls.clear).toEqual([["session:abc", "session_end"]]);
+    } finally { warn.stop(); }
   });
 
   it("a count that fails is a warning, and the end goes on by its own count", async () => {
@@ -998,6 +1067,27 @@ describe("against a database: a running session and another session's start", ()
     expect((await extractions(conv)).map((e) => [e.status, e.turns])).toEqual([["processing", 3], ["pending", 4]]);
   });
 
+  itDb("the same, when the early item has been processed and nothing was stored since: it read all there is, so the end queues none and does the rest of its work; with the answer of a turn that ran on stored since, the end queues one", async () => {
+    for (const since of [0, 1]) {
+      vi.mocked(writeHandoffFileSync).mockClear();
+      vi.mocked(triggerDrainCheck).mockClear();
+      const conv = `live-${uniq()}`;
+      const mine = await row(conv, "5h", "3h");
+      await turns(conv, 3);
+      await runDeferredCleanup(store!, []);
+      await store!.queryExec(`UPDATE pending_work SET status = 'completed' WHERE session_id = $c AND work_type = 'coalesced_extraction'`, { c: conv });
+      if (since) await turns(conv, 1, 3);
+      expect(await store!.countTurnsSinceLastExtraction(conv)).toBe(since);
+      await reopenRowTakenByCleanup(store!, mine, "stop");
+      running(conv, mine, 3);
+      await end(conv);
+      expect((await extractions(conv)).map((e) => [e.status, e.turns]), `${since} stored since`).toEqual(since ? [["completed", 3], ["pending", 3]] : [["completed", 3]]);
+      expect(vi.mocked(writeHandoffFileSync)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(triggerDrainCheck)).toHaveBeenCalledTimes(1);
+      expect(await rowState(mine)).toEqual({ ...closedBy("session_end"), reopened: 1 });
+    }
+  });
+
   itDb("a session that ends on a row the cleanup closed takes the claim over, and nothing the cleanup does afterwards undoes it", async () => {
     const conv = `live-${uniq()}`;
     const mine = await row(conv, "5h", "3h");
@@ -1079,19 +1169,22 @@ describe("against a database: a conversation with an extraction waiting", () => 
     }
   });
 
-  itDb("with only an item at its retry bound, the end queues a new extraction beside it, and keeps its claim", async () => {
-    const conv = `live-${uniq()}`;
-    const mine = await row(conv, "5h", "3h");
-    await turns(conv, 5);
-    // Written again since it was queued (its attempts), as any item the queue has claimed.
-    await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: {}, priority: 1 }`, { c: conv });
-    await store!.queryExec(`UPDATE pending_work SET attempts = $a WHERE session_id = $c`, { a: MAX_WORK_ATTEMPTS, c: conv });
-    running(conv, mine);
-    await end(conv);
-    const pending = (await extractions(conv)).filter((e) => e.status === "pending");
-    expect(pending.length).toBe(2);
-    expect(pending.filter((e) => e.row === mine)).toEqual([{ status: "pending", row: mine, turns: 3 }]);
-    expect(await rowState(mine)).toEqual(closedBy("session_end"));
+  itDb("with only an item at its retry bound, the end queues a new extraction beside it for what was stored since that item was queued, and keeps its claim; with nothing stored since, it queues none, and the item keeps the turns before it", async () => {
+    for (const since of [2, 0]) {
+      const conv = `live-${uniq()}`;
+      const mine = await row(conv, "5h", "3h");
+      await turns(conv, 5);
+      // Written again since it was queued (its attempts), as any item the queue has claimed.
+      await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: {}, priority: 1 }`, { c: conv });
+      await store!.queryExec(`UPDATE pending_work SET attempts = $a WHERE session_id = $c`, { a: MAX_WORK_ATTEMPTS, c: conv });
+      if (since) await turns(conv, since, 5);
+      running(conv, mine);
+      await end(conv);
+      const pending = (await extractions(conv)).filter((e) => e.status === "pending");
+      expect(pending.length, `${since} stored since`).toBe(since ? 2 : 1);
+      expect(pending.filter((e) => e.row === mine)).toEqual(since ? [{ status: "pending", row: mine, turns: 3 }] : []);
+      expect(await rowState(mine)).toEqual(closedBy("session_end"));
+    }
   });
 
   itDb("the 25 rows a long conversation left behind are closed in two session starts, with no second item and no warning", async () => {
@@ -1099,11 +1192,14 @@ describe("against a database: a conversation with an extraction waiting", () => 
     const left: string[] = [];
     for (let i = 0; i < 25; i++) left.push(await row(conv, `${10 + i}h`, `${9 + i}h`));
     const current = await row(conv, "1h", "1m");
-    await turns(conv, 4);
     // An extraction waits for the conversation, and has been written since it
     // was queued: the queue's unique index would no longer refuse a second one.
     await store!.queryExec(`CREATE pending_work CONTENT $data`, { data: { work_type: "coalesced_extraction", session_id: conv, surreal_session_id: left[24], payload: { turn_count: 4 }, priority: 1 } });
     await store!.queryExec(`UPDATE pending_work SET priority = 1 WHERE session_id = $c`, { c: conv });
+    // The conversation went on after it was queued, so the cleanup counts
+    // turns to extract and asks whether an extraction is waiting.
+    await turns(conv, 4);
+    expect(await store!.countTurnsSinceLastExtraction(conv)).toBe(4);
     const key = await store!.queryFirst<{ dedup_key: string }>(`SELECT dedup_key FROM pending_work WHERE session_id = $c`, { c: conv });
     expect(key[0].dedup_key).toBe(`${conv}|coalesced_extraction|pending`);
     // The two items every start queues when none waits are waiting too.
@@ -1123,6 +1219,65 @@ describe("against a database: a conversation with an extraction waiting", () => 
     expect(await rowState(current)).toEqual(OPEN);
     expect((await extractions(conv)).length).toBe(1);
     expect((await store!.queryFirst(`SELECT id FROM pending_work`)).length).toBe(3);
+  });
+});
+
+describe("against a database: the turns a conversation stored since its last extraction was queued", () => {
+  const item = (conv: string, data: Record<string, unknown> = {}) =>
+    store!.queryExec(`CREATE pending_work CONTENT $data`, { data: { work_type: "coalesced_extraction", session_id: conv, payload: {}, priority: 1, ...data } });
+
+  itDb("every turn while none was queued, of a role or of all; after an item, only those stored since, whatever the item's status, archived or not", async () => {
+    const conv = `live-${uniq()}`;
+    await turns(conv, 4);
+    expect(await store!.countTurnsSinceLastExtraction(conv, "user")).toBe(2);
+    expect(await store!.countTurnsSinceLastExtraction(conv)).toBe(4);
+    // An item of another kind, or of another conversation, does not count.
+    await store!.queryExec(`CREATE pending_work CONTENT { work_type: "causal_graduate", session_id: $c, priority: 7 }`, { c: conv });
+    await item(`${conv}-other`);
+    expect(await store!.countTurnsSinceLastExtraction(conv)).toBe(4);
+    let from = 4;
+    for (const data of [
+      { status: "pending" }, { status: "processing" }, { status: "completed" }, { status: "failed" }, { status: "parked" },
+      { status: "committing", active: false, archived_status: "completed" }, // a completed sibling's copy
+      { status: "pending", active: false, archived_status: "parked" },       // parked beside a parked sibling
+      { status: "completed", active: false, archive_reason: "stale_7d_purge" },
+      { status: "pending", active: false, archive_reason: "stale_7d_purge" },  // archived by the seven-day purge unread: its verdict stands
+    ]) {
+      await item(conv, data);
+      expect(await store!.countTurnsSinceLastExtraction(conv), JSON.stringify(data)).toBe(0);
+      await turns(conv, 3, from);
+      expect(await store!.countTurnsSinceLastExtraction(conv), JSON.stringify(data)).toBe(3);
+      expect(await store!.countTurnsSinceLastExtraction(conv, "user"), JSON.stringify(data)).toBe(from % 2 ? 1 : 2);
+      from += 3;
+    }
+  });
+
+  itDb("a turn stored at the instant an item was queued counts as read by it", async () => {
+    const conv = `live-${uniq()}`;
+    await store!.queryExec(`LET $t = time::now();
+      CREATE turn CONTENT { session_id: $c, role: "user", text: "a prompt stored as the item is queued", timestamp: $t };
+      CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: {}, priority: 1, created_at: $t };`, { c: conv });
+    expect(await store!.countTurnsSinceLastExtraction(conv, "user")).toBe(0);
+  });
+
+  itDb("the cleanup: a row of a conversation whose extraction was processed, with nothing stored since, is closed with nothing queued; with a prompt and its answer since, one is queued for them", async () => {
+    const conv = `live-${uniq()}`;
+    // The conversation's first run ended, and its extraction was processed.
+    const first = await row(conv, "6h", "5h", "cleanup_completed = true, cleanup_by = 'session_end', ended_at = time::now() - 5h");
+    await turns(conv, 6);
+    await item(conv, { surreal_session_id: first, status: "completed", payload: { turn_count: 3 } });
+    // It was resumed under its id, and that run never ended.
+    const resumed = await row(conv, "4h", "3h");
+    await runDeferredCleanup(store!, []);
+    expect(await rowState(resumed)).toEqual(closedBy("deferred"));
+    expect((await extractions(conv)).map((e) => e.status)).toEqual(["completed"]);
+    // Resumed again: one prompt and its answer, and again no end. The cleanup
+    // counts the turns of every role, as it always has.
+    const again = await row(conv, "3h", "3h");
+    await turns(conv, 2, 6);
+    await runDeferredCleanup(store!, []);
+    expect((await extractions(conv)).map((e) => [e.status, e.row, e.turns])).toEqual([["completed", first, 3], ["pending", again, 2]]);
+    expect(await rowState(again)).toEqual(closedBy("deferred"));
   });
 });
 
@@ -1292,6 +1447,25 @@ describe("against a database: the end of a session the daemon made again", () =>
     expect((await extractions(conv)).filter((e) => e.status === "pending")).toEqual([{ status: "pending", row: mine, turns: 7 }]);
     expect(await rowState(mine)).toEqual(closedBy("session_end"));
     expect((await rowState(old)).by).toBeNull();
+  });
+
+  itDb("a conversation that goes on under its id after its end, once its extraction was read: an end with no prompt or one queues none, with two it queues one", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    for (const read of ["processing", "completed"]) for (const n of [0, 1, 2]) {
+      const conv = `live-${uniq()}`;
+      const st = daemon();
+      await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+      for (let i = 1; i <= 3; i++) await prompt(st, conv, i, i);
+      await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      expect((await extractions(conv)).map((e) => [e.status, e.turns])).toEqual([["pending", 3]]);
+      await store!.queryExec(`UPDATE pending_work SET status = $s WHERE session_id = $c AND work_type = 'coalesced_extraction'`, { s: read, c: conv });
+      // Resumed: a new run of the conversation, with a row of its own.
+      await handleSessionStart(st, { session_id: conv, cwd: cache, source: "resume", hook_event_name: "SessionStart" });
+      for (let i = 1; i <= n; i++) await prompt(st, conv, 3 + i, i);
+      await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      const waiting = (await extractions(conv)).filter((e) => e.status === "pending").map((e) => e.turns);
+      expect(waiting, `${read}, ${n} prompt(s)`).toEqual(n >= 2 ? [n] : []);
+    }
   });
 
   itDb("a session of one prompt, with nothing stored before it, still queues no extraction", async () => {

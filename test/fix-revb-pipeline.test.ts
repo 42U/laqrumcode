@@ -489,10 +489,10 @@ describe("finding 9: project-root resolution caching", () => {
   beforeEach(() => { __resetProjectIdentityForTest(); dir = mkdtempSync(join(tmpdir(), "revb-proj-")); });
   afterEach(() => { process.env.PATH = savedPath; __resetProjectIdentityForTest(); rmSync(dir, { recursive: true, force: true }); });
 
-  it("a lookup where git could not answer falls back to the cwd but is retried next time", async () => {
+  it("a lookup where git could not answer falls back to the cwd but is retried next time", async (ctx) => {
     let gitOk = true;
     try { execFileSync("git", ["--version"]); } catch { gitOk = false; }
-    if (!gitOk) return;
+    if (!gitOk) return ctx.skip();
     const sub = join(dir, "repo", "pkg");
     mkdirSync(sub, { recursive: true });
     execFileSync("git", ["init", "-q", join(dir, "repo")]);
@@ -504,10 +504,10 @@ describe("finding 9: project-root resolution caching", () => {
     expect(second.name).toBe("repo"); // pre-fix: "pkg" for the daemon's life
   });
 
-  it("git's definitive 'not a git repository' answer is cached", async () => {
+  it("git's definitive 'not a git repository' answer is cached", async (ctx) => {
     let gitOk = true;
     try { execFileSync("git", ["--version"]); } catch { gitOk = false; }
-    if (!gitOk) return;
+    if (!gitOk) return ctx.skip();
     const sub = join(dir, "plain", "pkg");
     mkdirSync(sub, { recursive: true });
     expect((await resolveProjectRoot(sub)).name).toBe("pkg");

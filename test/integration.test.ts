@@ -232,7 +232,7 @@ describe("SurrealDB integration", () => {
     const id = await store.upsertTurn({
       session_id: "bump-test", role: "user", text: "Bump me", embedding: null,
     });
-    if (!id) return;
+    expect(id, "the turn was stored").toBeTruthy();
 
     await store.queryExec(`UPDATE ${id} SET access_count = 0, last_accessed = time::now()`);
 

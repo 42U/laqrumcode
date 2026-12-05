@@ -7,6 +7,7 @@
  * in-process stand-ins.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import type { TestContext } from "vitest";
 import { EventEmitter } from "node:events";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, writeSync, mkdirSync, readFileSync } from "node:fs";
@@ -68,8 +69,8 @@ afterAll(async () => {
   try { await store.dispose(); } catch { /* ok */ }
 }, 15_000);
 
-const itDb = (name: string, fn: (s: SurrealStore) => Promise<void>, timeout = 30_000) =>
-  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(store); }, timeout);
+const itDb = (name: string, fn: (s: SurrealStore, ctx: TestContext) => Promise<void>, timeout = 30_000) =>
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(store, ctx); }, timeout);
 
 const sess = (sessionId: string) => ({ sessionId }) as unknown as SessionState;
 const parse = (r: { content: Array<{ text: string }> }) => {
@@ -735,8 +736,8 @@ describe("finding 4: failures outside the item refund the attempt and feed the b
   });
 
   // Finding 14: shutdown escalates to SIGKILL for a child that ignores SIGTERM.
-  itDb("shutdown: a child that ignores SIGTERM is SIGKILLed (process tree) after the grace", async (s) => {
-    if (!posix) return;
+  itDb("shutdown: a child that ignores SIGTERM is SIGKILLed (process tree) after the grace", async (s, ctx) => {
+    if (!posix) return ctx.skip();
     await seedItem(s);
     const pidDir = join(cacheDir, "p");
     mkdirSync(pidDir, { recursive: true });

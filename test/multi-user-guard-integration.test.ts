@@ -21,6 +21,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
+import type { TestContext } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -131,10 +132,10 @@ afterAll(async () => {
   }
 }, 10_000);
 
-function itLive(name: string, fn: () => Promise<void>, timeout?: number) {
+function itLive(name: string, fn: (ctx: TestContext) => Promise<void>, timeout?: number) {
   it(name, async (ctx) => {
     if (!available) return ctx.skip();
-    await fn();
+    await fn(ctx);
   }, timeout);
 }
 
@@ -180,8 +181,8 @@ describe("findExistingLaqrumcodeSurreal owner guard (GH #13 integrated)", () => 
   // class. We assert this against the live external port 8000 (read-only): the
   // production laqrumcode DB there genuinely fingerprints PASS, but a resolver
   // reporting a foreign uid must force a skip rather than adopt it.
-  itLive("BREACH GUARD: foreign uid on EXTERNAL port (8000) → skipped (no false adopt)", async () => {
-    if (!(await httpAlive(8000))) return; // only if a live DB is on 8000
+  itLive("BREACH GUARD: foreign uid on EXTERNAL port (8000) → skipped (no false adopt)", async (ctx) => {
+    if (!(await httpAlive(8000))) return ctx.skip(); // only if a live DB is on 8000
     const cacheDir = mkTmp("cache-foreign-8000");
     const result = await findExistingLaqrumcodeSurreal(
       cacheDir,

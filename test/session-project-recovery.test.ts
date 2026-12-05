@@ -2934,7 +2934,7 @@ describe("extraction queued for an unfinished session row keeps the row's projec
       hasPendingWorkFor: vi.fn(async () => false), // no extraction waiting for the conversation
       getOrphanedSessions: vi.fn(async () => orphans),
       claimSessionForCleanup: vi.fn(async () => true),
-      countTurnsForSession: vi.fn(async () => opts.turns ?? 5),
+      countTurnsSinceLastExtraction: vi.fn(async () => opts.turns ?? 5),
       queryExec: vi.fn(async (sql: string, b?: { data?: Record<string, unknown> }) => {
         if (sql.startsWith("CREATE pending_work")) created.push(b!.data!);
       }),

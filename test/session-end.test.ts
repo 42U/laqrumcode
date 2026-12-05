@@ -97,6 +97,8 @@ describe("handleSessionEnd — triggerDrainCheck ordering (Wave 2 Fix #2)", () =
       hasPendingWorkOfType: vi.fn(async () => false),
       // No extraction is waiting for this conversation: the end queues its own.
       hasPendingWorkFor: vi.fn(async () => false),
+      // Its conversation stored turns since its last extraction was queued.
+      countTurnsSinceLastExtraction: vi.fn(async () => 6),
     } as unknown as GlobalPluginState["store"];
 
     const state = {

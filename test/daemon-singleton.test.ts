@@ -275,8 +275,8 @@ describe("daemon singleton: stale-recovery decision", () => {
     }
   });
 
-  it("live PID + unrelated cmdline (PID 1 / init) → stale (recycled PID)", () => {
-    if (platform() !== "linux") return;
+  it("live PID + unrelated cmdline (PID 1 / init) → stale (recycled PID)", (ctx) => {
+    if (platform() !== "linux") return ctx.skip();
     writeDaemonMarkerJson(lockPath, 1);
     const decision = evaluateDaemonLock(lockPath);
     expect(decision.stale).toBe(true);
@@ -308,8 +308,8 @@ describe("daemon singleton: stale-recovery decision", () => {
     expect(decision.reason).toMatch(/dead/);
   });
 
-  it("legacy bare-PID file + our own (live) PID + non-daemon cmdline → stale on Linux", () => {
-    if (platform() !== "linux") return;
+  it("legacy bare-PID file + our own (live) PID + non-daemon cmdline → stale on Linux", (ctx) => {
+    if (platform() !== "linux") return ctx.skip();
     writeFileSync(lockPath, String(process.pid));
     const decision = evaluateDaemonLock(lockPath);
     // Our cmdline (vitest) doesn't match a laqrumcode daemon, so legacy live PID
@@ -377,31 +377,31 @@ describe("daemon singleton: stale-recovery decision", () => {
 // 'node' AND a daemon-path hint, so it's stricter.)
 // ─────────────────────────────────────────────────────────────────────────────
 describe("daemon singleton: cmdline detection", () => {
-  it("PID 1 (init/systemd, no 'node') → false", () => {
-    if (platform() !== "linux") return;
+  it("PID 1 (init/systemd, no 'node') → false", (ctx) => {
+    if (platform() !== "linux") return ctx.skip();
     expect(cmdlineLooksLikeLaqrumcodeDaemon(1)).toBe(false);
   });
 
-  it("our own pid (node but no 'daemon/index') → false", () => {
-    if (platform() !== "linux") return;
+  it("our own pid (node but no 'daemon/index') → false", (ctx) => {
+    if (platform() !== "linux") return ctx.skip();
     // We're running under vitest/node — cmdline contains 'node' but no
     // 'laqrumcode-daemon' or 'daemon/index' tokens, so it must return false.
     expect(cmdlineLooksLikeLaqrumcodeDaemon(process.pid)).toBe(false);
   });
 
-  it("dead pid → false (read fails, catch returns false)", () => {
-    if (platform() !== "linux") return;
+  it("dead pid → false (read fails, catch returns false)", (ctx) => {
+    if (platform() !== "linux") return ctx.skip();
     expect(cmdlineLooksLikeLaqrumcodeDaemon(99999999)).toBe(false);
   });
 
-  it("returns null on non-linux platforms (cannot verify)", () => {
-    if (platform() === "linux") return;
+  it("returns null on non-linux platforms (cannot verify)", (ctx) => {
+    if (platform() === "linux") return ctx.skip();
     expect(cmdlineLooksLikeLaqrumcodeDaemon(process.pid)).toBeNull();
   });
 
   // Compare with the drain variant's looser rules to document the asymmetry.
-  it("drainer detection is LOOSER than daemon detection: 'node' alone is enough for drainer", () => {
-    if (platform() !== "linux") return;
+  it("drainer detection is LOOSER than daemon detection: 'node' alone is enough for drainer", (ctx) => {
+    if (platform() !== "linux") return ctx.skip();
     // Same pid: drain says yes (just 'node'), daemon says no (needs daemon-path token too).
     expect(cmdlineLooksLikeDrainer(process.pid)).toBe(true);
     expect(cmdlineLooksLikeLaqrumcodeDaemon(process.pid)).toBe(false);

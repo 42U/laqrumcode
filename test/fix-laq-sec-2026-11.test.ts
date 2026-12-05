@@ -579,7 +579,7 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     if (!posix) return ctx.skip();
     const dir = tmp("ls-");
     const p = join(dir, "s.sock");
-    if (Buffer.byteLength(join(dir, ".kcb-XXXXXX", "s")) > 100) return; // TMPDIR too deep: fallback route, covered separately
+    if (Buffer.byteLength(join(dir, ".kcb-XXXXXX", "s")) > 100) return ctx.skip(); // TMPDIR too deep: fallback route, covered separately
     const before = process.umask(0o000); // worst case: everything world-writable by default
     try {
       const server = createNetServer((c) => c.end("ok"));
@@ -661,7 +661,7 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     // that exceed the budget while the final socket path itself still fits.
     const root = tmp("lp-");
     const pad = 92 - Buffer.byteLength(root) - 1 - "/s".length;
-    if (pad < 1) return; // tmpdir already too long to construct the case
+    if (pad < 1) return ctx.skip(); // tmpdir already too long to construct the case
     const deepDir = join(root, "d".repeat(pad));
     mkdirSync(deepDir);
     const p = join(deepDir, "s");
@@ -701,7 +701,7 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     if (!posix) return ctx.skip();
     const dir = tmp("ld-");
     const p = join(dir, "d.sock");
-    if (Buffer.byteLength(join(dir, ".kcb-XXXXXX", "s")) > 100) return; // TMPDIR too deep: fallback route, covered separately
+    if (Buffer.byteLength(join(dir, ".kcb-XXXXXX", "s")) > 100) return ctx.skip(); // TMPDIR too deep: fallback route, covered separately
     const before = process.umask(0o000);
     try {
       const server = new DaemonServer({ socketPath: p, tcpPort: null, log: SILENT });

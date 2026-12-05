@@ -111,12 +111,15 @@ export async function handleSessionEnd(state, payload) {
     // the cleanup of another session's start leaves a running session's row
     // alone, so this end is the one to queue the extraction of the prompts
     // before that as well: below two, the prompts its conversation has stored
-    // count too (each is stored when it is made, and again at a compaction's
-    // flush, as the count in memory counts it).
+    // since its last extraction was queued count too (each is stored when it
+    // is made, and again at a compaction's flush, as the count in memory
+    // counts it). Not all it has stored: a conversation that goes on under the
+    // same id after an extraction would otherwise have the turns that
+    // extraction read queued again, with no prompt of its own or one.
     let userTurns = session.userTurnCount;
     if (userTurns < 2) {
         try {
-            userTurns = Math.max(userTurns, Number(await store.countTurnsForSession(session.sessionId, "user")) || 0);
+            userTurns = Math.max(userTurns, Number(await store.countTurnsSinceLastExtraction(session.sessionId, "user")) || 0);
         }
         catch (e) {
             swallow.warn("sessionEnd:countTurns", e);
@@ -124,7 +127,24 @@ export async function handleSessionEnd(state, payload) {
     }
     const wantsExtraction = userTurns >= 2;
     const covered = wantsExtraction && await store.hasPendingWorkFor(session.sessionId, "coalesced_extraction");
-    if (wantsExtraction && !covered) {
+    // From two prompts on by its own count, the end queues the extraction only
+    // when its conversation has stored a turn, of any role, since its last
+    // extraction was queued. When it has stored none, that item read all there
+    // is to read: the cleanup of another session's start queues one early for
+    // a session it has not heard from for two hours, and once that item has
+    // been processed, an end with nothing said since would have the same turns
+    // read again. A prompt, or the answer of a turn that ran on, stored since
+    // is queued as before; so is everything when the count fails.
+    let nothingSince = false;
+    if (wantsExtraction && !covered && session.userTurnCount >= 2) {
+        try {
+            nothingSince = Number(await store.countTurnsSinceLastExtraction(session.sessionId)) === 0;
+        }
+        catch (e) {
+            swallow.warn("sessionEnd:countSince", e);
+        }
+    }
+    if (wantsExtraction && !covered && !nothingSince) {
         queue(store.queryExec(`CREATE pending_work CONTENT $data`, {
             data: {
                 work_type: "coalesced_extraction",

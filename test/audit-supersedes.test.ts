@@ -110,10 +110,10 @@ function itDb(name: string, fn: () => Promise<void>) {
 }
 
 describe("audit-supersedes (live, laqrum_test)", () => {
-  it("rejects unknown options, a stray --commit and --json with a restore before connecting", async () => {
+  it("rejects unknown options, a stray --commit and --json with a restore before connecting", async (ctx) => {
     for (const args of [["--nope"], ["--commit"], ["--restore-unrelated"], ["--json", "--restore-collateral"]]) {
       const r = await execFileP(process.execPath, [SCRIPT, ...args], { cwd: REPO, env: { ...process.env, SURREAL_URL: "ws://127.0.0.1:1/rpc", SURREAL_USER: "x", SURREAL_PASS: "y" } }).then(() => ({ code: 0, stderr: "" }), (e: { code: number; stderr: string }) => e);
-      if (!built) return;
+      if (!built) return ctx.skip();
       expect(r.code, args.join(" ")).toBe(2);
     }
   });

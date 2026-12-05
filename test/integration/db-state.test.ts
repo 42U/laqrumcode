@@ -122,15 +122,16 @@ describe.skipIf(!RUN_LIVE)("laqrumcode DB state invariants (live, read-only)", (
   });
 
   describe("turn_archive self-match cardinal", () => {
-    it("a sampled row's own embedding is its own top-1 cosine hit", async () => {
+    it("a sampled row's own embedding is its own top-1 cosine hit", async (ctx) => {
       const sample = await q<{ id: string; embedding: number[] }>(
         `SELECT id, embedding FROM turn_archive
            WHERE embedding != NONE AND array::len(embedding) > 0
            LIMIT 1`,
       );
       if (sample.length === 0) {
-        // No embedded turn_archive rows yet — vacuously pass.
-        return;
+        // No embedded turn_archive rows yet: nothing to check, so the test
+        // reports itself as skipped.
+        return ctx.skip();
       }
       const srcId = String(sample[0].id);
       const vec = sample[0].embedding;

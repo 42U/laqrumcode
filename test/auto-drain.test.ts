@@ -457,10 +457,10 @@ describe("auto-drain: tryAcquireLock scenarios", () => {
     expect(existsSync(lockPath)).toBe(true);
   });
 
-  it("steals when holder is alive but cmdline doesn't match a drainer (e.g. init)", () => {
+  it("steals when holder is alive but cmdline doesn't match a drainer (e.g. init)", (ctx) => {
     // Only meaningful on Linux. PID 1 is alive (EPERM counts as alive) but
     // its cmdline is `/sbin/init splash` — no 'claude' or 'node'.
-    if (platform() !== "linux") return;
+    if (platform() !== "linux") return ctx.skip();
     writeFileSync(lockPath, drainMarkerJson(1));
     const fd = tryAcquireLock(lockPath);
     expect(fd).not.toBeNull();
@@ -498,8 +498,8 @@ describe("auto-drain: tryAcquireLock scenarios", () => {
     expect(fd).toBeNull();
   });
 
-  it("steals when JSON marker has alive PID but lock is >20min old (stuck child)", () => {
-    if (platform() !== "linux") return;
+  it("steals when JSON marker has alive PID but lock is >20min old (stuck child)", (ctx) => {
+    if (platform() !== "linux") return ctx.skip();
     // Use our own pid — cmdline looks like drainer (node), BUT mtime is ancient.
     writeFileSync(lockPath, drainMarkerJson(process.pid));
     backdateFile(lockPath, 25 * 60 * 1000);
@@ -542,31 +542,31 @@ describe("auto-drain: tryAcquireLock scenarios", () => {
 // cmdlineLooksLikeDrainer — /proc-backed identity verification.
 // ─────────────────────────────────────────────────────────────────────────────
 describe("auto-drain: cmdlineLooksLikeDrainer", () => {
-  it("returns true for our own pid (we run under node)", () => {
+  it("returns true for our own pid (we run under node)", (ctx) => {
     if (platform() !== "linux") {
       // Non-Linux: function returns null. Skip body.
       expect(cmdlineLooksLikeDrainer(process.pid)).toBeNull();
-      return;
+      return ctx.skip();
     }
     expect(cmdlineLooksLikeDrainer(process.pid)).toBe(true);
   });
 
-  it("returns false for pid 1 (init, no claude/node in cmdline)", () => {
-    if (platform() !== "linux") return;
+  it("returns false for pid 1 (init, no claude/node in cmdline)", (ctx) => {
+    if (platform() !== "linux") return ctx.skip();
     expect(cmdlineLooksLikeDrainer(1)).toBe(false);
   });
 
-  it("returns false for an obviously dead pid (no /proc entry)", () => {
-    if (platform() !== "linux") return;
+  it("returns false for an obviously dead pid (no /proc entry)", (ctx) => {
+    if (platform() !== "linux") return ctx.skip();
     // /proc/99999999/cmdline read fails → catch returns false.
     expect(cmdlineLooksLikeDrainer(99999999)).toBe(false);
   });
 
-  it("returns null on non-linux platforms (cannot verify)", () => {
+  it("returns null on non-linux platforms (cannot verify)", (ctx) => {
     // We assert the platform-conditional contract. On Linux this branch is skipped.
     if (platform() === "linux") {
       // platform-positive case is covered by other tests.
-      return;
+      return ctx.skip();
     }
     expect(cmdlineLooksLikeDrainer(process.pid)).toBeNull();
   });

@@ -193,11 +193,11 @@ describe.runIf(process.platform === "linux")("sweepStaleSockets — reaper (defa
   // must skip SIGTERM (PID-recycle protection) — while still unlinking the
   // orphan socket file. This is the "recycled PID, innocent process"
   // scenario that the round-2 cmdline guard was added to defend against.
-  it("does NOT SIGTERM an alive non-matching process (cmdline check returns false)", async function () {
+  it("does NOT SIGTERM an alive non-matching process (cmdline check returns false)", async function (ctx) {
     // Skip on non-Linux: /proc isn't available, cmdline check returns null,
     // and the reaper skips SIGTERM for a different reason. The behavior we're
     // exercising is specifically the Linux false-branch.
-    if (process.platform !== "linux") return;
+    if (process.platform !== "linux") return ctx.skip();
 
     const c = await new Promise<ChildProcess>((resolve, reject) => {
       const proc = spawn("bash", ["-c", "sleep 30"], { stdio: "ignore", detached: false });
@@ -239,8 +239,8 @@ describe.runIf(process.platform === "linux")("sweepStaleSockets — reaper (defa
 //   null  → non-Linux platform (cannot determine — skip SIGTERM by default)
 //
 describe("cmdlineLooksLikeLaqrumcodeMcp — contract", () => {
-  it("returns false for a missing /proc entry (PID not running)", () => {
-    if (process.platform !== "linux") return;
+  it("returns false for a missing /proc entry (PID not running)", (ctx) => {
+    if (process.platform !== "linux") return ctx.skip();
     // 99999999 is well above the typical pid_max — /proc/<pid>/cmdline is
     // guaranteed missing, the readFileSync throws ENOENT, the catch returns
     // false. (Caller treats this as 'stale, safe to unlink'.)

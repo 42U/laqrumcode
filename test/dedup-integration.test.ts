@@ -147,6 +147,11 @@ async function seedSession(opts: { kcSid: string; turnCount: number; lastUser?: 
   session.lastAssistantText = opts.lastAssistant ?? "test assistant response";
   session.agentId = "test-agent";
   session.projectId = "project:test";
+  // The daemon counts a prompt only once it is stored (ingestTurn), so the
+  // session's prompts are in the turn table too, as the end's count reads them.
+  for (let i = 0; i < opts.turnCount; i++) {
+    await s.upsertTurn({ session_id: opts.kcSid, role: "user", text: `prompt ${i} of the seeded session`, embedding: null });
+  }
   return { surrealSessionId, session };
 }
 
@@ -276,7 +281,8 @@ describe("duplicate-row defense — end-to-end", () => {
     await store!.queryExec(
       `UPDATE ${surrealId} SET started_at = time::now() - 5h, last_active = time::now() - 3h`,
     );
-    // Seed a few turns so countTurnsForSession returns >= 2 (queues coalesced).
+    // Seed a few turns, none extracted yet, so the cleanup counts >= 2 and
+    // queues a coalesced extraction.
     for (let i = 0; i < 3; i++) {
       await store!.queryExec(
         `CREATE turn CONTENT { session_id: $sid, role: "user", text: $t, embedding: NONE }`,

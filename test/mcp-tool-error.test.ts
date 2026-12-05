@@ -66,10 +66,10 @@ describe("mcp-server: outer try/catch translates handler throws to tool-result",
     expect(catchBody).not.toMatch(/\bthrow\b/);
   });
 
-  it("ships the same template through to dist/ (so runtime hits the catch)", () => {
+  it("ships the same template through to dist/ (so runtime hits the catch)", (ctx) => {
     if (!existsSync(DIST_PATH)) {
       // Dist may be absent during a clean tree. Mark a soft skip.
-      return;
+      return ctx.skip();
     }
     const dist = readFileSync(DIST_PATH, "utf-8");
     // tsc preserves the template literal verbatim. If the build target ever

@@ -55,11 +55,11 @@ afterAll(async () => {
 }, 15_000);
 
 describe("fresh-install provisioning (3.1.x: DEFINE NS/DB in runSchema)", () => {
-  it("initialize() provisions a brand-new namespace+database on the live engine", async () => {
+  it("initialize() provisions a brand-new namespace+database on the live engine", async (ctx) => {
     if (!dbReachable) {
       // eslint-disable-next-line no-console
       console.warn("no SurrealDB reachable — skipping fresh-provision regression");
-      return;
+      return ctx.skip();
     }
     store = new SurrealStore({
       url: URL,

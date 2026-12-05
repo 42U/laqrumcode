@@ -90,8 +90,8 @@ describe("getOrCreateManagedCred — generation + shape", () => {
     expect(typeof parsed.pass).toBe("string");
   });
 
-  it("tightens cred-file perms to 0600 (POSIX best-effort)", () => {
-    if (typeof process.getuid !== "function") return; // skip on non-POSIX
+  it("tightens cred-file perms to 0600 (POSIX best-effort)", (ctx) => {
+    if (typeof process.getuid !== "function") return ctx.skip(); // skip on non-POSIX
     const cacheDir = mkCacheDir("perms");
     getOrCreateManagedCred(cacheDir);
     const mode = statSync(credPathFor(cacheDir)).mode & 0o777;

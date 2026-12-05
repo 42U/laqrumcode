@@ -2152,6 +2152,41 @@ export class SurrealStore {
     return rows[0]?.count ?? 0;
   }
 
+  /**
+   * The turns a conversation has stored since its last extraction was queued
+   * (with a role, those of that role only); all of them when none ever was.
+   *
+   * An extraction reads its conversation's most recent turns when it is
+   * fetched, which is after it was queued, so a turn stored before an item
+   * was queued is read by that item. Every coalesced_extraction item of the
+   * conversation counts, whatever its status, archived ones included (queue
+   * rows are never deleted): one waiting reads the turns when it is fetched;
+   * one parked reads them when an operator queues it again
+   * (scripts/unpark-work.mjs); and the turns of one that failed, was
+   * parked and dismissed, or was archived by the seven-day purge are not
+   * queued again by a count, only turns stored after it. A turn stored at
+   * the instant an item was queued counts as read by it.
+   *
+   * Both instants are the database's own: turn.timestamp and
+   * pending_work.created_at default to time::now(), no writer sets them, and
+   * a JSON-Lines restore keeps both as they were.
+   * The index is named because the planner otherwise serves this through
+   * the work-type index, reading every extraction item ever queued (10-16 ms
+   * at 5,440 rows on SurrealDB 3.1.4; 0.3-0.7 ms by the conversation).
+   */
+  async countTurnsSinceLastExtraction(kcSessionId: string, role?: "user" | "assistant"): Promise<number> {
+    if (!kcSessionId) return 0;
+    const rows = await this.queryFirst<{ count: number }>(
+      `LET $since = time::max((SELECT VALUE created_at FROM pending_work WITH INDEX pw_session_idx
+         WHERE session_id = $sid AND work_type = "coalesced_extraction"));
+       SELECT count() AS count FROM turn
+         WHERE session_id = $sid${role ? " AND role = $role" : ""} AND ($since IS NONE OR timestamp > $since)
+         GROUP ALL`,
+      role ? { sid: kcSessionId, role } : { sid: kcSessionId },
+    );
+    return rows[0]?.count ?? 0;
+  }
+
   async linkSessionToTask(sessionId: string, taskId: string): Promise<void> {
     assertRecordId(sessionId);
     assertRecordId(taskId);

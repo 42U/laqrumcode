@@ -86,7 +86,7 @@ afterAll(async () => {
 }, 20_000);
 
 const itDb = (name: string, fn: (s: SurrealStore) => Promise<void>, key: "main" | "resume" | "partial" = "main") =>
-  it(name, async () => { const s = stores[key]; if (!s) return; await fn(s); }, 60_000);
+  it(name, async (ctx) => { const s = stores[key]; if (!s) return ctx.skip(); await fn(s); }, 60_000);
 
 /** Seed one secret row and one clean row in every covered table (raw CREATE,
  *  bypassing the backstops — this is the pre-guard data the job is for). */
