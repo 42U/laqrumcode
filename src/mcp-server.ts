@@ -655,7 +655,7 @@ async function shutdown(): Promise<void> {
 
 async function main(): Promise<void> {
   const server = new Server(
-    { name: "laqrumcode", version: "0.9.4" },
+    { name: "laqrumcode", version: "0.9.5" },
     { capabilities: { tools: {} } },
   );
 

@@ -3333,7 +3333,7 @@ describe("extraction queued for an unfinished session row keeps the row's projec
       for (let i = 0; i < turns.length; i++) {
         await store!.queryExec(`CREATE turn SET session_id = $kc, role = $role, text = $text, timestamp = time::now() - <duration>$ago`, { kc, role: i % 2 ? "assistant" : "user", text: turns[i], ago: `${(turns.length - i) * 60}s` });
       }
-      // As a version before 0.9.4 queued it at session start: no project. First in the queue.
+      // As a release before 0.9.4 queued it at session start: no project. First in the queue.
       await store!.queryExec(`CREATE pending_work SET work_type = 'coalesced_extraction', session_id = $kc, surreal_session_id = $row, status = 'pending', priority = -1, payload = { turn_count: 4, include_handoff: true, source: 'deferred_cleanup' }`, { kc, row });
       const mine = String((await store!.queryFirst<{ id: string }>(`SELECT id FROM pending_work WHERE session_id = $kc AND work_type = 'coalesced_extraction'`, { kc }))[0].id);
       const state = { store: store!, embeddings: { isAvailable: () => false } } as unknown as GlobalPluginState;

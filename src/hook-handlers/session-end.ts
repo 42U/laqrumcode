@@ -125,7 +125,7 @@ async function endSession(
   // (claimSessionForCleanup): that cleanup wrote no handoff file and started
   // no drain, and what the session said afterwards has to be queued here.
   // So does a row closed under it, with no claimant recorded, by code of a
-  // version before 0.9.4 at work on the same database.
+  // release before 0.9.4 at work on the same database.
   // The row this end claims, closes and queues under, and the task its items
   // name. Named once: a session start of the same run (a compaction's) can
   // give the state a new row and a new task while the end waits, and those

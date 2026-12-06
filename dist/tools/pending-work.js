@@ -1740,7 +1740,7 @@ export async function readSoulGenerateInputs(store) {
 }
 /** An extraction item that carries no project takes the one its session row
  *  records, as an item queued now does (deferred-cleanup.ts). Items queued at
- *  session start by a version before 0.9.4 carry none, and the queue's unique
+ *  session start by a release before 0.9.4 carry none, and the queue's unique
  *  index keeps a later item, with its project, from being queued beside one
  *  that is still waiting. Without this, an item still waiting when an install
  *  is upgraded is extracted without a project and its handoff note is not
