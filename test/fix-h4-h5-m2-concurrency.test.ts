@@ -49,7 +49,7 @@ const HANDLER_ERROR = -32003;
  *  whose responses come back OUT of order (a fast busy-rejection for a later id
  *  precedes a gated earlier id), so id-keyed matching is required. */
 function openClient(port: number): {
-  send: (payload: { id: number | string } & object) => Promise<any>;
+  send: (payload: { id: number | string; [key: string]: unknown }) => Promise<any>;
   close: () => void;
 } {
   const sock = connect({ host: "127.0.0.1", port });
@@ -245,6 +245,28 @@ describe("M2(a): dispatcher maps a retryable-coded throw to that code", () => {
     expect(bug.error).toBeDefined();
     expect(bug.error.code).toBe(HANDLER_ERROR); // non-retryable bug surfaces
 
+    c.close();
+  });
+
+  it("a handler that throws what is not an Error (undefined, null, a string) is answered too, with HANDLER_ERROR", async () => {
+    // Until 0.9.4 the dispatcher read `.code` of what was thrown: on undefined
+    // or null that threw in its catch, and the request got no answer at all.
+    server = new DaemonServer({ socketPath: null, tcpPort: 0, log: SILENT_LOG });
+    server.register("tool.recall", async () => { throw undefined; });
+    server.register("tool.introspect", async () => { throw null; });
+    server.register("tool.supersede", async () => { throw "not an Error"; });
+    await server.listen();
+    const c = openClient(server.getTcpPort()!);
+    const answer = (id: number, method: string) => Promise.race([
+      c.send({ jsonrpc: "2.0", id, method, params: {} }),
+      new Promise((r) => setTimeout(() => r("no answer"), 2_000)),
+    ]);
+    const got = [await answer(1, "tool.recall"), await answer(2, "tool.introspect"), await answer(3, "tool.supersede")];
+    expect(got.map((g: any) => g?.error)).toEqual([
+      { code: HANDLER_ERROR, message: "unknown" },
+      { code: HANDLER_ERROR, message: "unknown" },
+      { code: HANDLER_ERROR, message: "not an Error" },
+    ]);
     c.close();
   });
 });

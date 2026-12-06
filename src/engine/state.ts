@@ -47,6 +47,15 @@ export async function settleInRounds(
 
 // --- Per-session mutable state ---
 
+/** The session starts under way of each conversation (by session key), each
+ *  with the states it is counted on (SessionState.beginStart, joinStarts),
+ *  by the promise that settles when it is done. One for each
+ *  GlobalPluginState. A start, and a conversation with none left, is let go
+ *  as the start is done; until then each state it is counted on is kept in
+ *  memory with it, also one the session cap, the reaper or its end has
+ *  dropped (a start is bounded by its store's calls, each with a deadline). */
+type StartsByConversation = Map<string, Map<Promise<void>, Set<SessionState>>>;
+
 const DEFAULT_TOOL_LIMIT = 10;
 
 /** Per-session mutable state: turn counters, daemon refs, 5-pillar IDs, and adaptive config. */
@@ -89,6 +98,95 @@ export class SessionState {
    *  is a new one, never the conversation's newest: that is the ending run's,
    *  which its end may not have claimed yet. */
   afterEnd = false;
+
+  /** The state of the next run that took this one's place, while this one's
+   *  end runs: where a late Stop goes is decided by that run's prompts even
+   *  once its state has left memory (GlobalPluginState.sessionForAnswer). */
+  nextRun?: SessionState;
+
+  /** Made while an earlier run of the conversation still had its end at work,
+   *  not in that run's place (afterEnd): the state made last for the
+   *  conversation had left memory (the session cap, the reaper, its own end).
+   *  `run` is that state when it left with no end of its own: this state goes
+   *  on with its run, and a prompt that makes this state's row takes the row
+   *  that run has by then (also one its prompt made after it left memory),
+   *  or the row a session start of that state still under way gives,
+   *  which is under way for this state too (joinStarts; a session start of
+   *  this state gives it the row the start makes instead), or makes a row of
+   *  its own when that start is still under way once its wait is over, or
+   *  when this state has itself left memory by then. The conversation's
+   *  newest row is not looked up for it (rowForPrompt in
+   *  user-prompt-submit.ts): that can be the row of a run
+   *  whose end is at work, also one a prompt of that run made after the
+   *  lookup was sent. Let go once this state has its row. */
+  duringEnd?: { run?: SessionState };
+
+  /** The session starts that looked this state up to make its run's pillars
+   *  (a compaction's start not included): how many have begun, and those
+   *  still making them (until commitRun has given them to a state). A prompt
+   *  that makes the run's row reads these (user-prompt-submit.ts): a start
+   *  that is under way gives the run its row in a moment, unless the run's
+   *  end begins first, and then it gives its pillars, its row included, to
+   *  the next run's state, which a lookup made meanwhile can return. Those
+   *  still making them count as well on each state made for the
+   *  conversation before they are done (joinStarts). */
+  startsBegun = 0;
+  private readonly startsMaking = new Set<Promise<void>>();
+  /** Where the conversations keep their session starts under way: set by
+   *  joinStarts. A state made otherwise counts a start only on itself. */
+  private startsOfConversations?: StartsByConversation;
+
+  /** A session start has begun making this run's pillars. Call the function
+   *  it returns once they have been given to a state; calling it again does
+   *  nothing. */
+  beginStart(): () => void {
+    let settle!: () => void;
+    const making = new Promise<void>((resolve) => { settle = resolve; });
+    const countedOn = new Set<SessionState>([this]);
+    const all = this.startsOfConversations;
+    const key = this.sessionKey;
+    let ofConversation = all?.get(key);
+    if (all && !ofConversation) all.set(key, ofConversation = new Map());
+    ofConversation?.set(making, countedOn);
+    this.startsBegun++;
+    this.startsMaking.add(making);
+    return () => {
+      for (const s of countedOn) s.startsMaking.delete(making);
+      countedOn.clear();
+      if (ofConversation?.delete(making) && ofConversation.size === 0) all?.delete(key);
+      settle();
+    };
+  }
+
+  /** This state has just been made for its conversation
+   *  (GlobalPluginState.getOrCreateSession), whose session starts under way
+   *  are kept in `all`. Each of those gives its pillars, its row included,
+   *  to the conversation's state in memory once it has made them, or to a
+   *  new one when that state's end has begun (commitRun in session-start.ts):
+   *  to this one, unless it has left memory or its end has begun by then,
+   *  however the state before it left (its end, the session cap, the
+   *  reaper). So each is under way for this state too, until it is done, and
+   *  a prompt that makes this state's row waits for it as for one of this
+   *  state's own (rowForPrompt in user-prompt-submit.ts). */
+  joinStarts(all: StartsByConversation): void {
+    this.startsOfConversations = all;
+    for (const [making, countedOn] of all.get(this.sessionKey) ?? []) {
+      countedOn.add(this);
+      this.startsMaking.add(making);
+    }
+  }
+
+  /** How many session starts are making this run's pillars. */
+  get startsUnderWay(): number {
+    return this.startsMaking.size;
+  }
+
+  /** Wait until no session start is making this run's pillars, those that
+   *  begin meanwhile included, or until timeoutMs has passed, or until
+   *  `until` settles (a shutdown that has begun), whichever comes first. */
+  async settleStarts(timeoutMs: number, until?: Promise<unknown>): Promise<void> {
+    await settleInRounds(() => this.startsMaking.keys(), timeoutMs, until);
+  }
 
   /** The session's end while it is running (handleSessionEnd), cleared when
    *  it settles. A second SessionEnd of the run meanwhile is the same end and
@@ -369,8 +467,23 @@ export class GlobalPluginState {
   /** States the next run of their conversation replaced while their end was
    *  still running (getOrCreateSession, replaceEnding), by session key, until
    *  that end settles (endSettled). A Stop of the ending run that comes after
-   *  the replacement belongs here, not to the next run (sessionForAnswer). */
+   *  the replacement belongs here, not to the next run (sessionForAnswer).
+   *  Only the latest of a conversation: a third run that replaces the second
+   *  while the first one's end is at work takes the first one's place. */
   private readonly endingSessions = new Map<string, SessionState>();
+
+  /** All of them (`ends`), until each one's end settles, and the state made
+   *  last for the conversation meanwhile (`last`). While any of them is at
+   *  work an end of the conversation is running (endInFlightFor), and a state
+   *  made for the conversation is made during an end (SessionState.duringEnd).
+   *  Until 0.9.4 only endingSessions was kept, and once the second run's end
+   *  had settled the first one's was no longer seen. */
+  private readonly endsAtWork = new Map<string, { ends: Set<SessionState>; last?: SessionState }>();
+
+  /** The session starts under way, by conversation, and the states each is
+   *  counted on (SessionState.beginStart, joinStarts). Until 0.9.4 no prompt
+   *  waited for a session start. */
+  private readonly startsByConversation: StartsByConversation = new Map();
 
   private shutdownBegun = false;
   private resolveShutdown!: () => void;
@@ -462,11 +575,18 @@ export class GlobalPluginState {
   getOrCreateSession(sessionKey: string, sessionId: string, opts: { replaceEnding?: boolean } = {}): SessionState {
     let session = this.sessions.get(sessionKey);
     let afterEnd = false;
+    let replacing: SessionState | undefined;
     if (session?.ending && opts.replaceEnding) {
+      replacing = session;
       this.sessions.delete(sessionKey);
       // Its end, while it runs, still holds it: a late Stop of that run is
       // stored on it (sessionForAnswer).
-      if (session.endInFlight) this.endingSessions.set(sessionKey, session);
+      if (session.endInFlight) {
+        this.endingSessions.set(sessionKey, session);
+        const atWork = this.endsAtWork.get(sessionKey) ?? { ends: new Set<SessionState>() };
+        atWork.ends.add(session);
+        this.endsAtWork.set(sessionKey, atWork);
+      }
       this.fireSessionRemovedCallbacks(session.sessionId, session.surrealSessionId);
       session = undefined;
       afterEnd = true;
@@ -486,15 +606,24 @@ export class GlobalPluginState {
       // this the cap dropped the longest-LIVED active session first (FIFO),
       // silently resetting a live mid-conversation session.
       //
-      // A state whose end is running can be evicted too. A prompt of the
-      // next run with no session start then makes a state that is not marked
-      // afterEnd, and is put on the conversation's newest open row: the
-      // ending run's if its end has not claimed it yet. With a row, the end's
-      // first database call is that claim, and a row a session's own end has
-      // claimed is never given to a new run (SurrealStore.ensureSessionRow);
-      // the cap would have to be reached during that one call.
+      // A state whose end is running is never evicted: its end removes it
+      // once it settles, and while it runs the state is where a session
+      // start, a prompt and a late Stop of the conversation look for it
+      // (endInFlightFor, the replacement above, sessionForAnswer). The
+      // coldest of the others goes; when every state has an end running, the
+      // new one is added all the same, and the map is over the cap until
+      // those ends settle (each is bounded only by its store's query
+      // deadlines). Until 0.9.4 such a state was evicted like any other: a
+      // session start then read
+      // the handoff file its end was about to write, a late Stop of the run
+      // was not stored, and a prompt of the next run with no session start
+      // made a state not marked afterEnd, which could be put on the ending
+      // run's row before its end had claimed it.
       while (this.sessions.size >= this.maxSessions) {
-        const coldestKey = this.sessions.keys().next().value;
+        let coldestKey: string | undefined;
+        for (const [key, held] of this.sessions) {
+          if (!held.endInFlight) { coldestKey = key; break; }
+        }
         if (coldestKey === undefined) break;
         const evicted = this.sessions.get(coldestKey);
         this.sessions.delete(coldestKey);
@@ -504,6 +633,16 @@ export class GlobalPluginState {
       }
       session = new SessionState(sessionId, sessionKey);
       session.afterEnd = afterEnd;
+      session.joinStarts(this.startsByConversation);
+      if (replacing) replacing.nextRun = session;
+      const atWork = this.endsAtWork.get(sessionKey);
+      if (atWork) {
+        // Made during an end, not in the ending run's place: the state made
+        // last for the conversation has left memory, and this one goes on
+        // with its run unless that state left with an end of its own.
+        if (!replacing) session.duringEnd = { run: atWork.last && !atWork.last.ending ? atWork.last : undefined };
+        atWork.last = session;
+      }
       session.midSessionCleanupThreshold = this.config.thresholds.midSessionCleanupThreshold;
       this.sessions.set(sessionKey, session);
     } else {
@@ -522,6 +661,8 @@ export class GlobalPluginState {
     if (session.endInFlight !== end) return;
     session.endInFlight = undefined;
     if (this.endingSessions.get(sessionKey) === session) this.endingSessions.delete(sessionKey);
+    const atWork = this.endsAtWork.get(sessionKey);
+    if (atWork?.ends.delete(session) && atWork.ends.size === 0) this.endsAtWork.delete(sessionKey);
   }
 
   /** The state a Stop of this id belongs to. A Stop answers a prompt of its
@@ -530,24 +671,40 @@ export class GlobalPluginState {
    *  running, the Stop is that run's: its answer is stored on that run's row
    *  and counted by its end, and the next run's token counts and staged
    *  metrics are left alone. Until 0.9.4 such a Stop was taken for the next
-   *  run's. */
+   *  run's. The next run's prompts are those of the state that took the
+   *  ending run's place (SessionState.nextRun) and of the state in memory,
+   *  which differ once the first has left memory (its own end, an
+   *  eviction): a Stop after any of them is the next run's, and it is not
+   *  stored at all when no state of that run is in memory, as a Stop after
+   *  its run's end is not. */
   sessionForAnswer(sessionKey: string): SessionState | undefined {
     const ending = this.endingSessions.get(sessionKey);
     const session = this.getSession(sessionKey);
-    if (ending && (!session || (session.promptSeq === 0 && session.turnWritesUnderWay("user") === 0))) return ending;
+    if (!ending) return session;
+    const noPrompt = (s: SessionState | undefined) => !s || (s.promptSeq === 0 && s.turnWritesUnderWay("user") === 0);
+    if (noPrompt(session) && noPrompt(ending.nextRun)) return ending;
     return session;
   }
 
   /** Whether an end of this conversation is still running: the end of the
-   *  state in memory, or of one the next run replaced (endingSessions). */
+   *  state in memory, or of any one a later run replaced (endsAtWork). */
   endInFlightFor(sessionKey: string): boolean {
-    return this.endingSessions.has(sessionKey) || this.sessions.get(sessionKey)?.endInFlight !== undefined;
+    return this.endsAtWork.has(sessionKey) || this.sessions.get(sessionKey)?.endInFlight !== undefined;
   }
 
   /** Current number of live in-memory sessions. Exposed for the periodic
    *  reaper's logging and for tests asserting the K1 size cap. */
   get sessionCount(): number {
     return this.sessions.size;
+  }
+
+  /** Whether this state is still the one in memory for its conversation: a
+   *  session start looks up, and an end marks, only that one. Not once the
+   *  session cap or the reaper dropped it, its end removed it, a shutdown
+   *  cleared them all, or the next run's state took its place. Unlike
+   *  getSession it does not count as a use of the state. */
+  holds(session: SessionState): boolean {
+    return this.sessions.get(session.sessionKey) === session;
   }
 
   /** Get an existing session by key. */
@@ -651,8 +808,8 @@ export class GlobalPluginState {
    * LIVE — a long agentic turn (turnStartMs is only reset at turn start, so a
    * single multi-hour turn looks "stale") or a session whose client socket is
    * still attached. Reaping such a session orphans its subagent rows and
-   * unconsumed pending tool args, and resets mid-conversation state. We add two
-   * guards, both fail-safe (skip-on-doubt — never reap when liveness is
+   * unconsumed pending tool args, and resets mid-conversation state. The
+   * guards are fail-safe (skip-on-doubt — never reap when liveness is
    * uncertain):
    *
    *   1. {@link isLive} — daemon threads in a predicate backed by the set of
@@ -663,6 +820,9 @@ export class GlobalPluginState {
    *      {@link SessionState.pendingToolArgs} means a turn is mid-flight (a
    *      subagent hasn't reported SubagentStop, or a PreToolUse stashed args a
    *      PostToolUse hasn't consumed). Reaping here would strand those rows.
+   *
+   *   3. (0.9.4) its end is running ({@link SessionState.endInFlight}): the
+   *      end removes the state once it settles, as for the cap's eviction.
    *
    * isLive is matched against {@link SessionState.sessionId} (the Claude Code
    * session id the attached client reports), NOT the map key — the two differ
@@ -682,6 +842,9 @@ export class GlobalPluginState {
       // Guard 2: a turn is in progress (unfinished subagent / unconsumed tool
       // args) → reaping would orphan those rows. Skip until the turn settles.
       if (session._activeSubagents.size > 0 || session.pendingToolArgs.size > 0) continue;
+      // Guard 3: its end is running. The end removes it once it settles (the
+      // same rule as the cap's eviction in getOrCreateSession).
+      if (session.endInFlight) continue;
       this.sessions.delete(key);
       this.fireSessionRemovedCallbacks(session.sessionId, session.surrealSessionId);
       reaped++;
@@ -738,8 +901,10 @@ export class GlobalPluginState {
   }
 
   /** A shutdown has begun: the sessions' ends stop waiting for their turn
-   *  writes (shutdownSignal). Called first by the daemon's graceful exit and
-   *  by drainAndShutdown. */
+   *  writes, and a prompt for a session start (shutdownSignal), and no drain
+   *  starts an extractor
+   *  (daemon/auto-drain.ts). Called first by the graceful exit of the daemon
+   *  and of the single-process server (daemon/graceful-exit.ts). */
   beginShutdown(): void {
     if (this.shutdownBegun) return;
     this.shutdownBegun = true;
@@ -748,20 +913,6 @@ export class GlobalPluginState {
 
   get isShuttingDown(): boolean {
     return this.shutdownBegun;
-  }
-
-  /**
-   * The single-process server's shutdown (mcp-server.ts): begin the shutdown,
-   * wait for the registered tasks (the hooks in flight, the turn writes and
-   * session ends under way, Stop's retrieval evaluation), maxWaitMs at most,
-   * then close the shared resources (shutdown). Until 0.9.4 this server
-   * waited for none of it. The daemon's graceful exit runs the same steps
-   * within its watchdog's deadline (daemon/graceful-exit.ts).
-   */
-  async drainAndShutdown(maxWaitMs = 3_000): Promise<void> {
-    this.beginShutdown();
-    await this.awaitPendingTasks(maxWaitMs);
-    await this.shutdown();
   }
 
   /** Shut down all shared resources: the two stores first, together (each
@@ -773,6 +924,7 @@ export class GlobalPluginState {
     this.beginShutdown();
     this.sessions.clear();
     this.endingSessions.clear();
+    this.endsAtWork.clear();
     await Promise.allSettled([
       this.maintenanceStore ? this.maintenanceStore.dispose() : Promise.resolve(),
       this.store.dispose(),

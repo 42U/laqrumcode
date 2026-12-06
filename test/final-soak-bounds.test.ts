@@ -53,6 +53,7 @@ import { ingestTurn } from "../src/context-assembler.js";
 import { handleUserPromptSubmit } from "../src/hook-handlers/user-prompt-submit.js";
 import { trimInheritedLogIfOversized, emptyFileBehindFd } from "../src/engine/log.js";
 import { startHttpApi, stopHttpApi, __testing as httpTesting } from "../src/http-api.js";
+import { unixSocketPathFits } from "../src/shared/net.js";
 import { EmbeddingService, isUsableVector } from "../src/engine/embeddings.js";
 import {
   SUPERSEDE_SESSION_MAX, SUPERSEDE_SOURCE, SUPERSEDE_TEXT_MAX, GEMS_PER_CALL_MAX, GEMS_PER_SESSION_MAX,
@@ -937,6 +938,7 @@ describe("D2 — auth-token self-heal and the proxy's 401 warning (finding 6)", 
   it("a 401 on the Unix socket becomes a visible warning (context events) instead of the raw body", async (testCtx) => {
     if (!posix) return testCtx.skip();
     const home = tmp("fsb-401-");
+    if (!unixSocketPathFits(join(home, `.laqrumcode-${process.pid}.sock`))) return testCtx.skip(); // TMPDIR too long for a Unix socket path
     const srv = await udsServer(home, 401, JSON.stringify({ error: "unauthorized" }));
     try {
       const ups = await runProxy(home, "user-prompt-submit", { prompt: "hi" });
@@ -952,6 +954,7 @@ describe("D2 — auth-token self-heal and the proxy's 401 warning (finding 6)", 
   it("any other non-2xx body never reaches stdout", async (ctx) => {
     if (!posix) return ctx.skip();
     const home = tmp("fsb-500-");
+    if (!unixSocketPathFits(join(home, `.laqrumcode-${process.pid}.sock`))) return ctx.skip(); // TMPDIR too long for a Unix socket path
     const srv = await udsServer(home, 500, "Internal error");
     try {
       expect((await runProxy(home, "user-prompt-submit", { prompt: "hi" })).stdout).toBe("{}");
@@ -963,10 +966,11 @@ describe("D2 — auth-token self-heal and the proxy's 401 warning (finding 6)", 
 describe("D3 — zero-norm / non-finite embedding vectors are rejected (finding 11)", () => {
   function service(vector: number[]) {
     const svc = new EmbeddingService({ modelPath: "/tmp/none.gguf", dimensions: 4 } as never) as unknown as Record<string, unknown> & EmbeddingService;
-    const exec = vi.fn(async () => undefined);
+    const exec = vi.fn(async (..._args: unknown[]) => undefined);
     svc.setStore({ isAvailable: () => true, queryExec: exec, queryFirst: vi.fn(async () => []) } as never);
-    svc.ready = true;
-    svc.ctx = { getEmbeddingFor: vi.fn(async () => ({ vector })) };
+    const priv = svc as unknown as { ready: boolean; ctx: unknown };
+    priv.ready = true;
+    priv.ctx = { getEmbeddingFor: vi.fn(async () => ({ vector })) };
     return { svc, exec };
   }
 

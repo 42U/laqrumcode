@@ -39,6 +39,7 @@ import { join } from "node:path";
 
 import {
   resolveTcpPort,
+  daemonListenPlan,
   osUserDiscriminator,
   stableHash32,
   resolveDaemonTokenPath,
@@ -47,6 +48,7 @@ import {
   PORT_OFFSET_RANGE,
 } from "../src/mcp-client/daemon-spawn.js";
 import { IpcClient } from "../src/mcp-client/ipc-client.js";
+import { unixSocketPathFits } from "../src/shared/net.js";
 import { DaemonAuth } from "../src/daemon/mutual-auth.js";
 import { DEFAULT_DAEMON_TCP_PORT, PROTOCOL_VERSION } from "../src/shared/ipc-types.js";
 
@@ -290,6 +292,7 @@ describe("S6 + LAQ-SEC-010: a TCP daemon and its client authenticate EACH OTHER"
     dir = mkdtempSync(join(tmpdir(), "kc-s6-uds-"));
     process.env.HOME = dir; // no token file readable → nothing attached
     const socketPath = join(dir, "d.sock");
+    if (!unixSocketPathFits(socketPath)) return ctx.skip(); // TMPDIR too long for a Unix socket path
     fake = await startTokenDaemon({ token: null, socketPath });
     client = new IpcClient({ socketPath, log: SILENT_LOG, defaultTimeoutMs: 3_000 });
     await client.connect();
@@ -302,17 +305,24 @@ describe("S6 + LAQ-SEC-010: a TCP daemon and its client authenticate EACH OTHER"
 // ── Client↔daemon parity: the two use the SAME exported helper ────────────
 
 describe("S6: client and daemon derive the SAME port from the SAME helper", () => {
-  it("daemon/index.ts imports resolveTcpPort from daemon-spawn (single source of truth)", async () => {
+  it("daemon/index.ts takes its socket, transport and port from daemonListenPlan in daemon-spawn (single source of truth), whose port is resolveTcpPort's", async () => {
     const fs = await import("node:fs");
     const url = await import("node:url");
     const path = await import("node:path");
     const here = path.dirname(url.fileURLToPath(import.meta.url));
     const daemonSrc = fs.readFileSync(path.join(here, "..", "src", "daemon", "index.ts"), "utf8");
-    // The daemon must import the shared port + token-path helpers, not redefine
-    // its own — that parity is what prevents a client/daemon port split.
-    expect(daemonSrc).toMatch(/import\s*\{[^}]*resolveTcpPort[^}]*\}\s*from\s*["']\.\.\/mcp-client\/daemon-spawn\.js["']/);
+    // The daemon must import the shared listen-plan + token-path helpers, not
+    // redefine its own — that parity is what prevents a client/daemon split.
+    expect(daemonSrc).toMatch(/import\s*\{[^}]*daemonListenPlan[^}]*\}\s*from\s*["']\.\.\/mcp-client\/daemon-spawn\.js["']/);
     expect(daemonSrc).toContain("resolveDaemonTokenPath");
-    // And it must call resolveTcpPort() rather than binding the flat constant.
-    expect(daemonSrc).toMatch(/tcpPort\s*=\s*\([^)]*\)\s*\?\s*resolveTcpPort\(\)/);
+    // Its socket path, transport and port come from that plan, and nowhere else.
+    expect(daemonSrc).toMatch(/const\s*\{\s*socketPath,\s*useUds,\s*tcpPort,\s*socketTooLong\s*\}\s*=\s*daemonListenPlan\(process\.env,\s*process\.platform\)/);
+    expect(daemonSrc).not.toMatch(/process\.env\.LAQRUMCODE_DAEMON_(PORT|TRANSPORT|SOCKET)\b/);
+    // The plan's port, when TCP is the transport, is the client's (the per-user
+    // port, or the override verbatim), never the flat constant.
+    for (const env of [{ HOME: "/home/u", LAQRUMCODE_DAEMON_TRANSPORT: "tcp" }, { HOME: "/home/u", LAQRUMCODE_DAEMON_PORT: "23456" }, { HOME: "/home/u" }]) {
+      const plan = daemonListenPlan(env, "win32");
+      expect(plan.tcpPort).toBe(resolveTcpPort(env));
+    }
   });
 });

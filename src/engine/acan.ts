@@ -112,7 +112,7 @@ function acquireTrainingLock(lockPath: string): (() => void) | null {
         try { unlinkSync(lockPath); } catch { /* may already be gone */ }
       };
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      if ((e as NodeJS.ErrnoException | null | undefined)?.code !== "EEXIST") throw e;
       return null;
     }
   };

@@ -21,6 +21,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { readFileSync, existsSync } from "node:fs";
 import { log } from "./log.js";
+import { errorMessage } from "./errors.js";
 export const REDACTION_PLACEHOLDER = "[redacted-secret-pattern]";
 /**
  * Value guard shared by the key=value style patterns below (env assignments,
@@ -207,7 +208,7 @@ export function parsePrivacyConfig(raw) {
                 cfg.redactPatterns.push(new RegExp(body, ci ? "gi" : "g"));
             }
             catch (e) {
-                log.warn(`[privacy] ignoring invalid redact_pattern ${JSON.stringify(p)}: ${e.message}`);
+                log.warn(`[privacy] ignoring invalid redact_pattern ${JSON.stringify(p)}: ${errorMessage(e)}`);
             }
         }
     }
@@ -231,7 +232,7 @@ export function loadPrivacyConfig(force = false) {
             cfg = parsePrivacyConfig(JSON.parse(readFileSync(path, "utf-8")));
         }
         catch (e) {
-            log.warn(`[privacy] failed to parse ${path} (${e.message}) — using built-in secret patterns only`);
+            log.warn(`[privacy] failed to parse ${path} (${errorMessage(e)}) — using built-in secret patterns only`);
         }
     }
     cached = cfg;

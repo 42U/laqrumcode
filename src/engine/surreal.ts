@@ -2,7 +2,7 @@ import { Surreal, RecordId } from "surrealdb";
 import { MAX_WORK_ATTEMPTS } from "./work-queue.js";
 import { randomUUID, createHash } from "node:crypto";
 import type { SurrealConfig } from "./config.js";
-import { swallow, isUniqueViolation, safeId, RECORD_ID_RE } from "./errors.js";
+import { errorMessage, swallow, isUniqueViolation, safeId, RECORD_ID_RE } from "./errors.js";
 import { log } from "./log.js";
 import { loadSchema } from "./schema-loader.js";
 import { parseDatetimeMs } from "./observability.js";
@@ -809,12 +809,12 @@ export class SurrealStore {
         }
         if (attempt < MAX_ATTEMPTS) {
           log.warn(
-            `[surreal] schema apply failed (attempt ${attempt}/${MAX_ATTEMPTS}); retrying: ${(e as Error).message}`,
+            `[surreal] schema apply failed (attempt ${attempt}/${MAX_ATTEMPTS}); retrying: ${errorMessage(e)}`,
           );
           await new Promise((r) => setTimeout(r, BACKOFF_MS[attempt - 1]));
         } else {
           log.error(
-            `[surreal] schema apply failed after ${MAX_ATTEMPTS} attempts — store stays UNAVAILABLE (degraded): ${(e as Error).message}`,
+            `[surreal] schema apply failed after ${MAX_ATTEMPTS} attempts — store stays UNAVAILABLE (degraded): ${errorMessage(e)}`,
           );
         }
       }
@@ -1035,7 +1035,7 @@ export class SurrealStore {
               await this.applySchemaWithRetry();
             } catch (e) {
               if (!this.shutdownFlag) log.error(
-                `[surreal] reconnect schema re-apply failed — store stays degraded until next heal: ${(e as Error).message}`,
+                `[surreal] reconnect schema re-apply failed — store stays degraded until next heal: ${errorMessage(e)}`,
               );
             }
             // Closed while the schema was being applied: not a re-apply that
@@ -1099,7 +1099,7 @@ export class SurrealStore {
     try {
       await raceWithDeadline(this.db.query(provision), 30_000, "SurrealDB ns/db provision");
     } catch (e) {
-      if (!this.shutdownFlag) log.warn(`[surreal] ns/db provision (DEFINE IF NOT EXISTS) failed; proceeding to schema apply: ${(e as Error).message}`);
+      if (!this.shutdownFlag) log.warn(`[surreal] ns/db provision (DEFINE IF NOT EXISTS) failed; proceeding to schema apply: ${errorMessage(e)}`);
     }
     if (this.shutdownFlag) throw new Error(STORE_CLOSED_NOT_SENT);
     // Generous fixed deadline so schema DDL over a wedged server fails this

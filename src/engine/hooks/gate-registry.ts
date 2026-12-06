@@ -20,6 +20,7 @@ import { shouldHookRun } from "./profile.js";
 import { isProtectedConfigFile } from "./config-protection.js";
 import { checkFileEditGate, checkBashGate } from "./edit-gates.js";
 import { log } from "../log.js";
+import { errorMessage } from "../errors.js";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -201,7 +202,7 @@ function loadConfigGates(): void {
       try {
         re = new RegExp(entry.match.pattern);
       } catch (e) {
-        log.warn(`[gate-registry] gate "${entry.id}": invalid regex: ${(e as Error).message}`);
+        log.warn(`[gate-registry] gate "${entry.id}": invalid regex: ${errorMessage(e)}`);
         continue;
       }
 
@@ -237,7 +238,7 @@ function loadConfigGates(): void {
       log.info(`[gate-registry] loaded ${loaded} config gate(s) from ${configPath}`);
     }
   } catch (e) {
-    log.warn(`[gate-registry] failed to load ${configPath}: ${(e as Error).message}`);
+    log.warn(`[gate-registry] failed to load ${configPath}: ${errorMessage(e)}`);
   }
 }
 

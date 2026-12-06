@@ -5,8 +5,8 @@
  * and the runbook pointed at a dedup with nothing to dedup. Flagged tables are
  * now re-verified against INFO FOR TABLE and un-flagged when the index exists.
  */
-import { describe, it, expect } from "vitest";
-import { mkdtempSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ensureEdgeIndexes, indexExists, pendingFlagPath, GUARDED_EDGE_TABLES } from "../src/engine/edge-indexes.js";
@@ -42,8 +42,13 @@ describe("indexExists", () => {
 });
 
 describe("ensureEdgeIndexes — flagged tables", () => {
+  // The flag directories the tests make under the OS temp directory, removed after each.
+  const dirs: string[] = [];
+  const flagDir = () => { const d = mkdtempSync(join(tmpdir(), "laq-edge-")); dirs.push(d); return d; };
+  afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
   it("clears a stale flag when the index turns out to exist, and removes the flag file", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "laq-edge-"));
+    const dir = flagDir();
     writeFileSync(pendingFlagPath(dir), JSON.stringify({ related_to: "2026-09-22 | DEFINE INDEX related_to timed out after 15000ms" }));
     const { store } = fakeStore(new Set(["related_to"]));
     const r = await ensureEdgeIndexes(store, dir);
@@ -54,7 +59,7 @@ describe("ensureEdgeIndexes — flagged tables", () => {
   });
 
   it("keeps a table flagged only when the index is verified missing", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "laq-edge-"));
+    const dir = flagDir();
     writeFileSync(pendingFlagPath(dir), JSON.stringify({ related_to: "old | duplicates", owns: "old | timed out" }));
     // owns exists (stale flag); related_to genuinely has no index and its DEFINE fails.
     const { store } = fakeStore(new Set(["owns"]), new Set(["related_to"]));

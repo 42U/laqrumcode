@@ -11,7 +11,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { readFile, mkdtemp } from "node:fs/promises";
+import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +35,8 @@ const ROLLBACK = join(REPO, "scripts", "rollback-soul-v2.mjs");
 
 let store: SurrealStore | undefined;
 let state: any;
+// The cache directory beforeAll makes under the OS temp directory, removed by afterAll.
+let cacheDir: string | undefined;
 
 async function run(script: string, args: string[]): Promise<{ code: number; out: string }> {
   try {
@@ -66,7 +68,7 @@ beforeAll(async () => {
     return;
   }
   await store.queryExec(await readFile(join(REPO, "src", "engine", "schema.surql"), "utf8"));
-  const cacheDir = await mkdtemp(join(tmpdir(), "soulmig-"));
+  cacheDir = await mkdtemp(join(tmpdir(), "soulmig-"));
   state = { store, embeddings: { isAvailable: () => false, embed: async () => [] }, config: { paths: { cacheDir } } };
 }, 60_000);
 
@@ -74,6 +76,7 @@ afterAll(async () => {
   if (!store) return;
   try { await store.queryExec(`REMOVE DATABASE ${TEST_DB}`); } catch { /* ok */ }
   try { await store.dispose(); } catch { /* ok */ }
+  if (cacheDir) await rm(cacheDir, { recursive: true, force: true });
 }, 15_000);
 
 beforeEach(async () => {

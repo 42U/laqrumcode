@@ -98,10 +98,10 @@ describe("R3: detached pending-task drain on shutdown", () => {
 
 // 0.9.4: the hooks in flight, the turn writes and the session ends under way
 // are pending tasks too, and both shutdowns wait for them before the stores
-// are closed: the daemon through runGracefulExit (its order and budget are
-// tested in graceful-exit.test.ts), the single-process server through
-// drainAndShutdown. Nothing here can run a whole graceful exit, so these read
-// the two call sites.
+// are closed: the daemon through runGracefulExit, the single-process server
+// through runSingleProcessExit (their order and budget are tested in
+// graceful-exit.test.ts). Nothing here can run a whole graceful exit, so
+// these read the two call sites.
 describe("the shutdowns drain before they close (0.9.4)", () => {
   const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
   // A checkout may have CRLF line endings (Windows).
@@ -118,7 +118,8 @@ describe("the shutdowns drain before they close (0.9.4)", () => {
     expect(body).toMatch(/const watchdog = setTimeout\(\(\) => \{[\s\S]*?\}, WATCHDOG_MS\);/);
     const code = codeOf(body);
     expect(code).toContain("await runGracefulExit({");
-    expect(code).toContain("beginShutdown: () => { globalState?.beginShutdown(); },");
+    // The supervisor is stood down also when the state's beginShutdown throws.
+    expect(code).toContain("beginShutdown: () => { try { globalState?.beginShutdown(); } finally { standDownSurrealSupervisor(); } },");
     expect(code).toMatch(/stopHooks: async \(\) => \{\s*try \{ await stopHttpApi\(\); \}/);
     expect(code).toContain("stopExtractor: (graceMs) => stopDrainScheduler(graceMs)");
     expect(code).toMatch(/closeRpc: \(timeoutMs\) => server\.close\(\{\s*drainTimeoutMs: Math\.max\(0, timeoutMs - RPC_SOCKET_END_GRACE_MS\),\s*endGraceMs: RPC_SOCKET_END_GRACE_MS,\s*\}\)/);
@@ -135,15 +136,37 @@ describe("the shutdowns drain before they close (0.9.4)", () => {
     expect(code).not.toMatch(/globalState\.drainAndShutdown\(/);
   });
 
-  it("the single-process server drains before it closes, as the daemon does", () => {
+  it("the single-process server exits through the same steps, within the same watchdog, once", () => {
     const src = source("src", "mcp-server.ts");
     const start = src.indexOf("async function shutdown(): Promise<void> {");
     expect(start).toBeGreaterThan(-1);
     const end = src.indexOf("\n}\n", start);
     expect(end).toBeGreaterThan(start);
-    const body = src.slice(start, end);
-    expect(body).toContain("await globalState.drainAndShutdown();");
-    const code = codeOf(body);
-    expect(code).not.toMatch(/globalState\.shutdown\(/);
+    const code = codeOf(src.slice(start, end));
+    expect(src).toContain("const SHUTDOWN_WATCHDOG_MS = 8_000;");
+    expect(code).toMatch(/^\s*if \(shutdownBegun\) return new Promise<void>\(\(\) => \{/m);
+    expect(code).toContain("await runSingleProcessExit({");
+    expect(code).toContain("state: globalState,");
+    expect(code).toContain("standDownSupervisor: standDownSurrealSupervisor,");
+    expect(code).toMatch(/stopHooks: async \(\) => \{\s*try \{ await stopHttpApi\(\); \}/);
+    expect(code).toContain("stopExtractor: (graceMs) => stopDrainScheduler(graceMs)");
+    expect(code).toContain("releaseDatabase: () => { shutdownManagedSurreal(); },");
+    expect(code).toContain("exit: (code) => process.exit(code),");
+    expect(code).toMatch(/watchdogMs: SHUTDOWN_WATCHDOG_MS,\s*closeReserveMs: STORE_CLOSE_TIMEOUT_MS \+ 1_000,\s*extractorGraceMs: DRAIN_SHUTDOWN_KILL_GRACE_MS,/);
+    // Nothing is stopped or closed outside those steps.
+    expect(code).not.toMatch(/globalState\.(shutdown|awaitPendingTasks|beginShutdown)\(/);
+    for (const call of [/stopHttpApi\(/g, /stopDrainScheduler\(/g, /shutdownManagedSurreal\(/g]) {
+      expect(code.match(call), String(call)).toHaveLength(1);
+    }
+  });
+
+  it("the single-process server launches no extractor, from before it takes hooks", () => {
+    const code = codeOf(source("src", "mcp-server.ts"));
+    const off = code.indexOf("disableDrainLaunches();");
+    expect(off).toBeGreaterThan(-1);
+    expect(off).toBeLessThan(code.indexOf('registerHookHandler("session-end", handleSessionEnd);'));
+    expect(off).toBeLessThan(code.indexOf("await startHttpApi("));
+    // The daemon launches them.
+    expect(codeOf(source("src", "daemon", "index.ts"))).not.toContain("disableDrainLaunches");
   });
 });

@@ -16,6 +16,7 @@ import { createServer, type Socket } from "node:net";
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { unixSocketPathFits } from "../src/shared/net.js";
 
 /** Regression for v0.7.40 recovery helpers — extracted from
  *  introspect.ts migrate handlers so the recovery primitives are
@@ -518,7 +519,9 @@ describe("scripts/live-fire.mjs and the project repair", () => {
   }
   const migrationsOf = (calls: Call[]) => calls.filter((c) => c.method === "tool.introspect" && c.action === "migrate").map((c) => c.filter);
   // A socket path is a named pipe on Windows, which the script's own check for its socket does not find.
-  const itRun = it.skipIf(process.platform === "win32");
+  // Skipped too where the stand-in's socket path (mkdtemp's six characters
+  // included) is too long for a Unix socket: TMPDIR is too long there.
+  const itRun = it.skipIf(process.platform === "win32" || !unixSocketPathFits(join(tmpdir(), "lf-XXXXXX", "d.sock")));
 
   itRun("run against a stand-in daemon without being asked, the script does not request the project repair, says so, and makes its other calls to the last", async () => {
     for (const repair of [undefined, "", "0", "true"]) {

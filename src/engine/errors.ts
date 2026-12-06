@@ -37,12 +37,25 @@ const DEBUG = process.env.LAQRUMCODE_DEBUG === "1";
 export const RECORD_ID_RE = /^[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z0-9_]+$/;
 
 /**
- * Internal: extract a printable message from any thrown value. Used by the
- * three swallow variants so the "Error vs unknown vs null" coercion lives in
- * exactly one place.
+ * A printable message from any thrown value: an Error's message, the message
+ * of an object that has one, "unknown" for undefined or null, the value as
+ * text otherwise. Used by the three swallow variants and by every catch that
+ * reports what it caught, so the "Error vs unknown vs null" coercion lives in
+ * exactly one place. It never throws: until 0.9.4 those catches read
+ * `(e as Error).message`, which throws on undefined or null, and a catch
+ * meant to log and go on threw instead (a step of the exit that failed so
+ * stopped the exit).
  */
-function errMsg(err: unknown): string {
-  return err instanceof Error ? err.message : String(err ?? "unknown");
+export function errorMessage(err: unknown): string {
+  try {
+    if (err instanceof Error) return err.message;
+    const message = (err as { message?: unknown } | null | undefined)?.message;
+    return String(message ?? err ?? "unknown");
+  } catch {
+    // A value that cannot be made text (no prototype, a toString or a
+    // message getter that throws).
+    return "unknown";
+  }
 }
 
 /**
@@ -76,7 +89,7 @@ export function isUniqueViolation(err: unknown): boolean {
  */
 function swallow(context: string, err?: unknown): void {
   if (!DEBUG) return;
-  log.debug(`[swallow] ${context}: ${errMsg(err)}`);
+  log.debug(`[swallow] ${context}: ${errorMessage(err)}`);
 }
 
 /**
@@ -84,7 +97,7 @@ function swallow(context: string, err?: unknown): void {
  * Use for unexpected-but-recoverable issues (DB failures, compaction failures).
  */
 swallow.warn = function swallowWarn(context: string, err?: unknown): void {
-  log.warn(`${context}: ${errMsg(err)}`);
+  log.warn(`${context}: ${errorMessage(err)}`);
 };
 
 /**
@@ -99,7 +112,7 @@ swallow.error = function swallowError(context: string, err?: unknown): void {
     const firstFrame = err.stack.split(/\r?\n/).find(l => l.trimStart().startsWith("at "));
     if (firstFrame) detail = ` (${firstFrame.trim()})`;
   }
-  log.error(`${context}: ${errMsg(err)}${detail}`);
+  log.error(`${context}: ${errorMessage(err)}${detail}`);
 };
 
 export { swallow };

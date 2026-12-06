@@ -27,7 +27,7 @@ vi.mock("../src/engine/redact.js", async (importActual) => {
 });
 
 import { MCP_TOOLS, WRITE_TOOLS, READ_TOOLS, WRITE_TOOL_IDENTIFIER_FIELDS, READ_TOOL_IDENTIFIER_FIELDS, READ_TOOL_QUERY_FIELDS, type McpToolName } from "../src/shared/tool-defs.js";
-import { runGuardedTool, redactToolArgs, identifierFields, REDACT_MAX_DEPTH, REDACT_MAX_NODES } from "../src/engine/write-guard.js";
+import { runGuardedTool, redactToolArgs, identifierFields, REDACT_MAX_DEPTH, REDACT_MAX_NODES, type GuardedToolResult } from "../src/engine/write-guard.js";
 import { REDACTION_PLACEHOLDER } from "../src/engine/redact.js";
 import { handleRecordFinding } from "../src/tools/record-finding.js";
 import { handleCoreMemory } from "../src/tools/core-memory.js";
@@ -273,7 +273,7 @@ describe("canary through the guarded dispatcher, per write tool", () => {
         // (it used to be renamed to the placeholder) and nothing runs.
         const refusedForIdentifier = variant === "all" && (WRITE_TOOL_IDENTIFIER_FIELDS[name] ?? []).length > 0;
         if (refusedForIdentifier) {
-          expect(res.isError).toBe(true);
+          expect((res as GuardedToolResult).isError).toBe(true);
           expect(res.content[0].text).toMatch(/^Refused: ".+" (is an identifier|are identifiers)/);
           expect(calls).toEqual([]);
         }
@@ -422,7 +422,7 @@ describe("runGuardedTool behaviour", () => {
       const handler = vi.fn(async () => ({ content: [{ type: "text" as const, text: "stored" }] }));
       const res = await runGuardedTool("commit_work_results", { work_id: WORK_ID, ...args }, handler);
       expect(handler).not.toHaveBeenCalled();
-      expect(res.isError).toBe(true);
+      expect((res as GuardedToolResult).isError).toBe(true);
       expect(res.content[0].text).toMatch(/^Refused: /);
     }
   });
@@ -519,7 +519,7 @@ describe("identifier arguments are never rewritten (WRITE_TOOL_IDENTIFIER_FIELDS
         handler.mockClear();
         const res = await runGuardedTool(tool, argsWith(tool, field, `x-${CANARY}`), handler);
         expect(handler).not.toHaveBeenCalled();
-        expect(res.isError).toBe(true);
+        expect((res as GuardedToolResult).isError).toBe(true);
         expect(res.content[0].text).toContain(`"${field}"`);
         expect(res.content[0].text).toMatch(/never rewritten/);
         expect(has(res.content[0].text)).toBe(false);
@@ -531,7 +531,7 @@ describe("identifier arguments are never rewritten (WRITE_TOOL_IDENTIFIER_FIELDS
     const { state, session, calls } = recordingState();
     const name = "sk-ant-" + "helper" + "Q".repeat(20);
     const res = await runGuardedTool("create_skill", { name, description: "d", body: "a body that is long enough" }, (a) => handleCreateSkill(state, session, a));
-    expect(res.isError).toBe(true);
+    expect((res as GuardedToolResult).isError).toBe(true);
     expect(res.content[0].text).toMatch(/^Refused: "name" is an identifier that holds secret-shaped text/);
     expect(res.content[0].text).not.toMatch(/kebab-case/);
     expect(calls).toEqual([]);
@@ -544,7 +544,7 @@ describe("identifier arguments are never rewritten (WRITE_TOOL_IDENTIFIER_FIELDS
     expect(seen?.results).toEqual(results);
     // A secret-shaped key refuses the call instead.
     const res = await runGuardedTool("commit_work_results", { work_id: WORK_ID, results: { [CANARY]: "v" } }, async () => ({ content: [] }));
-    expect(res.isError).toBe(true);
+    expect((res as GuardedToolResult).isError).toBe(true);
     expect(res.content[0].text).toMatch(/object key/);
     expect(has(res.content[0].text)).toBe(false);
   });

@@ -24,7 +24,7 @@ vi.mock("../src/engine/redact.js", async (importActual) => {
 });
 
 import { SECRET_PATTERNS, redactSecrets } from "../src/engine/redact.js";
-import { runGuardedTool, MAX_GUARDED_ARGS_CHARS } from "../src/engine/write-guard.js";
+import { runGuardedTool, MAX_GUARDED_ARGS_CHARS, type GuardedToolResult } from "../src/engine/write-guard.js";
 
 /** Repeated units (the reviewer's rev-c/redos.mjs set, then additions). */
 const UNITS: Record<string, string> = {
@@ -170,7 +170,7 @@ describe("the tool boundary end to end", () => {
       const res = await runGuardedTool(tool, args as Record<string, unknown>, handler);
       expect(handler, tool).not.toHaveBeenCalled();
       expect(spy, tool).not.toHaveBeenCalled();
-      expect(res.isError).toBe(true);
+      expect((res as GuardedToolResult).isError).toBe(true);
       expect(res.content[0].text).toMatch(/^Refused: .*limit of 1 MB \(1,048,576 characters\)/);
     }
     // Just under the limit runs normally.

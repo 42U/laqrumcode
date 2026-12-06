@@ -60,8 +60,10 @@ export async function handleSessionStart(
   let briefing: string | undefined;
   let keptLines: number | null = null;
   const onKept = (n: number) => { keptLines = n; };
+  // The state the briefing was made for, whose wakeup it may carry.
+  const used: { session?: SessionState } = {};
   try {
-    briefing = await computeSessionStartBriefing(state, payload);
+    briefing = await computeSessionStartBriefing(state, payload, used);
     parts = buildHookParts(briefing, {
       maxParts: 1 + EXTRA_PARTS["session-start"],
       wrap: wrapSessionStartPart,
@@ -85,7 +87,11 @@ export async function handleSessionStart(
     return makeHookOutput("SessionStart", parts[0]);
   } finally {
     turn.deliver(parts);
-    const session = typeof state.getSession === "function" ? state.getSession(sessionId) : undefined;
+    // Settled on the state the briefing was made for. Until 0.9.4 it was the
+    // state in memory for the id by now, which can be a later run's (whose
+    // wakeup this start then settled while that run's hook delivered it) or
+    // none (this one's was then never settled).
+    const session = used.session;
     if (session?._wakeupInContext) {
       const slow = Date.now() - startedAt > SESSION_START_DELIVERY_BUDGET_MS;
       if (!settleWakeupDelivery(session, briefing, keptLines, slow)) {
@@ -134,7 +140,14 @@ function commitRun(
   if (cwd !== undefined) session.cwd = cwd;
   if (projectId !== undefined) session.projectId = projectId;
   if (made.taskId !== undefined) session.taskId = made.taskId;
-  if (made.rowId !== undefined) session.surrealSessionId = made.rowId;
+  // A row the store answered with no id (logged by the caller) does not take
+  // the place of the row the state has: with none, its next prompt would look
+  // the conversation's newest up, which can be the row of a run whose end is
+  // at work.
+  if (made.rowId) session.surrealSessionId = made.rowId;
+  // With its row, a state made during an end no longer needs the state made
+  // before it (SessionState.duringEnd), and does not keep it in memory.
+  if (session.surrealSessionId) session.duringEnd = undefined;
   return session;
 }
 
@@ -156,6 +169,7 @@ export function makeSessionStartPartHandler(index: number) {
 async function computeSessionStartBriefing(
   state: GlobalPluginState,
   payload: Record<string, unknown>,
+  used: { session?: SessionState },
 ): Promise<string | undefined> {
   const sessionId = (payload.session_id as string) ?? "default";
   // A session start that comes while this id's end is still running is the
@@ -204,6 +218,14 @@ async function computeSessionStartBriefing(
       // the session once a hook reports its cwd.
       if (typeof payload.cwd === "string" && payload.cwd) made.cwd = payload.cwd;
       const cwd = made.cwd || looked.cwd || state.workspaceDir || "";
+      // Counted on the looked-up state until the pillars are given: a prompt
+      // that makes the run's row meanwhile waits for this start, and does not
+      // take the row the conversation's lookup returns once this start has
+      // begun, since this start gives its row to the next run's state if the
+      // run's end begins first (user-prompt-submit.ts, rowForPrompt). A
+      // compaction's start is not counted: it is the same run, and its row
+      // is that run's whenever the end begins (commitRun).
+      const startMade = payload.source === "compact" ? () => {} : looked.beginStart();
       try {
         const agentId = made.agentId = await store.ensureAgent("laqrumcode", "claude");
         let projectName = "(no project)";
@@ -231,7 +253,11 @@ async function computeSessionStartBriefing(
 
         made.rowId = await store.createSession(agentId, sessionId, projectId || undefined);
       } finally {
-        session = commitRun(state, sessionId, looked, made, payload.source === "compact");
+        try {
+          session = commitRun(state, sessionId, looked, made, payload.source === "compact");
+        } finally {
+          startMade();
+        }
       }
       // Loud-fail if createSession resolved to an empty string. SurrealDB
       // returning NONE that gets coerced silently leaves this field empty
@@ -241,8 +267,8 @@ async function computeSessionStartBriefing(
       // origin; we do NOT throw — the session proceeds in degraded mode
       // rather than killing all hooks for the session. The error is the
       // diagnostic signal.
-      if (!session.surrealSessionId) {
-        log.error(`[session-start] store.createSession returned empty surrealSessionId for session=${sessionId}; downstream commits will fail`);
+      if (!made.rowId) {
+        log.error(`[session-start] store.createSession returned empty surrealSessionId for session=${sessionId}; ${session.surrealSessionId ? `the session keeps its row ${session.surrealSessionId}` : "downstream commits will fail"}`);
       }
       await store.markSessionActive(session.surrealSessionId)
         .catch(e => swallow.warn("sessionStart:markActive", e));
@@ -399,6 +425,7 @@ async function computeSessionStartBriefing(
   // it (context-assembler.ts), so it is never lost and normally never doubled.
   const wakeupClean = wakeupText ? stripStructuralTags(wakeupText) : null;
   if (wakeupClean && payload.laqrumcode_drain_session !== true) session._wakeupInContext = wakeupClean;
+  used.session = session;
 
   // The briefing is built from STORED text (previous-session turns, handoff
   // notes, monologues). Like every other injection of stored text it must go

@@ -44,3 +44,7 @@ export declare function wrapContextPart(body: string, index: number, total: numb
 export declare function handleUserPromptSubmit(state: GlobalPluginState, payload: Record<string, unknown>): Promise<HookResponse>;
 /** Handler for the "-part-N" commands: part N+1 of the same turn, or nothing. */
 export declare function makeUserPromptPartHandler(index: number): (_state: GlobalPluginState, payload: Record<string, unknown>) => Promise<HookResponse>;
+/** How long a prompt that makes its run's row waits for a session start of
+ *  the run that is making the run's pillars (rowForPrompt): the row that
+ *  start makes is the run's. Past this the prompt makes a row of its own. */
+export declare const START_ROW_WAIT_MS = 5000;

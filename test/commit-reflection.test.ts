@@ -146,7 +146,7 @@ describe("commitKnowledge — reflection kind", () => {
         kind: "reflection",
         text: "Clean reflection text.",
         sessionId: "kc-uuid-1",
-        // @ts-expect-error testing runtime guard for JS callers
+        // An empty value: the runtime guard for JS callers.
         surrealSessionId: "",
       }),
     ).rejects.toThrow(/surrealSessionId is required/);

@@ -31,6 +31,17 @@
  */
 export declare const RECORD_ID_RE: RegExp;
 /**
+ * A printable message from any thrown value: an Error's message, the message
+ * of an object that has one, "unknown" for undefined or null, the value as
+ * text otherwise. Used by the three swallow variants and by every catch that
+ * reports what it caught, so the "Error vs unknown vs null" coercion lives in
+ * exactly one place. It never throws: until 0.9.4 those catches read
+ * `(e as Error).message`, which throws on undefined or null, and a catch
+ * meant to log and go on threw instead (a step of the exit that failed so
+ * stopped the exit).
+ */
+export declare function errorMessage(err: unknown): string;
+/**
  * SurrealDB UNIQUE-index violation detector.
  *
  * Detection layers (most specific first):

@@ -27,7 +27,7 @@ describe("getSessionTurnsRich — null/undefined id filtering", () => {
       pass: "p",
     } as any);
     // Stub queryFirst directly — the method under test calls it once.
-    vi.spyOn(store as any, "queryFirst").mockImplementation(
+    vi.spyOn(store as unknown as { queryFirst: (sql: string, bindings?: Record<string, unknown>) => Promise<unknown[]> }, "queryFirst").mockImplementation(
       async (_sql: string, _bindings?: Record<string, unknown>) => rawRows,
     );
     return store;

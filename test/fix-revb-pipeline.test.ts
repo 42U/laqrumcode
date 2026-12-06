@@ -532,7 +532,7 @@ describe("finding 10: SessionStart of a drain session creates no project / task 
       const sessions = new Map<string, Record<string, unknown>>();
       const state = {
         store, embeddings: { isAvailable: () => false }, workspaceDir: dir, config: { paths: { cacheDir: dir } },
-        getOrCreateSession: (id: string) => { if (!sessions.has(id)) sessions.set(id, { sessionId: id }); return sessions.get(id); },
+        getOrCreateSession: (id: string) => { if (!sessions.has(id)) sessions.set(id, { sessionId: id, beginStart: () => () => {} }); return sessions.get(id); },
       } as unknown as GlobalPluginState;
       await handleSessionStart(state, { session_id: "drain-1", cwd: dir, laqrumcode_drain_session: true });
       for (const m of ["ensureProjectByRoot", "createTask", "createSession", "ensureAgent"]) expect(calls, m).not.toContain(m);

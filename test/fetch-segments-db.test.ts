@@ -13,7 +13,7 @@
  * Skips cleanly when no test database is reachable.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
-import { readFile, mkdtemp } from "node:fs/promises";
+import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +34,8 @@ const SCHEMA = resolve(HERE, "..", "src", "engine", "schema.surql");
 
 let store: SurrealStore | undefined;
 let state: any;
+// The cache directory beforeAll makes under the OS temp directory, removed by afterAll.
+let cacheDir: string | undefined;
 
 beforeAll(async () => {
   store = new SurrealStore({
@@ -53,7 +55,7 @@ beforeAll(async () => {
     return;
   }
   await store.queryExec(await readFile(SCHEMA, "utf8"));
-  const cacheDir = await mkdtemp(join(tmpdir(), "fetchseg-"));
+  cacheDir = await mkdtemp(join(tmpdir(), "fetchseg-"));
   state = { store, embeddings: { isAvailable: () => false, embed: async () => [] }, config: { paths: { cacheDir } } };
 }, 60_000);
 
@@ -61,6 +63,7 @@ afterAll(async () => {
   if (!store) return;
   try { await store.queryExec(`REMOVE DATABASE ${TEST_DB}`); } catch { /* ok */ }
   try { await store.dispose(); } catch { /* ok */ }
+  if (cacheDir) await rm(cacheDir, { recursive: true, force: true });
 }, 15_000);
 
 beforeEach(async () => {

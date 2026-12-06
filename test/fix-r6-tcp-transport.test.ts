@@ -21,7 +21,7 @@
  */
 import { describe, it, expect, afterEach } from "vitest";
 import { createServer, type Server } from "node:net";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,6 +32,7 @@ import {
   resolveTcpPort,
 } from "../src/mcp-client/daemon-spawn.js";
 import { IpcClient } from "../src/mcp-client/ipc-client.js";
+import { unixSocketPathFits } from "../src/shared/net.js";
 import { DEFAULT_DAEMON_TCP_PORT, PROTOCOL_VERSION } from "../src/shared/ipc-types.js";
 import { DaemonAuth } from "../src/daemon/mutual-auth.js";
 
@@ -122,10 +123,20 @@ describe("R6: resolveTransport mirrors the daemon's useUds decision", () => {
   });
 
   it("picks uds by default on linux/macOS", () => {
-    expect(resolveTransport({}, "linux")).toBe("uds");
-    expect(resolveTransport({}, "darwin")).toBe("uds");
+    expect(resolveTransport({ HOME: "/home/u" }, "linux")).toBe("uds");
+    expect(resolveTransport({ HOME: "/home/u" }, "darwin")).toBe("uds");
     // A non-"tcp" value is treated as uds (matches the daemon's strict === check).
-    expect(resolveTransport({ LAQRUMCODE_DAEMON_TRANSPORT: "" }, "linux")).toBe("uds");
+    expect(resolveTransport({ HOME: "/home/u", LAQRUMCODE_DAEMON_TRANSPORT: "" }, "linux")).toBe("uds");
+  });
+
+  it("picks tcp on linux/macOS when the socket path does not fit sun_path (the daemon's own home, or the path given)", () => {
+    const path = (bytes: number) => "/" + "s".repeat(bytes - 1);
+    expect([resolveTransport({}, "linux", path(107)), resolveTransport({}, "linux", path(108))]).toEqual(["uds", "tcp"]);
+    expect([resolveTransport({}, "darwin", path(103)), resolveTransport({}, "darwin", path(104))]).toEqual(["uds", "tcp"]);
+    // With no path given, the daemon's socket in the home of `env`: 85 bytes of
+    // home and "/.laqrumcode-daemon.sock" make 109.
+    expect(resolveTransport({ HOME: "/" + "h".repeat(84) }, "linux")).toBe("tcp");
+    expect(resolveTransport({ HOME: "/" + "h".repeat(82) }, "linux")).toBe("uds");
   });
 });
 
@@ -189,8 +200,31 @@ describe("R6: ensureDaemon returns a TCP endpoint under LAQRUMCODE_DAEMON_TRANSP
     process.env.HOME = home;
     process.env.USERPROFILE = home; // os.homedir() on Windows
 
-    const ep = await ensureDaemon({ log: SILENT_LOG, readyTimeoutMs: 3_000 });
+    // A cache of its own and no daemon script: whatever goes wrong, the test
+    // neither reads the real ~/.laqrumcode/cache nor spawns a daemon.
+    const ep = await ensureDaemon({ log: SILENT_LOG, readyTimeoutMs: 3_000, cacheDir: join(home, "cache"), daemonScriptPath: join(home, "no-daemon.js") });
 
+    expect(ep.spawned).toBe(false);
+    expect(ep.tcpHost).toBe("127.0.0.1");
+    expect(ep.tcpPort).toBe(fake.port);
+  });
+
+  it("with no opt-in, a home whose socket path does not fit gives a TCP endpoint too, as the daemon listens there", async () => {
+    fake = await startFakeDaemon({});
+    delete process.env.LAQRUMCODE_DAEMON_TRANSPORT;
+    process.env.LAQRUMCODE_DAEMON_PORT = String(fake.port);
+    const root = mkdtempSync(join(tmpdir(), "kc-r6-long-"));
+    home = root; // removed with everything in it
+    const longHome = join(root, "h".repeat(Math.max(1, 100 - Buffer.byteLength(root) - 1)));
+    mkdirSync(longHome);
+    writeFileSync(join(longHome, ".laqrumcode-daemon.token"), TEST_TOKEN, { mode: 0o600 });
+    process.env.HOME = longHome;
+    process.env.USERPROFILE = longHome;
+
+    const ep = await ensureDaemon({ log: SILENT_LOG, readyTimeoutMs: 3_000, cacheDir: join(root, "cache"), daemonScriptPath: join(root, "no-daemon.js") });
+
+    expect(ep.socketPath).toBe(join(longHome, ".laqrumcode-daemon.sock"));
+    expect(Buffer.byteLength(ep.socketPath)).toBeGreaterThan(107);
     expect(ep.spawned).toBe(false);
     expect(ep.tcpHost).toBe("127.0.0.1");
     expect(ep.tcpPort).toBe(fake.port);
@@ -216,9 +250,13 @@ describe("R6: ensureDaemon returns a UDS endpoint in default (linux/macOS) mode"
     delete process.env.LAQRUMCODE_DAEMON_TRANSPORT;
     dir = mkdtempSync(join(tmpdir(), "kc-r6-uds-"));
     const socketPath = join(dir, "d.sock");
+    if (!unixSocketPathFits(socketPath)) return ctx.skip(); // TMPDIR too long for a Unix socket path
     fake = await startFakeDaemon({ socketPath });
 
-    const ep = await ensureDaemon({ socketPath, log: SILENT_LOG, readyTimeoutMs: 3_000 });
+    // A cache of its own and no daemon script, as in the tests above: should
+    // the fast path not be taken, the test neither takes the real cache's
+    // spawn lock nor spawns a daemon.
+    const ep = await ensureDaemon({ socketPath, log: SILENT_LOG, readyTimeoutMs: 3_000, cacheDir: join(dir, "cache"), daemonScriptPath: join(dir, "no-daemon.js") });
 
     expect(ep.spawned).toBe(false);
     expect(ep.socketPath).toBe(socketPath);

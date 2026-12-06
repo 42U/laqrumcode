@@ -28,13 +28,14 @@ import { join, dirname } from "node:path";
 import { homedir, platform } from "node:os";
 import { randomBytes } from "node:crypto";
 import { applyGpuPin } from "./gpu-pin.js";
-import { resolveTcpPort, resolveDaemonTokenPath, readDaemonToken } from "../mcp-client/daemon-spawn.js";
+import { daemonListenPlan, resolveDaemonTokenPath, readDaemonToken } from "../mcp-client/daemon-spawn.js";
 import { DaemonAuth } from "./mutual-auth.js";
 import { ensureEdgeIndexes } from "../engine/edge-indexes.js";
 import { runBootstrapMaintenance } from "../engine/maintenance.js";
 import {
   PROTOCOL_VERSION,
-  DEFAULT_DAEMON_SOCKET_PATH,
+  resolveHomeDir,
+  resolveHookSocketPath,
   DAEMON_PID_FILE,
   type MetaHandshakeResponse,
   type MetaHealthResponse,
@@ -42,8 +43,9 @@ import {
 } from "../shared/ipc-types.js";
 import { DaemonServer, TcpPortInUseError } from "./server.js";
 import { log, trimInheritedLogIfOversized, LOG_ROTATE_CAP_BYTES } from "../engine/log.js";
+import { errorMessage } from "../engine/errors.js";
 import { parsePluginConfig } from "../engine/config.js";
-import { bootstrap, resolvePluginDir, shutdownManagedSurreal, assertSurrealTargetCredential } from "../engine/bootstrap.js";
+import { bootstrap, resolvePluginDir, shutdownManagedSurreal, standDownSurrealSupervisor, assertSurrealTargetCredential } from "../engine/bootstrap.js";
 import { SurrealStore, STORE_CLOSE_TIMEOUT_MS } from "../engine/surreal.js";
 import { EmbeddingService } from "../engine/embeddings.js";
 import { GlobalPluginState } from "../engine/state.js";
@@ -195,12 +197,12 @@ function pruneStalePluginCache(): void {
         rmSync(full, { recursive: true, force: true });
         log.info(`[daemon] pruned stale plugin cache: ${dir.name}`);
       } catch (e) {
-        log.warn(`[daemon] failed to prune ${dir.name}: ${(e as Error).message}`);
+        log.warn(`[daemon] failed to prune ${dir.name}: ${errorMessage(e)}`);
       }
     }
     log.info(`[daemon] pruned ${stale.length} stale version(s) from plugin cache, kept ${DAEMON_VERSION}`);
   } catch (e) {
-    log.warn(`[daemon] plugin cache prune failed: ${(e as Error).message}`);
+    log.warn(`[daemon] plugin cache prune failed: ${errorMessage(e)}`);
   }
 }
 
@@ -332,7 +334,7 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
         const reaped = globalState?.reapStaleSessions(undefined, isLive) ?? 0;
         if (reaped > 0) log.info(`[daemon] stale-session reaper: reaped ${reaped} idle session(s), ${globalState?.sessionCount ?? 0} remaining`);
       } catch (e) {
-        log.warn(`[daemon] stale-session reaper threw: ${(e as Error).message}`);
+        log.warn(`[daemon] stale-session reaper threw: ${errorMessage(e)}`);
       }
     }, SESSION_REAP_INTERVAL_MS);
     sessionReaperTimer.unref?.();
@@ -399,7 +401,7 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
     // attempt against a still-duplicated table can take seconds and must
     // never block boot; failures flag the table for the dedup migration.
     void ensureEdgeIndexes(store, config.paths.cacheDir).catch((e) =>
-      log.warn(`[daemon] ensureEdgeIndexes: ${(e as Error).message}`),
+      log.warn(`[daemon] ensureEdgeIndexes: ${errorMessage(e)}`),
     );
     log.info("[daemon] SurrealDB connected");
   } catch (err) {
@@ -446,7 +448,7 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
         await maintenanceStore.dispose().catch(() => {});
       }
     } catch (e) {
-      log.warn(`[daemon] maintenance connection init failed (using shared store): ${(e as Error).message}`);
+      log.warn(`[daemon] maintenance connection init failed (using shared store): ${errorMessage(e)}`);
       // A connect that succeeded before the schema apply failed would stay
       // open, unused, for the daemon's life.
       await maintenanceStore?.dispose().catch(() => {});
@@ -487,7 +489,7 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
     if (existsSync(config.reranker.modelPath)) {
       configureReranker(config.reranker.modelPath, resourceProfile);
       initReranker(config.reranker.modelPath).catch(e =>
-        log.warn(`[daemon] eager reranker init failed (will retry lazily): ${(e as Error).message}`),
+        log.warn(`[daemon] eager reranker init failed (will retry lazily): ${errorMessage(e)}`),
       );
       log.info(`[daemon] reranker configured with eager init (model at ${config.reranker.modelPath})`);
     } else {
@@ -522,8 +524,9 @@ async function initializeStack(getActiveClientCount?: () => number): Promise<voi
   registerHookHandler("task-created", handleTaskCreated);
   registerHookHandler("subagent-stop", handleSubagentStop);
 
-  const homeDir = process.env.HOME || process.env.USERPROFILE || homedir(); // never world-writable /tmp
-  const hookSocketPath = `${homeDir}/.laqrumcode-${process.pid}.sock`;
+  const homeDir = resolveHomeDir(); // never world-writable /tmp
+  // A path too long for a Unix socket makes startHttpApi listen on TCP.
+  const hookSocketPath = resolveHookSocketPath(process.pid);
   try {
     // The daemon holds the per-user singleton lock, so its token is the
     // authoritative one for the self-heal (http-api healAuthTokenFile).
@@ -603,7 +606,7 @@ function cmdlineLooksLikeLaqrumcodeDaemon(pid: number): boolean | null {
 function isPidAlive(pid: number): boolean {
   if (!Number.isFinite(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; }
-  catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+  catch (e) { return (e as NodeJS.ErrnoException | null | undefined)?.code === "EPERM"; }
 }
 
 /** Module-level: holds the daemon.pid fd for the daemon's lifetime so the
@@ -644,7 +647,7 @@ function acquireDaemonSingletonLock(): void {
       writeMarker(fd);
       return fd;
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "EEXIST") return null;
+      if ((e as NodeJS.ErrnoException | null | undefined)?.code === "EEXIST") return null;
       throw e;
     }
   };
@@ -674,7 +677,7 @@ function acquireDaemonSingletonLock(): void {
       if (Number.isFinite(n) && n > 0) holderPid = n;
     }
   } catch (e) {
-    log.warn(`[daemon] couldn't read existing pid file: ${(e as Error).message}`);
+    log.warn(`[daemon] couldn't read existing pid file: ${errorMessage(e)}`);
   }
 
   let stale = false;
@@ -782,7 +785,7 @@ function removeOwnPidFile(): void {
       log.warn(`[daemon] not removing pid file — owned by different daemon now`);
     }
   } catch (e) {
-    log.warn(`[daemon] couldn't remove pid file: ${(e as Error).message}`);
+    log.warn(`[daemon] couldn't remove pid file: ${errorMessage(e)}`);
   }
 }
 
@@ -834,7 +837,7 @@ function persistDaemonHandshakeToken(): void {
     try { writeSync(fd, token); } finally { closeSync(fd); }
     log.info(`[daemon] wrote per-user handshake token at ${path} (0600)`);
   } catch (e) {
-    log.warn(`[daemon] couldn't persist handshake token at ${path}: ${(e as Error).message} — clients will be unable to authenticate over TCP`);
+    log.warn(`[daemon] couldn't persist handshake token at ${path}: ${errorMessage(e)} — clients will be unable to authenticate over TCP`);
   }
 }
 
@@ -854,7 +857,7 @@ function removeOwnTokenFile(): void {
       log.warn(`[daemon] not removing token file — owned by a different daemon now`);
     }
   } catch (e) {
-    log.warn(`[daemon] couldn't remove token file: ${(e as Error).message}`);
+    log.warn(`[daemon] couldn't remove token file: ${errorMessage(e)}`);
   }
 }
 
@@ -878,11 +881,15 @@ async function main(): Promise<void> {
   // removeOwnPidFile() during graceful shutdown.
   acquireDaemonSingletonLock();
 
-  // Resolve socket / port from env with sensible defaults.
-  const socketPath = process.env.LAQRUMCODE_DAEMON_SOCKET ?? DEFAULT_DAEMON_SOCKET_PATH;
-
-  // Disable Unix socket if explicitly told to (Windows or paranoid setups).
-  const useUds = process.env.LAQRUMCODE_DAEMON_TRANSPORT !== "tcp" && process.platform !== "win32";
+  // Socket, transport and port: decided by daemonListenPlan, with the same
+  // functions the clients decide with (resolveDaemonTarget), so both sides
+  // agree. No Unix socket on Windows, under LAQRUMCODE_DAEMON_TRANSPORT=tcp,
+  // or when the socket path is too long for one (a long home directory: Node
+  // would bind it at its truncated prefix, where no client looks for it).
+  const { socketPath, useUds, tcpPort, socketTooLong } = daemonListenPlan(process.env, process.platform);
+  if (socketTooLong) {
+    log.warn(`[daemon] the socket path ${socketPath} is too long for a Unix socket here: listening on TCP instead`);
+  }
 
   // GH #13 (multi-user port collision): when UDS is the primary transport, do
   // NOT also bind a TCP port. The Unix socket already lives at a per-user path
@@ -898,9 +905,8 @@ async function main(): Promise<void> {
   // or the verbatim LAQRUMCODE_DAEMON_PORT override). The prior flat 18764 let a
   // 2nd OS user's client fast-path-ping that port and ADOPT this user's daemon
   // + private graph. Different accounts now land on different ports; the 0600
-  // handshake token below is the collision backstop.
-  const tcpPortEnv = process.env.LAQRUMCODE_DAEMON_PORT;
-  const tcpPort = (tcpPortEnv || !useUds) ? resolveTcpPort() : null;
+  // handshake token below is the collision backstop. (tcpPort above: the port
+  // when TCP is the transport or LAQRUMCODE_DAEMON_PORT is set, else null.)
 
   // S6: if we will serve over TCP, mint + persist the per-user handshake token
   // BEFORE server.listen() so it's already enforceable the instant the first
@@ -917,7 +923,7 @@ async function main(): Promise<void> {
   // resolved default is resourceProfile.idleTimeoutMs — 300_000ms (5 min) on
   // the "constrained" tier, 60_000ms (1 min) on "standard"/"generous" (see
   // resource-tier.ts). Override with LAQRUMCODE_DAEMON_IDLE_TIMEOUT_MS (ms;
-  // 0 = reap immediately; higher for shared-server / cron-driven setups where
+  // 0 = never reap (armIdleTimer arms no timer for 0); higher for shared-server / cron-driven setups where
   // intermittent clients don't want a cold-start penalty between disconnects).
   // The timer arms on listen() and on every disconnect-to-zero; it cancels on
   // every connect.
@@ -994,9 +1000,9 @@ async function main(): Promise<void> {
     // (graceful-exit.ts). Until 0.9.4 these steps ran one after the other,
     // and could take the whole budget before the store was closed.
     await runGracefulExit({
-      beginShutdown: () => { globalState?.beginShutdown(); },
+      beginShutdown: () => { try { globalState?.beginShutdown(); } finally { standDownSurrealSupervisor(); } },
       stopHooks: async () => {
-        try { await stopHttpApi(); } catch (e) { log.warn(`[daemon] stopHttpApi: ${(e as Error).message}`); }
+        try { await stopHttpApi(); } catch (e) { log.warn(`[daemon] stopHttpApi: ${errorMessage(e)}`); }
       },
       stopExtractor: (graceMs) => stopDrainScheduler(graceMs).catch(() => { /* best-effort on shutdown */ }),
       closeRpc: (timeoutMs) => server.close({
@@ -1006,7 +1012,7 @@ async function main(): Promise<void> {
       drainTasks: (timeoutMs) => (globalState ? globalState.awaitPendingTasks(timeoutMs) : Promise.resolve()),
       closeStores: async () => {
         if (!globalState) return;
-        try { await globalState.shutdown(); } catch (e) { log.warn(`[daemon] shutdown: ${(e as Error).message}`); }
+        try { await globalState.shutdown(); } catch (e) { log.warn(`[daemon] shutdown: ${errorMessage(e)}`); }
       },
     }, {
       deadline: shutdownDeadline,
@@ -1064,7 +1070,8 @@ async function main(): Promise<void> {
     supersedeGraceMs,
     onSupersedeDeadline: reaperExit(`supersede grace window (${Math.round(supersedeGraceMs / 1000)}s) elapsed with clients still attached`),
     // Fires when the idle timer expires (configurable via
-    // LAQRUMCODE_DAEMON_IDLE_TIMEOUT_MS, default 30min). Daemon has had zero
+    // LAQRUMCODE_DAEMON_IDLE_TIMEOUT_MS, default the resource tier's: 60s, or
+    // 300s on the constrained tier). Daemon has had zero
     // attached clients for the duration. Frees BGE-M3 + SurrealDB
     // connection so RAM isn't pinned indefinitely. Next client connect
     // triggers a fresh spawn via ensureDaemon.
@@ -1310,7 +1317,7 @@ async function main(): Promise<void> {
   // already rejects pending requests when sockets close, and an isolated
   // handler crash shouldn't take down the whole daemon.
   process.on("uncaughtException", (err) => {
-    log.error(`[daemon] uncaughtException — continuing: ${err.message}`, err);
+    log.error(`[daemon] uncaughtException — continuing: ${errorMessage(err)}`, err);
   });
   process.on("unhandledRejection", (reason) => {
     log.error(`[daemon] unhandledRejection — continuing:`, reason);
@@ -1370,7 +1377,7 @@ async function main(): Promise<void> {
 main().catch((err) => {
   log.error("[daemon] fatal error:", err);
   bootstrapPhase = "failed";
-  bootstrapError = { message: (err as Error).message, stack: (err as Error).stack };
+  bootstrapError = { message: errorMessage(err), stack: err instanceof Error ? err.stack : undefined };
   removeOwnPidFile();
   removeOwnTokenFile();
   process.exit(1);

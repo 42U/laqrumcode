@@ -80,6 +80,7 @@ vi.mock("node:fs/promises", async (importActual) => {
 import {
   spawnManagedSurreal,
   shutdownManagedSurreal,
+  standDownSurrealSupervisor,
   registerSurrealSupervisorStore,
   __resetSupervisorForTest,
   __getSupervisorState,
@@ -169,9 +170,45 @@ describe("C1 safety — intentional shutdown does NOT respawn", () => {
   });
 });
 
+describe("a graceful exit stands the supervisor down as it begins (0.9.4)", () => {
+  it("a child that dies during the exit is not started again, and is left for the exit's end", async () => {
+    await spawnManagedSurreal(...ARGS);
+    standDownSurrealSupervisor();
+    expect(__getSupervisorState().shuttingDown).toBe(true);
+    // Not killed or let go: the exit's end does that (shutdownManagedSurreal).
+    expect(spawnedChildren[0].kill).not.toHaveBeenCalled();
+    spawnedChildren[0].emit("exit", 1, null);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    shutdownManagedSurreal({ force: true });
+    expect(spawnedChildren[0].kill).toHaveBeenCalledWith("SIGTERM");
+  });
+
+  it("a restart already waiting out its backoff is cancelled", async () => {
+    await spawnManagedSurreal(...ARGS);
+    spawnedChildren[0].emit("exit", 1, null);
+    await vi.advanceTimersByTimeAsync(0);
+    standDownSurrealSupervisor();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a degraded supervisor's slow retry is cancelled, and no longer reported as coming", async () => {
+    registerSurrealSupervisorStore({ isAvailable: () => false, queryExec: vi.fn(async () => undefined) });
+    await tripCrashLoop();
+    const atDegrade = spawnMock.mock.calls.length;
+    expect(getSupervisorStatus().nextRetryAt).not.toBeNull();
+    standDownSurrealSupervisor();
+    expect(getSupervisorStatus().nextRetryAt).toBeNull();
+    await vi.advanceTimersByTimeAsync(16 * 60_000);
+    expect(spawnMock).toHaveBeenCalledTimes(atDegrade);
+  });
+});
+
 describe("C2 — crash-loop cap stops respawns + surfaces DEGRADED (never destroys data)", () => {
   it(">= 5 rapid exits trips the cap: no further respawn + a surrealSupervisor error row, and NO data-dir DELETE", async () => {
-    const queryExec = vi.fn(async () => undefined);
+    const queryExec = vi.fn(async (_sql: string, _bindings?: unknown) => undefined);
     registerSurrealSupervisorStore({ isAvailable: () => true, queryExec });
 
     await spawnManagedSurreal(...ARGS); // spawn #1
@@ -204,7 +241,7 @@ describe("C2 — crash-loop cap stops respawns + surfaces DEGRADED (never destro
     // C2 surfacing: a maintenance_runs error row for job='surrealSupervisor'.
     expect(queryExec).toHaveBeenCalled();
     const supervisorWrite = queryExec.mock.calls.find(
-      ([sql, bindings]: [string, any]) =>
+      ([sql, bindings]: [string, any?]) =>
         /CREATE\s+maintenance_runs/i.test(sql) && bindings?.data?.job === "surrealSupervisor",
     );
     expect(supervisorWrite).toBeTruthy();
@@ -250,7 +287,7 @@ describe("C2 — crash-loop cap stops respawns + surfaces DEGRADED (never destro
   it("degraded surfacing does not throw when the store is unavailable (DB down)", async () => {
     // The most likely state when the child is dead: store.isAvailable() === false.
     // Surfacing must skip the row write (best-effort) and never throw.
-    const queryExec = vi.fn(async () => undefined);
+    const queryExec = vi.fn(async (_sql: string, _bindings?: unknown) => undefined);
     registerSurrealSupervisorStore({ isAvailable: () => false, queryExec });
     await spawnManagedSurreal(...ARGS);
     const backoffs = [500, 1000, 2000, 4000];

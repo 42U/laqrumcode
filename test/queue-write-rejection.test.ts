@@ -211,7 +211,7 @@ describe("a queue write the database refuses", () => {
     const watch = watchUnhandled();
     vi.mocked(hasSoul).mockResolvedValueOnce(true);
     vi.mocked(ensureSoulConsolidationQueued).mockClear();
-    vi.mocked(ensureSoulConsolidationQueued).mockImplementationOnce(() => wait(10));
+    vi.mocked(ensureSoulConsolidationQueued).mockImplementationOnce(() => wait(10).then(() => true));
     try {
       const s = refusingStore();
       const session = new SessionState("sess-soul", "sess-soul");

@@ -38,7 +38,7 @@ import { IpcErrorCode, PROTOCOL_VERSION } from "../src/shared/ipc-types.js";
 import {
   PROOF_LABEL, formatHmacAuth, newNonce, parseHmacAuth, proofHex, safeEqual, sha256Hex,
 } from "../src/shared/auth-proof.js";
-import { listenPrivateUnixSocket } from "../src/shared/net.js";
+import { listenPrivateUnixSocket, unixSocketPathFits } from "../src/shared/net.js";
 import {
   DRAIN_SESSION_TOOL_NAMES, MCP_TOOLS, toolAllowedForSession, toolsForSession,
 } from "../src/shared/tool-defs.js";
@@ -304,6 +304,7 @@ describe("LAQ-SEC-010: a TCP client only uses a daemon that proves it holds the 
     if (!posix) return ctx.skip();
     const dir = tmp("lu-");
     const sockPath = join(dir, "d.sock");
+    if (!unixSocketPathFits(sockPath)) return ctx.skip(); // TMPDIR too long for a Unix socket path
     const mk = async () => { const s = new DaemonServer({ socketPath: sockPath, tcpPort: null, log: SILENT }); s.register("tool.recall", async () => ({ ok: 1 })); await s.listen(); return s; };
     let s1 = await mk();
     const c = new IpcClient({ socketPath: sockPath, log: SILENT, defaultTimeoutMs: 2_000 });
@@ -547,6 +548,7 @@ describe("LAQ-SEC-012: unauthenticated TCP sockets are bounded", () => {
     setEnv("LAQRUMCODE_DAEMON_AUTH_DEADLINE_MS", "150");
     const dir = tmp("laqsec-uds-");
     const sockPath = join(dir, "d.sock");
+    if (!unixSocketPathFits(sockPath)) return testCtx.skip(); // TMPDIR too long for a Unix socket path
     const server = new DaemonServer({ socketPath: sockPath, tcpPort: null, log: SILENT });
     server.register("meta.health", async (_p, ctx) => ({ ok: true, authed: ctx.isAuthed() }));
     await server.listen();
@@ -610,6 +612,7 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     if (!posix) return ctx.skip();
     const { mkdir, rm } = await import("node:fs/promises");
     const dir = tmp("lc-");
+    if (!unixSocketPathFits(join(dir, "s99999.sock"))) return ctx.skip(); // TMPDIR too long for a Unix socket path
     // Read the umask ONCE, up front: process.umask() with no argument is
     // implemented as set-then-restore, so calling it while thread-pool mkdirs
     // run would itself perturb their modes.
@@ -648,6 +651,7 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
     if (!posix) return ctx.skip();
     const dir = tmp("lr-");
     const p = join(dir, "s.sock");
+    if (!unixSocketPathFits(p)) return ctx.skip(); // TMPDIR too long for a Unix socket path
     writeFileSync(p, "stale");
     const server = createNetServer();
     await new Promise<void>((r) => listenPrivateUnixSocket(server, p, () => r()));
@@ -658,15 +662,18 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
   it("when the directory is too deep for a private bind it falls back to bind-then-chmod and leaves no temp dir", async (ctx) => {
     if (!posix) return ctx.skip();
     // The private-dir route adds "/.kcb-XXXXXX/s" to the DIRECTORY path; make
-    // that exceed the budget while the final socket path itself still fits.
+    // that too long for sun_path (unixSocketPathFits) while the final socket
+    // path itself still fits: a final path 2 bytes under the limit.
+    const limit = process.platform === "linux" ? 107 : 103;
     const root = tmp("lp-");
-    const pad = 92 - Buffer.byteLength(root) - 1 - "/s".length;
+    const pad = limit - 2 - Buffer.byteLength(root) - 1 - "/s".length;
     if (pad < 1) return ctx.skip(); // tmpdir already too long to construct the case
     const deepDir = join(root, "d".repeat(pad));
     mkdirSync(deepDir);
     const p = join(deepDir, "s");
-    expect(Buffer.byteLength(p)).toBeLessThanOrEqual(100);
-    expect(Buffer.byteLength(join(deepDir, ".kcb-XXXXXX", "s"))).toBeGreaterThan(100);
+    expect(Buffer.byteLength(p)).toBe(limit - 2);
+    expect(unixSocketPathFits(p)).toBe(true);
+    expect(unixSocketPathFits(join(deepDir, ".kcb-XXXXXX", "s"))).toBe(false);
     const server = createNetServer((c) => c.end("ok"));
     await new Promise<void>((r, j) => { server.once("error", j); listenPrivateUnixSocket(server, p, () => r()); });
     expect(statSync(p).isSocket()).toBe(true);
@@ -679,6 +686,7 @@ describe("LAQ-SEC-014: Unix sockets are owner-only from the instant they exist",
   it("a synchronous listen() failure leaves no private directory behind", async (ctx) => {
     if (!posix) return ctx.skip();
     const dir = tmp("ly-");
+    if (!unixSocketPathFits(join(dir, "a.sock"))) return ctx.skip(); // TMPDIR too long for a Unix socket path
     const server = createNetServer();
     await new Promise<void>((r) => listenPrivateUnixSocket(server, join(dir, "a.sock"), () => r()));
     expect(() => listenPrivateUnixSocket(server, join(dir, "b.sock"), () => {})).toThrow(); // already listening
@@ -1395,6 +1403,7 @@ describe("LAQ-SEC-013 / 002: hook proxy ↔ hook API", () => {
     if (!posix) return ctx.skip();
     const home = tmp("laqsec-hook-uds-");
     const sock = join(home, `.laqrumcode-${process.pid}.sock`); // the proxy picks per-PID sockets whose PID is alive
+    if (!unixSocketPathFits(sock)) return ctx.skip(); // TMPDIR too long for a Unix socket path (the API takes TCP there)
     await startApi(home, sock);
     expect(statSync(sock).mode & 0o777).toBe(0o600);
     const r = await runProxy(home, "user-prompt-submit", { prompt: "via-uds" });

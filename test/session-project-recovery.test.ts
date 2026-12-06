@@ -18,7 +18,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { readFile } from "node:fs/promises";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createServer, connect as netConnect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -32,12 +32,14 @@ import { GlobalPluginState, SessionState as RealSessionState } from "../src/engi
 import { handleStop } from "../src/hook-handlers/stop.js";
 import { handlePreCompact } from "../src/hook-handlers/pre-compact.js";
 import { registerHookHandler, startHttpApi, stopHttpApi } from "../src/http-api.js";
+import { log } from "../src/engine/log.js";
+import { unixSocketPathFits } from "../src/shared/net.js";
 import { orphanProject, runDeferredCleanup } from "../src/engine/deferred-cleanup.js";
 import { adoptSessionRowProject, handleFetchPendingWork, handleCommitWorkResults } from "../src/tools/pending-work.js";
 import { backfillSessionScopedProjectIds, recoverDaemonOrphans, recoverProjectIdRows } from "../src/engine/recovery.js";
 import { handleRestoreSuperseded, resetRestoreBudgets, NOT_FOUND_HERE } from "../src/tools/restore-superseded.js";
 import { handleRecordFinding } from "../src/tools/record-finding.js";
-import type { GlobalPluginState, SessionState } from "../src/engine/state.js";
+import type { SessionState } from "../src/engine/state.js";
 
 // A stand-in for git, for one directory at a time: it does not answer until
 // the caller's own timeout would have killed it. git for every other
@@ -118,8 +120,10 @@ afterAll(async () => {
 
 beforeEach(() => { __resetProjectIdentityForTest(); resetRestoreBudgets(); });
 
-function itDb(name: string, fn: () => Promise<void>) {
-  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(); }, 30_000);
+// A test given its own timeout keeps it (until 0.9.4 it was dropped: every
+// one of them ran under 30 seconds).
+function itDb(name: string, fn: () => Promise<void>, timeout = 30_000) {
+  it(name, async (ctx) => { if (!store) return ctx.skip(); await fn(); }, timeout);
 }
 
 describe("a session keeps its project across a daemon restart", () => {
@@ -2745,8 +2749,12 @@ describe("Stop hands a recreated session its directory before it stores anything
 
   /** A home directory whose privacy.json ignores `rules`, a transcript with one
    *  assistant reply, and a daemon state whose store records what is stored. */
-  function setup(rules: string[], opts: { rowProject?: string } = {}) {
-    const home = dir("spr-home-");
+  function setup(rules: string[], opts: { rowProject?: string; longHome?: boolean } = {}) {
+    let home = dir("spr-home-");
+    if (opts.longHome) { // a home of 100 bytes or more: no socket name in it fits sun_path
+      home = join(home, "h".repeat(Math.max(1, 100 - Buffer.byteLength(home) - 1)));
+      mkdirSync(home);
+    }
     process.env.HOME = home;
     process.env.USERPROFILE = home;
     process.env.LAQRUMCODE_UI = "0";
@@ -2914,6 +2922,80 @@ describe("Stop hands a recreated session its directory before it stores anything
       await stopHttpApi();
     }
   }, 60_000);
+
+  // In a home too long for a Unix socket path, Node would bind the hook API's
+  // socket at its truncated prefix, where the hook script does not look: until
+  // 0.9.4 every hook there reported the daemon unreachable. The hook API now
+  // listens on TCP and writes its port file, which the hook script reads when
+  // it finds no socket, and the hooks go through, authenticated both ways.
+  it("end to end through hook-proxy.cjs in a home too long for a Unix socket: the hook API listens on TCP and the hook reaches it", async (ctx) => {
+    if (process.platform === "win32") return ctx.skip(); // TCP is the only transport there
+    const cwd = clientDir();
+    const { home, state, st, transcript, upsertTurn } = setup(["client-x"], { rowProject: "project:recovered", longHome: true });
+    const sock = join(home, `.laqrumcode-${process.pid}.sock`);
+    expect(unixSocketPathFits(sock)).toBe(false);
+    const s = await recreated(state, st, "claude-session-24");
+    registerHookHandler("stop", handleStop);
+    const errors = vi.spyOn(log, "error");
+    await startHttpApi(state, sock, home);
+    try {
+      // Straight to TCP: no bind at the socket path (nor at its prefix), no error.
+      expect(errors).not.toHaveBeenCalled();
+      expect(readdirSync(home).filter((n) => n.startsWith(".laqrumcode-")).sort()).toEqual([".laqrumcode-port"]);
+      expect(readdirSync(dirname(home))).toEqual([home.slice(dirname(home).length + 1)]);
+      const fire = (payload: object) => new Promise<string>((res) => {
+        const child = spawn(process.execPath, [join(REPO, "hooks", "scripts", "hook-proxy.cjs"), "stop"], {
+          env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_PLUGIN_ROOT: dir("spr-noplug-"), LAQRUMCODE_DRAIN_SESSION: "" },
+        });
+        let out = "";
+        child.stdout.on("data", (d) => { out += d; });
+        child.on("close", () => res(out));
+        child.stdin.end(JSON.stringify(payload));
+      });
+      expect(await fire({ session_id: "claude-session-24", cwd, transcript_path: transcript, hook_event_name: "Stop" })).not.toMatch(/unreachable/);
+      await vi.waitFor(() => expect(s.cwd).toBe(cwd), { timeout: 10_000 }); // the hook reached the handler
+      expect(upsertTurn).not.toHaveBeenCalled();
+      // A project that is not ignored: its reply is stored, over the same route.
+      const open = clientDir().replace("client-x", "client-y");
+      mkdirSync(open, { recursive: true });
+      const t = await recreated(state, st, "claude-session-25");
+      await fire({ session_id: "claude-session-25", cwd: open, transcript_path: transcript, hook_event_name: "Stop" });
+      await vi.waitFor(() => expect(upsertTurn).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      expect(t.cwd).toBe(open);
+    } finally {
+      errors.mockRestore();
+      await stopHttpApi();
+    }
+  }, 60_000);
+
+  // Until 0.9.4 stopHttpApi kept a path whose file was already gone, so a
+  // later stop deleted whatever had been put there since: another listener's
+  // socket, another daemon's port file.
+  it("stopHttpApi forgets its socket and its port file even when they are already gone: a later stop deletes nothing put there since", async (ctx) => {
+    if (process.platform === "win32") return ctx.skip();
+    const { home, state } = setup([]);
+    const sock = join(home, `.laqrumcode-${process.pid}.sock`);
+    if (!unixSocketPathFits(sock)) return ctx.skip(); // TMPDIR too long for a Unix socket path
+    const portFile = join(home, ".laqrumcode-port");
+    // A Unix socket whose file is gone when the API stops; then another's file there.
+    await startHttpApi(state, sock, home);
+    try { expect(statSync(sock).isSocket()).toBe(true); rmSync(sock); } finally { await stopHttpApi(); }
+    writeFileSync(sock, "another listener's");
+    // A TCP listener whose port file is gone when it stops; then another's file there.
+    await startHttpApi(state, undefined, home);
+    try { expect(existsSync(portFile)).toBe(true); rmSync(portFile); } finally { await stopHttpApi(); }
+    expect(readFileSync(sock, "utf8")).toBe("another listener's");
+    writeFileSync(portFile, "12345");
+    // A Unix socket elsewhere: its stop removes its own socket and nothing else.
+    const other = join(home, "b");
+    mkdirSync(other);
+    const sock2 = join(other, `.laqrumcode-${process.pid}.sock`);
+    await startHttpApi(state, sock2, home);
+    try { expect(statSync(sock2).isSocket()).toBe(true); } finally { await stopHttpApi(); }
+    expect(existsSync(sock2)).toBe(false);
+    expect(readFileSync(portFile, "utf8")).toBe("12345");
+    expect(readFileSync(sock, "utf8")).toBe("another listener's");
+  }, 30_000);
 });
 
 // ── Work queued for an unfinished session row ────────────────────────────

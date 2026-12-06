@@ -138,6 +138,11 @@ function isPidAlive(pid) {
  *  via named pipes or AF_UNIX, which we don't rely on here. */
 function findUnixSocket() {
   if (process.platform === "win32") return null;
+  // A path longer than sun_path is connected at its truncated prefix, to
+  // whatever is there; the daemon never binds one (it listens on TCP and
+  // writes the port file instead). The limits of unixSocketPathFits in
+  // src/shared/net.ts, which this script cannot import.
+  const fits = (p) => Buffer.byteLength(p) <= (process.platform === "linux" ? 107 : 103);
   let entries;
   try {
     entries = fs.readdirSync(HOME, { withFileTypes: true });
@@ -156,11 +161,11 @@ function findUnixSocket() {
     })
     .sort((a, b) => b.mtime - a.mtime);
   for (const c of candidates) {
-    if (isPidAlive(c.pid)) return c.path;
+    if (fits(c.path) && isPidAlive(c.pid)) return c.path;
   }
   // Legacy shared socket fallback (pre-0.3.0 MCPs)
   const legacy = path.join(HOME, ".laqrumcode.sock");
-  try { if (fs.statSync(legacy).isSocket()) return legacy; } catch {}
+  try { if (fits(legacy) && fs.statSync(legacy).isSocket()) return legacy; } catch {}
   return null;
 }
 

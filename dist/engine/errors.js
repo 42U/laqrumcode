@@ -33,12 +33,27 @@ const DEBUG = process.env.LAQRUMCODE_DEBUG === "1";
  */
 export const RECORD_ID_RE = /^[a-zA-Z_][a-zA-Z0-9_]*:[a-zA-Z0-9_]+$/;
 /**
- * Internal: extract a printable message from any thrown value. Used by the
- * three swallow variants so the "Error vs unknown vs null" coercion lives in
- * exactly one place.
+ * A printable message from any thrown value: an Error's message, the message
+ * of an object that has one, "unknown" for undefined or null, the value as
+ * text otherwise. Used by the three swallow variants and by every catch that
+ * reports what it caught, so the "Error vs unknown vs null" coercion lives in
+ * exactly one place. It never throws: until 0.9.4 those catches read
+ * `(e as Error).message`, which throws on undefined or null, and a catch
+ * meant to log and go on threw instead (a step of the exit that failed so
+ * stopped the exit).
  */
-function errMsg(err) {
-    return err instanceof Error ? err.message : String(err ?? "unknown");
+export function errorMessage(err) {
+    try {
+        if (err instanceof Error)
+            return err.message;
+        const message = err?.message;
+        return String(message ?? err ?? "unknown");
+    }
+    catch {
+        // A value that cannot be made text (no prototype, a toString or a
+        // message getter that throws).
+        return "unknown";
+    }
 }
 /**
  * SurrealDB UNIQUE-index violation detector.
@@ -74,14 +89,14 @@ export function isUniqueViolation(err) {
 function swallow(context, err) {
     if (!DEBUG)
         return;
-    log.debug(`[swallow] ${context}: ${errMsg(err)}`);
+    log.debug(`[swallow] ${context}: ${errorMessage(err)}`);
 }
 /**
  * Swallow an error but log a warning. Always visible.
  * Use for unexpected-but-recoverable issues (DB failures, compaction failures).
  */
 swallow.warn = function swallowWarn(context, err) {
-    log.warn(`${context}: ${errMsg(err)}`);
+    log.warn(`${context}: ${errorMessage(err)}`);
 };
 /**
  * Swallow an error but log an error. Always visible, includes stack.
@@ -97,7 +112,7 @@ swallow.error = function swallowError(context, err) {
         if (firstFrame)
             detail = ` (${firstFrame.trim()})`;
     }
-    log.error(`${context}: ${errMsg(err)}${detail}`);
+    log.error(`${context}: ${errorMessage(err)}${detail}`);
 };
 export { swallow };
 /**

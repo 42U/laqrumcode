@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import type { GlobalPluginState } from "./engine/state.js";
 import { log } from "./engine/log.js";
+import { errorMessage } from "./engine/errors.js";
 import { isLoopbackHost } from "./shared/net.js";
 import { PROOF_LABEL, parseHmacAuth, proofHex, safeEqual } from "./shared/auth-proof.js";
 
@@ -524,7 +525,7 @@ async function handleApi(state: GlobalPluginState, url: URL, res: ServerResponse
     }
     sendJson(res, 404, { error: "unknown endpoint" });
   } catch (e) {
-    log.warn(`[ui-server] api error on ${p}: ${(e as Error).message}`);
+    log.warn(`[ui-server] api error on ${p}: ${errorMessage(e)}`);
     sendJson(res, 500, { error: "query failed" });
   }
 }

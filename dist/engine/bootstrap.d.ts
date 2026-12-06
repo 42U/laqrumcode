@@ -358,14 +358,23 @@ export declare function pickPort(): number;
  * Skips the SurrealDB child when SURREAL_URL points at an external server.
  */
 export declare function bootstrap(input: BootstrapInput): Promise<BootstrapResult>;
+/** A graceful exit has begun (daemon/graceful-exit.ts, its first step): a
+ *  managed child that dies from now on is not started again, and a restart
+ *  waiting out its backoff is cancelled. The child itself is left as it is
+ *  for shutdownManagedSurreal at the exit's end. Until 0.9.4 the supervisor
+ *  stood down only then, and a child that died during the exit was started
+ *  again moments before the daemon killed it (the single-process server
+ *  left it running). */
+export declare function standDownSurrealSupervisor(): void;
 /** Per Option A architecture: the surreal child is detached + unref'd on spawn,
  *  so MCP exit does not affect its lifecycle. By default this function is a
  *  no-op — calling it during MCP shutdown leaves the surreal child running so
  *  the next MCP boot can attach to it (preserving turn-ingestion across
  *  plugin updates, Claude Code restarts, etc.).
  *
- *  Pass { force: true } to actually SIGTERM the child — used by tests and any
- *  future "laqrumcode stop" CLI command that explicitly tears everything down. */
+ *  Pass { force: true } to actually SIGTERM the child — used by the daemon's
+ *  exit (daemon/index.ts), by tests, and by any future "laqrumcode stop" CLI
+ *  command that explicitly tears everything down. */
 export declare function shutdownManagedSurreal(opts?: {
     force?: boolean;
 }): void;

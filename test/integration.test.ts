@@ -50,7 +50,7 @@ afterAll(async () => {
     await store.queryExec(`REMOVE DATABASE ${TEST_DB}`);
   } catch { /* ok */ }
   try {
-    await store.shutdown();
+    await store.dispose();
   } catch { /* ok */ }
 }, 15_000);
 

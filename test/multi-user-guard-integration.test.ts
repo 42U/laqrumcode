@@ -280,7 +280,7 @@ describe("findExistingLaqrumcodeSurreal owner guard (GH #13 integrated)", () => 
   // while we hold a live pid file for the child we spawned there, is eligible.
   itLive("WINDOWS PATH: no getuid → nothing is adopted without our own live pid file; with it, the managed port is", async () => {
     const orig = process.getuid;
-    // @ts-expect-error — simulate non-POSIX (Windows): remove getuid.
+    // Simulate non-POSIX (Windows): remove getuid.
     delete process.getuid;
     try {
       const noPid = await findExistingLaqrumcodeSurreal(mkTmp("cache-windows-nopid"), TEST_PORT, USER, PASS, () => FOREIGN_UID);

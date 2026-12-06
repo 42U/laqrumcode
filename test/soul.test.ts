@@ -357,11 +357,13 @@ describe("soul v2: no tier-0 seeding", () => {
 describe("formatGraduationReport", () => {
   const baseReport: GraduationReport = {
     stage: "developing",
+    signals: { sessions: 20, reflections: 3, causalChains: 2, concepts: 50, skills: 0, monologues: 0, spanDays: 0 },
+    thresholds: { sessions: 15, reflections: 10, causalChains: 5, concepts: 30, skills: 30, monologues: 5, spanDays: 3 },
     met: ["sessions: 20/15", "concepts: 50/30"],
     unmet: ["reflections: 3/10", "causal_chains: 2/5"],
     volumeScore: 0.4,
     qualityScore: 0.55,
-    quality: { avgRetrievalUtilization: 0.6, skillSuccessRate: 0.8, criticalReflectionRate: 0.2, toolFailureRate: 0.1 },
+    quality: { avgRetrievalUtilization: 0.6, skillSuccessRate: 0.8, criticalReflectionRate: 0.2, toolFailureRate: 0.1, sampleSize: 20 },
     ready: false,
     diagnostics: [],
   };
@@ -393,10 +395,11 @@ describe("formatGraduationReport", () => {
   it("includes diagnostics when present", () => {
     const withDiag = {
       ...baseReport,
-      diagnostics: [{ area: "volume:reflections", status: "critical" as const, suggestion: "Run more sessions" }],
+      diagnostics: [{ area: "volume:reflections", status: "critical" as const, detail: "3 of 10 reflections", suggestion: "Run more sessions" }],
     };
     const text = formatGraduationReport(withDiag);
     expect(text).toContain("Diagnostics");
+    expect(text).toContain("volume:reflections: 3 of 10 reflections");
     expect(text).toContain("Run more sessions");
   });
 });

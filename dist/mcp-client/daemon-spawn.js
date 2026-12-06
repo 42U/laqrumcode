@@ -18,21 +18,45 @@ import { mkdir } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir, platform, userInfo } from "node:os";
-import { DEFAULT_DAEMON_TCP_PORT, } from "../shared/ipc-types.js";
+import { DEFAULT_DAEMON_TCP_PORT, resolveDaemonSocketPath, } from "../shared/ipc-types.js";
+import { unixSocketPathFits } from "../shared/net.js";
 import { IpcClient } from "./ipc-client.js";
 const DEFAULT_HOME = homedir();
-/** Decide the client transport, symmetric with the daemon side
- *  (daemon/index.ts: `useUds = TRANSPORT !== "tcp" && platform !== "win32"`).
- *  Windows has no Unix sockets (the daemon binds TCP-only there), and the
- *  LAQRUMCODE_DAEMON_TRANSPORT=tcp opt-in forces TCP on every platform. Kept
- *  as a pure, testable function so the parity with the daemon is verifiable
- *  without spawning anything. */
-export function resolveTransport(env = process.env, plat = process.platform) {
+/** Decide the daemon transport. The daemon (daemonListenPlan) and its clients
+ *  (resolveDaemonTarget) both decide with this function, on the same socket
+ *  path. Windows has no Unix sockets (the daemon binds TCP-only there), the
+ *  LAQRUMCODE_DAEMON_TRANSPORT=tcp opt-in forces TCP on every platform, and a
+ *  socket path that does not fit sun_path (a long home directory) is TCP as
+ *  well: Node would bind and connect it at its truncated prefix
+ *  (unixSocketPathFits). Kept pure, so the parity is verifiable without
+ *  spawning anything. */
+export function resolveTransport(env = process.env, plat = process.platform, socketPath = resolveDaemonSocketPath(env)) {
     if (plat === "win32")
         return "tcp";
     if (env.LAQRUMCODE_DAEMON_TRANSPORT === "tcp")
         return "tcp";
+    if (!unixSocketPathFits(socketPath, plat))
+        return "tcp";
     return "uds";
+}
+/** Where the daemon listens: its Unix socket (when the transport is "uds")
+ *  and its TCP port (when the transport is "tcp", or LAQRUMCODE_DAEMON_PORT
+ *  asks for one besides the socket). `socketTooLong`: the socket path alone
+ *  is why the transport is TCP. daemon/index.ts listens where this says. */
+export function daemonListenPlan(env = process.env, plat = process.platform) {
+    const socketPath = resolveDaemonSocketPath(env);
+    const useUds = resolveTransport(env, plat, socketPath) === "uds";
+    const tcpPort = (env.LAQRUMCODE_DAEMON_PORT || !useUds) ? resolveTcpPort(env) : null;
+    const socketTooLong = !useUds && resolveTransport(env, plat, "/") === "uds";
+    return { socketPath, useUds, tcpPort, socketTooLong };
+}
+/** Where a client reaches the daemon: the same socket path and transport as
+ *  daemonListenPlan, and the port the daemon binds for TCP. `socketPath`
+ *  overrides the path (tests). */
+export function resolveDaemonTarget(env = process.env, plat = process.platform, socketPath = resolveDaemonSocketPath(env)) {
+    const transport = resolveTransport(env, plat, socketPath);
+    const socketTooLong = transport === "tcp" && resolveTransport(env, plat, "/") === "uds";
+    return { socketPath, transport, tcpHost: "127.0.0.1", tcpPort: resolveTcpPort(env), socketTooLong };
 }
 /** Per-user TCP-port window for the daemon's loopback IPC: the daemon binds
  *  PORT_OFFSET_BASE + (hash(osUserDiscriminator) % PORT_OFFSET_RANGE), i.e. the
@@ -157,7 +181,7 @@ function tryAcquireSpawnLock(lockPath) {
         return openWithPid();
     }
     catch (e) {
-        if (e.code !== "EEXIST")
+        if (e?.code !== "EEXIST")
             throw e;
         try {
             const holderPid = Number(readFileSync(lockPath, "utf-8").trim());
@@ -199,7 +223,7 @@ function isPidAlive(pid) {
         return true;
     }
     catch (e) {
-        return e.code === "EPERM";
+        return e?.code === "EPERM";
     }
 }
 /** Read the daemon.pid file and return either the parsed JSON marker or a
@@ -379,19 +403,20 @@ export async function ensureDaemon(opts = {}) {
     // Resolve all paths absolutely. The shared/ipc-types constants may use
     // relative paths or $HOME placeholders depending on how they're defined;
     // we rebuild from cacheDir + DEFAULT_HOME to be format-agnostic.
-    const socketPath = opts.socketPath ?? join(DEFAULT_HOME, ".laqrumcode-daemon.sock");
     const cacheDir = opts.cacheDir ?? join(DEFAULT_HOME, ".laqrumcode", "cache");
     const pidFile = join(cacheDir, "daemon.pid");
     const lockPath = join(cacheDir, "daemon.spawn.lock");
     const readyTimeoutMs = opts.readyTimeoutMs ?? 300_000; // 5 min cold first run
     const untrustedGraceMs = opts.untrustedGraceMs ?? UNTRUSTED_GRACE_MS;
-    // Resolve transport ONCE, symmetric with the daemon. In TCP mode every
-    // readiness probe and the returned endpoint must use {tcpHost,tcpPort};
-    // existsSync(socketPath) is meaningless there (no socket file exists).
-    const transport = resolveTransport();
-    const tcpHost = "127.0.0.1";
-    const tcpPort = resolveTcpPort();
+    // Resolve the socket path and transport ONCE, as the daemon does
+    // (daemonListenPlan). In TCP mode every readiness probe and the returned
+    // endpoint must use {tcpHost,tcpPort}; existsSync(socketPath) is
+    // meaningless there (no socket file exists).
+    const { socketPath, transport, tcpHost, tcpPort, socketTooLong } = resolveDaemonTarget(process.env, process.platform, opts.socketPath);
     const tcpMode = transport === "tcp";
+    if (socketTooLong) {
+        log.info(`[daemon-spawn] the daemon socket path (${socketPath}) is too long for a Unix socket here: using TCP ${tcpHost}:${tcpPort}, as the daemon does`);
+    }
     const probe = tcpMode
         ? { socketPath, tcpHost, tcpPort }
         : { socketPath };

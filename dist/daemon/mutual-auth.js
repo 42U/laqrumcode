@@ -4,8 +4,8 @@
  * The per-user handshake token (S6) authenticated the CLIENT to the daemon.
  * Nothing authenticated the DAEMON to the client: the TCP port is derived
  * from the OS user, so any local user can bind it whenever the real daemon is
- * not running (it idle-exits after a minute without clients) and be adopted
- * as "the daemon" — receiving the raw token and every tool payload, and
+ * not running (with no client it exits after its idle timeout: a minute by
+ * default, five on the constrained tier) and be adopted as "the daemon" — receiving the raw token and every tool payload, and
  * answering tool calls with text of its choosing.
  *
  * Protocol (both directions prove possession; the token itself never crosses

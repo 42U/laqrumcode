@@ -19,7 +19,7 @@ import type { HookResponse } from "../http-api.js";
 import { hasSoul, checkStageTransition } from "../engine/soul.js";
 import { ensureSoulConsolidationQueued } from "../engine/soul-v2.js";
 import { writeHandoffFileSync } from "../engine/handoff-file.js";
-import { isUniqueViolation, settledLater, swallow } from "../engine/errors.js";
+import { errorMessage, isUniqueViolation, settledLater, swallow } from "../engine/errors.js";
 import { log } from "../engine/log.js";
 import { triggerDrainCheck } from "../daemon/auto-drain.js";
 import { DRAIN_MAX_DAILY_DEFAULT } from "../engine/work-queue.js";
@@ -126,10 +126,15 @@ async function endSession(
   // no drain, and what the session said afterwards has to be queued here.
   // So does a row closed under it, with no claimant recorded, by code of a
   // version before 0.9.4 at work on the same database.
-  // The row this end claims, closes and queues under. Named once: a session
-  // start of the same run (a compaction's) can give the state a new row while
-  // the end waits, and that row is not the one this end holds.
+  // The row this end claims, closes and queues under, and the task its items
+  // name. Named once: a session start of the same run (a compaction's) can
+  // give the state a new row and a new task while the end waits, and those
+  // are not the ones of the row this end holds. (Until 0.9.4 the items named
+  // the task the state had when they were written: such a compaction's.) The
+  // project is read when the items are written: the run's own prompt, which
+  // the end waits for, may still be finding it.
   const rowId = session.surrealSessionId;
+  const taskId = session.taskId;
   let won = false;
   try {
     won = await store.claimSessionForCleanup(rowId, "session_end");
@@ -230,7 +235,7 @@ async function endSession(
           work_type: "coalesced_extraction",
           session_id: session.sessionId,
           surreal_session_id: rowId,
-          task_id: session.taskId,
+          task_id: taskId,
           project_id: session.projectId,
           payload: {
             turn_count: userTurns,
@@ -268,7 +273,7 @@ async function endSession(
           work_type: "causal_graduate",
           session_id: session.sessionId,
           surreal_session_id: rowId,
-          task_id: session.taskId,
+          task_id: taskId,
           project_id: session.projectId,
           priority: 7,
         },
@@ -287,7 +292,7 @@ async function endSession(
           work_type: soulWorkType,
           session_id: session.sessionId,
           surreal_session_id: rowId,
-          task_id: session.taskId,
+          task_id: taskId,
           project_id: session.projectId,
           priority: 0,
         },
@@ -397,11 +402,8 @@ async function endSession(
   await store.clearSessionClaim(rowId, "session_end").catch(async (e1) => {
     await new Promise(r => setTimeout(r, 1000));
     await store.clearSessionClaim(rowId, "session_end").catch(e2 => {
-      // swallow.warn does String(err) for non-Error → "[object Object]".
-      // Build a synthetic Error so both attempts surface in the warn line.
-      const combined = new Error(
-        `first=${e1 instanceof Error ? e1.message : String(e1)} | retry=${e2 instanceof Error ? e2.message : String(e2)}`,
-      );
+      // One warn line for both attempts: an Error whose message names each.
+      const combined = new Error(`first=${errorMessage(e1)} | retry=${errorMessage(e2)}`);
       swallow.warn("session-end:clearSessionClaim", combined);
     });
   });

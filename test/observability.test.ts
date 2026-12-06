@@ -93,7 +93,7 @@ function mockStore(handlers: {
       }
       return [];
     }),
-    queryExec: vi.fn(async () => {}),
+    queryExec: vi.fn(async (..._args: unknown[]) => {}),
   };
 }
 

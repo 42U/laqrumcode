@@ -60,7 +60,7 @@ function mockStateForHooks(session: SessionState | null) {
   const queryFirst = vi.fn<(sql: string, params?: any) => Promise<any>>(
     async () => [],
   );
-  const queryExec = vi.fn(async () => {});
+  const queryExec = vi.fn(async (..._args: unknown[]) => {});
   const relate = vi.fn(async () => true);
   const upsertConcept = vi.fn(async () => ({ id: "concept:c1", existed: false }));
   const createMemory = vi.fn(async () => "memory:m1");
@@ -195,7 +195,7 @@ describe("SurrealStore.createArtifact — path-keyed dedup", () => {
   function makeStoreWithMocks(SurrealStoreClass: any) {
     const store = Object.create(SurrealStoreClass.prototype);
     const queryFirst = vi.fn();
-    const queryExec = vi.fn(async () => {});
+    const queryExec = vi.fn(async (..._args: unknown[]) => {});
     store.queryFirst = queryFirst;
     store.queryExec = queryExec;
     store.isAvailable = () => true;
@@ -292,7 +292,7 @@ describe("SurrealStore.upsertConcept — race-fallback after UNIQUE rejection", 
   function makeStoreWithMocks(SurrealStoreClass: any) {
     const store = Object.create(SurrealStoreClass.prototype);
     const queryFirst = vi.fn();
-    const queryExec = vi.fn(async () => {});
+    const queryExec = vi.fn(async (..._args: unknown[]) => {});
     store.queryFirst = queryFirst;
     store.queryExec = queryExec;
     store.isAvailable = () => true;
@@ -399,7 +399,7 @@ describe("linkCausalEdges — causal_chain dedup on (trigger, outcome, type)", (
     queryFirstImpl: (sql: string, params?: any) => Promise<any>,
   ) {
     const queryFirst = vi.fn(queryFirstImpl);
-    const queryExec = vi.fn(async () => {});
+    const queryExec = vi.fn(async (..._args: unknown[]) => {});
     const relate = vi.fn(async () => {});
     const upsertConcept = vi.fn(async () => "concept:c1");
     const store = {
@@ -535,7 +535,7 @@ describe("evaluateRetrieval — retrieval_outcome + turn_score dedup", () => {
       }
       return [{ id: "turn_score:existing" }]; // turn_score SELECT also hits
     });
-    const queryExec = vi.fn(async () => {});
+    const queryExec = vi.fn(async (..._args: unknown[]) => {});
     const store = {
       queryFirst,
       queryExec,
@@ -582,7 +582,7 @@ describe("evaluateRetrieval — retrieval_outcome + turn_score dedup", () => {
 
   it("issues ONE bulk INSERT for all new rows when the batched SELECT returns empty", async () => {
     const queryFirst = vi.fn(async () => []);
-    const queryExec = vi.fn(async () => {});
+    const queryExec = vi.fn(async (..._args: unknown[]) => {});
     const store = {
       queryFirst,
       queryExec,
@@ -635,7 +635,7 @@ describe("evaluateRetrieval — retrieval_outcome + turn_score dedup", () => {
       }
       return []; // retrieval_outcome SELECTs miss → CREATE proceeds
     });
-    const queryExec = vi.fn(async () => {});
+    const queryExec = vi.fn(async (..._args: unknown[]) => {});
     const store = {
       queryFirst,
       queryExec,

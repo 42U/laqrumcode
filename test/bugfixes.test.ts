@@ -77,7 +77,7 @@ describe("orchestrator continuation budget (fix #5)", () => {
 
 describe("recall graph expansion limit (fix #13)", () => {
   it("passes min(maxResults, 8) IDs to graphExpand, not hard-coded 5", async () => {
-    const graphExpandSpy = vi.fn(async () => []);
+    const graphExpandSpy = vi.fn(async (..._args: unknown[]) => []);
     const vectorResults = Array.from({ length: 10 }, (_, i) => ({
       id: `memory:${i}`,
       text: `result ${i}`,
@@ -112,7 +112,7 @@ describe("recall graph expansion limit (fix #13)", () => {
   });
 
   it("passes maxResults when less than 8", async () => {
-    const graphExpandSpy = vi.fn(async () => []);
+    const graphExpandSpy = vi.fn(async (..._args: unknown[]) => []);
     const vectorResults = Array.from({ length: 10 }, (_, i) => ({
       id: `memory:${i}`,
       text: `result ${i}`,
@@ -206,7 +206,7 @@ describe("handoff file atomic rename (fix #14)", () => {
 
 describe("upsertConcept receives logTag as source (fix #15)", () => {
   it("passes logTag as third argument to upsertConcept", async () => {
-    const upsertSpy = vi.fn(async () => "concept:1");
+    const upsertSpy = vi.fn(async (..._args: unknown[]) => "concept:1");
     const store = {
       upsertConcept: upsertSpy,
       relate: async () => {},

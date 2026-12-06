@@ -26,6 +26,7 @@ import { join, normalize, extname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import { log } from "./engine/log.js";
+import { errorMessage } from "./engine/errors.js";
 import { isLoopbackHost } from "./shared/net.js";
 import { PROOF_LABEL, parseHmacAuth, proofHex, safeEqual } from "./shared/auth-proof.js";
 let uiServer = null;
@@ -502,7 +503,7 @@ async function handleApi(state, url, res) {
         sendJson(res, 404, { error: "unknown endpoint" });
     }
     catch (e) {
-        log.warn(`[ui-server] api error on ${p}: ${e.message}`);
+        log.warn(`[ui-server] api error on ${p}: ${errorMessage(e)}`);
         sendJson(res, 500, { error: "query failed" });
     }
 }

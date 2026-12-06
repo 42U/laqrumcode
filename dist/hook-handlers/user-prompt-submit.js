@@ -123,8 +123,10 @@ export async function handleUserPromptSubmit(state, payload) {
     let additionalContext;
     let keptLines = null;
     const onKept = (n) => { keptLines = n; };
+    // The state this prompt was taken for, whose wakeup its context may carry.
+    const used = {};
     try {
-        additionalContext = await computeUserPromptContext(state, payload);
+        additionalContext = await computeUserPromptContext(state, payload, used);
         parts = buildHookParts(additionalContext, {
             maxParts: 1 + EXTRA_PARTS["user-prompt-submit"],
             wrap: wrapContextPart,
@@ -155,7 +157,12 @@ export async function handleUserPromptSubmit(state, payload) {
         turn.deliver(parts);
         // A wakeup placed in this context counts as delivered only if the
         // splitter kept it and the hook answered within the proxy's budget.
-        const session = state.getSession(sessionId);
+        // Settled on the state this prompt was taken for. Until 0.9.4 it was the
+        // state in memory for the id by now: once a next run's state had taken
+        // the ending one's place, a prompt of the ending run settled the next
+        // run's wakeup as not delivered while its session start was still
+        // delivering it (a duplicate wakeup).
+        const session = used.session;
         if (session?._wakeupInContext) {
             const slow = Date.now() - startedAt > PROMPT_DELIVERY_BUDGET_MS;
             if (!settleWakeupDelivery(session, additionalContext, keptLines, slow)) {
@@ -176,7 +183,7 @@ export function makeUserPromptPartHandler(index) {
         return text ? makeHookOutput("UserPromptSubmit", text) : {};
     };
 }
-async function computeUserPromptContext(state, payload) {
+async function computeUserPromptContext(state, payload, used) {
     const sessionId = payload.session_id ?? "default";
     // The unattended extractor is told that only the work item's data field is
     // untrusted. Injecting recalled memory, previous-session turns or directives
@@ -190,6 +197,7 @@ async function computeUserPromptContext(state, payload) {
     const session = found && !found.ending
         ? found
         : state.getOrCreateSession(sessionId, sessionId, { replaceEnding: true });
+    used.session = session;
     // Claude Code sends the user's text in `prompt`. Earlier code read
     // `payload.user_prompt`, which never existed in the actual hook payload —
     // the handler silently early-returned on every prompt for ~20 days,
@@ -207,6 +215,134 @@ async function computeUserPromptContext(state, payload) {
     finally {
         releaseHold();
     }
+}
+/** How long a prompt that makes its run's row waits for a session start of
+ *  the run that is making the run's pillars (rowForPrompt): the row that
+ *  start makes is the run's. Past this the prompt makes a row of its own. */
+export const START_ROW_WAIT_MS = 5_000;
+/**
+ * The row for a prompt of a run that has none in memory, or undefined when a
+ * session start gave the run its row meanwhile. The caller never puts it in
+ * place of a row the run has been given since (a compaction's start can give
+ * one at any point).
+ *
+ *  - A run whose end has begun gets a new row: the conversation's newest can
+ *    be the next run's, made by a session start that came during that end,
+ *    and a session start of the run still under way gives its row to the
+ *    next run's state.
+ *  - A session start of the run that is making the run's pillars gives the
+ *    run its row: the prompt waits for it (START_ROW_WAIT_MS at most), and
+ *    gets a new row if that start gave its pillars to the next run's state
+ *    (the run's end began first), or if a start of the run is still under
+ *    way once the wait is over (it ended at START_ROW_WAIT_MS or at a
+ *    shutdown). The conversation's newest row is then not looked up: the
+ *    lookup can make a row or reopen one, and what it returned would not be
+ *    used. A start of the conversation that was under way when the run's
+ *    state was made counts as one of the run (SessionState.joinStarts): it
+ *    gives its row to the state in memory for the conversation, also when
+ *    it began before the previous run's end, or on a state made before this
+ *    one that has left memory.
+ *  - A state that is no longer the one in memory for the conversation once
+ *    the waits above are over (GlobalPluginState.holds: the session cap or
+ *    the reaper dropped it, its own end removed it once that end's wait for
+ *    this prompt's turn ran out or a shutdown began, a shutdown cleared them
+ *    all, or the next run's state took its place) gets a new row, and
+ *    nothing is looked up: a session start looks up, and an end marks, only
+ *    the state in memory, so neither is seen here. The conversation's newest
+ *    row can be one a run begun since has made, and the row of a state made
+ *    before this one can have been claimed and closed by an end of their run
+ *    meanwhile.
+ *  - The next run's state, made while the previous run's end was running,
+ *    gets a new row when no session start gave it one: the conversation's
+ *    newest can be the ending run's, which its end may not have claimed yet.
+ *  - A state made while an earlier run's end was at work, once the state
+ *    made last for the conversation had left memory (SessionState.duringEnd),
+ *    gets that state's row when it left with no end of its own and has a row
+ *    by the time this prompt chooses (also one that state's prompt made after
+ *    it left memory). A session start of that state still making its run's
+ *    row is waited for as above, and when that state has no row by then and
+ *    was itself made during the end, the state before it is taken in its
+ *    place. Otherwise a new row. Not the conversation's newest: that can be
+ *    the row of a run whose end is at work (a prompt of that run makes its
+ *    row after the end began, and the row is the newest once it is made,
+ *    before the run's state in memory has it).
+ *  - Otherwise the conversation's newest row (SurrealStore.ensureSessionRow).
+ *    Not when, by the time it is returned, this state has left memory (as
+ *    above, the next run's state taking its place included), or a session
+ *    start of the run began: the row can be that start's, which goes to the
+ *    next run's state if the run's end begins before the start gives it.
+ *    The prompt then waits for that start as above, and gets a new row if
+ *    the start gave the run none. An end that began during the lookup with
+ *    no session start leaves the row returned to the run while the state is
+ *    still in memory: no other run can have made it (SessionState.ending),
+ *    and no earlier run's end was at work when the state was made.
+ *
+ * Until 0.9.4 the choice was made once, before the lookup, and the row the
+ * lookup returned was always taken: a run whose end began during the lookup
+ * could be put on the next run's row, which its end then claimed, queued
+ * under and closed, and a row a compaction's start gave the run during the
+ * lookup was replaced by an older one. The counts also cover a start whose
+ * row was made before the lookup and given to a state after the lookup was
+ * answered, an order that needs the store to answer the later query first.
+ * It can: on its one connection SurrealDB answers each query as it finishes,
+ * and a later lookup was answered first, seeing the row of an earlier CREATE
+ * not yet answered (checked on 3.1.4, that answer held back by a SLEEP).
+ */
+async function rowForPrompt(state, session) {
+    const { store } = state;
+    const create = () => store.createSession(session.agentId, session.sessionId, session.projectId || undefined);
+    const waitUntil = Date.now() + START_ROW_WAIT_MS;
+    // Until no session start is making the pillars of that state's run, those
+    // that begin meanwhile included, START_ROW_WAIT_MS in all for this prompt,
+    // and no longer once a shutdown has begun.
+    const startsDone = (of) => of.settleStarts(Math.max(0, waitUntil - Date.now()), state.shutdownSignal);
+    if (session.surrealSessionId)
+        return undefined;
+    if (session.ending)
+        return create();
+    // These include the starts of the conversation that were under way when
+    // this state was made, which give it their row (SessionState.joinStarts):
+    // for the next run's state, one that began before the previous run's end;
+    // for a state made during an end, one of the states made before it.
+    if (session.startsUnderWay > 0) {
+        await startsDone(session);
+        if (session.surrealSessionId)
+            return undefined;
+        // With a start still under way, a state made during an end does not take
+        // the row of the run it goes on with either: that start, if it gives its
+        // row once it is done, can be one of a run begun since that run's.
+        if (session.ending || session.startsUnderWay > 0)
+            return create();
+    }
+    // A state no longer in memory is not told of a session start or an end of
+    // its conversation since: those go to the state then in memory. Neither
+    // the row of a state made before it nor the conversation's newest is then
+    // known to be its run's, or still open.
+    if (!state.holds(session))
+        return create();
+    if (session.afterEnd)
+        return create();
+    if (session.duringEnd) {
+        // The run this state goes on with, as it is now. A state made during the
+        // end that has no row (a tool call made it, its prompt's row failed, or
+        // its prompt has not chosen it yet) gave its run none so far: the one
+        // before it did. One that has a row, also one its prompt made after it
+        // left memory, is the run this state goes on with. None of them has a start
+        // under way any more: each left memory before this state was made, so
+        // each of its starts was this state's too, and has been waited for above.
+        let run = session.duringEnd.run;
+        while (run && !run.surrealSessionId && run.duringEnd)
+            run = run.duringEnd.run;
+        return run?.surrealSessionId || create();
+    }
+    const begun = session.startsBegun;
+    const found = await store.ensureSessionRow(session.sessionId, session.agentId, session.projectId || undefined);
+    if (session.startsBegun === begun && state.holds(session))
+        return found;
+    await startsDone(session);
+    if (session.surrealSessionId)
+        return undefined;
+    return create();
 }
 async function promptContext(state, payload, session, userPrompt, releaseHold) {
     const sessionId = payload.session_id ?? "default";
@@ -240,18 +376,25 @@ async function promptContext(state, payload, session, userPrompt, releaseHold) {
             if (!session.agentId) {
                 session.agentId = await state.store.ensureAgent("laqrumcode", "claude");
             }
-            // A session made while its previous run's end was still running gets
-            // a row of its own: the conversation's newest is that run's, and the
-            // end may not have claimed it yet (SessionState.afterEnd). So does a
-            // prompt of a run whose end began while this hook was getting to this
-            // point: the conversation's newest row can by now be the next run's,
-            // made by a session start that came during that end. The end waits
-            // for this prompt and then finds the row. (Until 0.9.4 the prompt was
-            // put on the next run's row, which the end then closed under it.)
-            session.surrealSessionId = session.afterEnd || session.ending
-                ? await state.store.createSession(session.agentId, session.sessionId, session.projectId || undefined)
-                : await state.store.ensureSessionRow(session.sessionId, session.agentId, session.projectId || undefined);
-            log.info(`[user-prompt-submit] backfilled session row for ${sessionId} → ${session.surrealSessionId}`);
+            // Which row, and when to wait for a session start: rowForPrompt. The
+            // run's end, if it has begun, waits for this prompt and then finds the
+            // row. A row a session start gave the run meanwhile is kept.
+            const row = await rowForPrompt(state, session);
+            if (row === undefined) {
+                log.info(`[user-prompt-submit] a session start gave ${sessionId} its row ${session.surrealSessionId}`);
+            }
+            else if (session.surrealSessionId) {
+                log.info(`[user-prompt-submit] a session start gave ${sessionId} its row ${session.surrealSessionId} meanwhile; ${row} left unused`);
+            }
+            else {
+                session.surrealSessionId = row;
+                log.info(`[user-prompt-submit] backfilled session row for ${sessionId} → ${row}`);
+            }
+            // Once the state has its row, the state it was made after during an end
+            // is not read again, and holding it would keep that state and the ones
+            // before it in memory as long as this one lives.
+            if (session.surrealSessionId)
+                session.duringEnd = undefined;
         }
         catch (e) {
             // T5: a failed session row orphans every turn written under this

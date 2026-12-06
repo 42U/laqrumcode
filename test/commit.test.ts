@@ -68,14 +68,14 @@ describe("commitKnowledge — concept kind", () => {
     const defaultResult = await commitKnowledge(state, {
       kind: "concept", name: "A", source: "test",
     });
-    const defaultQueryCalls = state.store.queryFirst.mock.calls.length;
+    const defaultQueryCalls = vi.mocked(state.store.queryFirst).mock.calls.length;
 
     const state2 = mockState();
     await commitKnowledge(state2, {
       kind: "concept", name: "B", source: "test",
       linkHierarchy: false, linkRelated: false,
     });
-    const disabledQueryCalls = state2.store.queryFirst.mock.calls.length;
+    const disabledQueryCalls = vi.mocked(state2.store.queryFirst).mock.calls.length;
 
     expect(disabledQueryCalls).toBeLessThan(defaultQueryCalls);
   });
@@ -314,7 +314,7 @@ describe("commitKnowledge — subagent kind", () => {
   it("throws when parent_session_id is missing", async () => {
     const state = mockSubagentState();
     await expect(
-      // @ts-expect-error testing runtime guard
+      // An empty value: the runtime guard.
       commitKnowledge(state, { ...baseData, parent_session_id: "" }),
     ).rejects.toThrow(/parent_session_id/);
   });
@@ -322,7 +322,7 @@ describe("commitKnowledge — subagent kind", () => {
   it("throws when surrealSessionId is missing", async () => {
     const state = mockSubagentState();
     await expect(
-      // @ts-expect-error testing runtime guard
+      // An empty value: the runtime guard.
       commitKnowledge(state, { ...baseData, surrealSessionId: "" }),
     ).rejects.toThrow(/surrealSessionId/);
   });
@@ -330,11 +330,11 @@ describe("commitKnowledge — subagent kind", () => {
   it("throws when correlation_key or run_id is missing (schema UNIQUE-on-NONE collision risk)", async () => {
     const state = mockSubagentState();
     await expect(
-      // @ts-expect-error testing runtime guard
+      // An empty value: the runtime guard.
       commitKnowledge(state, { ...baseData, correlation_key: "" }),
     ).rejects.toThrow(/correlation_key/);
     await expect(
-      // @ts-expect-error testing runtime guard
+      // An empty value: the runtime guard.
       commitKnowledge(state, { ...baseData, run_id: "" }),
     ).rejects.toThrow(/run_id/);
   });

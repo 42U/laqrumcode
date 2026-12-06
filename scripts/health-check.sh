@@ -35,8 +35,19 @@ for sock in "$HOME"/.laqrumcode-*.sock; do
     break
   fi
 done
+# The hook API listens on TCP instead when its socket path is too long for a
+# Unix socket (a long home directory), and writes its port here; hook-proxy.cjs
+# reads the same file when it finds no socket.
+if [ "$SOCK_FOUND" -eq 0 ] && [ -f "$HOME/.laqrumcode-port" ]; then
+  PORT=$(cat "$HOME/.laqrumcode-port" 2>/dev/null || true)
+  case "$PORT" in ''|*[!0-9]*) PORT="" ;; esac
+  if [ -n "$PORT" ] && curl -sf --max-time 2 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    echo "MCP Server: running (TCP 127.0.0.1:${PORT}, from \$HOME/.laqrumcode-port)"
+    SOCK_FOUND=1
+  fi
+fi
 if [ "$SOCK_FOUND" -eq 0 ]; then
-  echo "MCP Server: not running (no responsive socket under \$HOME/.laqrumcode-*.sock)"
+  echo "MCP Server: not running (no responsive socket under \$HOME/.laqrumcode-*.sock, nor a port in \$HOME/.laqrumcode-port)"
   STATUS="DEGRADED"
 fi
 

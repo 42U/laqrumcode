@@ -16,6 +16,7 @@ import { shouldHookRun } from "./profile.js";
 import { isProtectedConfigFile } from "./config-protection.js";
 import { checkFileEditGate, checkBashGate } from "./edit-gates.js";
 import { log } from "../log.js";
+import { errorMessage } from "../errors.js";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -147,7 +148,7 @@ function loadConfigGates() {
                 re = new RegExp(entry.match.pattern);
             }
             catch (e) {
-                log.warn(`[gate-registry] gate "${entry.id}": invalid regex: ${e.message}`);
+                log.warn(`[gate-registry] gate "${entry.id}": invalid regex: ${errorMessage(e)}`);
                 continue;
             }
             const validProfiles = entry.profiles.filter((p) => p === "minimal" || p === "standard" || p === "strict");
@@ -181,7 +182,7 @@ function loadConfigGates() {
         }
     }
     catch (e) {
-        log.warn(`[gate-registry] failed to load ${configPath}: ${e.message}`);
+        log.warn(`[gate-registry] failed to load ${configPath}: ${errorMessage(e)}`);
     }
 }
 // ── Lazy init ─────────────────────────────────────────────────────────

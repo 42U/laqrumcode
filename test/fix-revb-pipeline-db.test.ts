@@ -27,7 +27,7 @@ import {
   registerDrainSession, bindDrainSession, _resetDrainRegistryForTest,
 } from "../src/engine/drain-registry.js";
 import { log } from "../src/engine/log.js";
-import { runGuardedTool } from "../src/engine/write-guard.js";
+import { runGuardedTool, type GuardedToolResult } from "../src/engine/write-guard.js";
 import { MODEL_RESULTS_MAX_CHARS } from "../src/engine/model-json.js";
 
 const URL = process.env.SURREAL_URL ?? "ws://127.0.0.1:8000/rpc";
@@ -379,7 +379,7 @@ describe("finding 5: an unparseable / non-object extraction is retryable (bounde
     const bad = "```json\n" + JSON.stringify({ artifacts: [{ path: `https://deploy:${pass}@git.example.org/r.git`, action: "read", summary: "r" }] }) + "\n```";
     const refused = await runGuardedTool("commit_work_results", { work_id: id, results: bad },
       (a) => handleCommitWorkResults(state, sess("g4"), a));
-    expect(refused.isError).toBe(true);
+    expect((refused as GuardedToolResult).isError).toBe(true);
     expect(refused.content[0].text).toMatch(/"results\.artifacts\[\]\.path" is an identifier/);
     expect((await row(s, id)).status).toBe("processing"); // the handler never ran
     expect((await s.queryFirst<{ n: number }>(`SELECT count() AS n FROM artifact GROUP ALL`))[0]?.n ?? 0).toBe(0);

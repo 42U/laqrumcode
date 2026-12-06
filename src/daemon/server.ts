@@ -21,6 +21,7 @@ import { unlinkSync, existsSync, chmodSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { listenPrivateUnixSocket } from "../shared/net.js";
 import { PROOF_LABEL, newNonce, proofHex, safeEqual } from "../shared/auth-proof.js";
+import { errorMessage } from "../engine/errors.js";
 import {
   PROTOCOL_VERSION,
   IpcErrorCode,
@@ -170,8 +171,9 @@ export interface DaemonServerOpts {
    *  supersede cycle. */
   onSupersedeDeadline?: () => void;
   /** Idle-reaper: when clients.size === 0 for this many ms, fire onIdleReap.
-   *  Set to 0 to disable. Default wired in daemon/index.ts (0.7.11+) is
-   *  60s; users can override via LAQRUMCODE_DAEMON_IDLE_TIMEOUT_MS env var.
+   *  Set to 0 to disable. Default wired in daemon/index.ts is the
+   *  resource tier's: 60s, or 300s on the constrained tier; users can
+   *  override via LAQRUMCODE_DAEMON_IDLE_TIMEOUT_MS env var.
    *  Without this, a daemon that loses its last client just sits forever
    *  holding BGE-M3 in RAM — the gap the user named when asking "what
    *  happened to the reaper that handled these sorts of things?" */
@@ -437,7 +439,7 @@ export class DaemonServer {
           try {
             this.relistenAfterPause(server, label);
           } catch (e) {
-            this.opts.log.error(`[daemon] ${label} re-listen after accept pause failed: ${(e as Error).message}`);
+            this.opts.log.error(`[daemon] ${label} re-listen after accept pause failed: ${errorMessage(e)}`);
           }
         }, this.acceptPauseMs);
         timer.unref?.();
@@ -635,7 +637,7 @@ export class DaemonServer {
           });
         });
       } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code;
+        const code = (e as NodeJS.ErrnoException | null | undefined)?.code;
         if (code !== "EADDRINUSE") throw e; // unrelated bind failure — surface as-is
         // E10: the port is taken. Mirror the UDS path's stale-handling intent
         // (which unlinks a dead socket and re-binds): figure out WHO holds the
@@ -751,7 +753,7 @@ export class DaemonServer {
       if (this.clients.size === 0 && this.activityHolds.size === 0 && this.opts.onIdleReap) {
         this.opts.log.info(`[daemon] idle reaper firing: zero clients for ${ms}ms, exiting`);
         try { this.opts.onIdleReap(); } catch (e) {
-          this.opts.log.warn(`[daemon] onIdleReap callback threw: ${(e as Error).message}`);
+          this.opts.log.warn(`[daemon] onIdleReap callback threw: ${errorMessage(e)}`);
         }
       }
     }, ms);
@@ -1107,7 +1109,7 @@ export class DaemonServer {
         this.supersedeFired = true;
         this.opts.log.info(`[daemon] supersede grace window (${graceMs}ms) elapsed with ${this.clients.size} client(s) still attached — draining and exiting for code refresh`);
         try { this.opts.onSupersedeDeadline!(); } catch (e) {
-          this.opts.log.warn(`[daemon] onSupersedeDeadline callback threw: ${(e as Error).message}`);
+          this.opts.log.warn(`[daemon] onSupersedeDeadline callback threw: ${errorMessage(e)}`);
         }
       }, graceMs);
       this.supersedeGraceTimer.unref?.();
@@ -1150,7 +1152,7 @@ export class DaemonServer {
       this.disarmSupersedeGraceTimer();
       this.opts.log.info("[daemon] last client disconnected with supersede flag set — exiting for code refresh");
       try { this.opts.onSupersedeReady(); } catch (e) {
-        this.opts.log.warn(`[daemon] onSupersedeReady callback threw: ${(e as Error).message}`);
+        this.opts.log.warn(`[daemon] onSupersedeReady callback threw: ${errorMessage(e)}`);
       }
     }
   }
@@ -1252,7 +1254,7 @@ export class DaemonServer {
       this.sendResponse(sock, {
         jsonrpc: "2.0",
         id: null,
-        error: { code: -32700, message: "Parse error", data: (e as Error).message },
+        error: { code: -32700, message: "Parse error", data: errorMessage(e) },
       });
       return;
     }
@@ -1396,7 +1398,8 @@ export class DaemonServer {
       this.rpcsServedTotal++;
       this.sendResponse(sock, { jsonrpc: "2.0", id: req.id, result });
     } catch (e) {
-      const err = e as Error & { code?: unknown };
+      // e can be any thrown value, undefined included.
+      const code = (e as { code?: unknown } | null | undefined)?.code;
       // M2(a): a handler may throw an error that already carries a JSON-RPC
       // error code in the RETRYABLE family — notably EmbedBusyError
       // (DAEMON_RESTARTING) when the embed FIFO is full (backpressure). Honor
@@ -1405,16 +1408,16 @@ export class DaemonServer {
       // the user's turn on a transient embed-queue overflow. Only the retryable
       // codes the client actually re-tries are passed through; anything else
       // (a genuine handler bug) stays HANDLER_ERROR so it surfaces to the user.
-      const passthroughCode = isRetryableErrorCode(err.code) ? (err.code as number) : null;
+      const passthroughCode = isRetryableErrorCode(code) ? (code as number) : null;
       if (passthroughCode !== null) {
-        this.opts.log.warn(`[daemon] handler ${req.method} threw retryable (${passthroughCode}): ${err.message}`);
+        this.opts.log.warn(`[daemon] handler ${req.method} threw retryable (${passthroughCode}): ${errorMessage(e)}`);
       } else {
-        this.opts.log.warn(`[daemon] handler ${req.method} threw: ${err.message}`);
+        this.opts.log.warn(`[daemon] handler ${req.method} threw: ${errorMessage(e)}`);
       }
       this.sendResponse(sock, {
         jsonrpc: "2.0",
         id: req.id,
-        error: { code: passthroughCode ?? IpcErrorCode.HANDLER_ERROR, message: err.message },
+        error: { code: passthroughCode ?? IpcErrorCode.HANDLER_ERROR, message: errorMessage(e) },
       });
     } finally {
       this.rpcsInFlight--;
@@ -1427,7 +1430,7 @@ export class DaemonServer {
     try {
       sock.write(JSON.stringify(resp) + "\n");
     } catch (e) {
-      this.opts.log.warn(`[daemon] send response failed: ${(e as Error).message}`);
+      this.opts.log.warn(`[daemon] send response failed: ${errorMessage(e)}`);
     }
   }
 }

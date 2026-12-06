@@ -42,7 +42,9 @@ function harness(workspaceDir?: string) {
     workspaceDir,
     config: { paths: { cacheDir: dir } },
     getOrCreateSession: (id: string) => {
-      if (!sessions.has(id)) sessions.set(id, { sessionId: id, pendingToolArgs: new Map() });
+      // A session start counts itself on the state while it makes the run's
+      // pillars (SessionState.beginStart).
+      if (!sessions.has(id)) sessions.set(id, { sessionId: id, pendingToolArgs: new Map(), beginStart: () => () => {} });
       return sessions.get(id);
     },
     getSession: (id: string) => sessions.get(id),

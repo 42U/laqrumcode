@@ -445,7 +445,7 @@ describe("pending-work banners only when auto-drain is off or unavailable", () =
       workspaceDir: dir,
       config: { paths: { cacheDir: dir } },
       getOrCreateSession: (id: string) => {
-        if (!sessions.has(id)) sessions.set(id, { sessionId: id });
+        if (!sessions.has(id)) sessions.set(id, { sessionId: id, beginStart: () => () => {} });
         return sessions.get(id);
       },
     } as unknown as GlobalPluginState;

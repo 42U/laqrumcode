@@ -264,7 +264,7 @@ describe("store backstops: secret + precomputed vector → redacted text stored,
 
   it("update_skill called directly: fields redacted and the vector is of the redacted text (old body included)", async () => {
     const embedArgs: string[] = [];
-    const queryFirst = vi.fn(async (sql: string) => (sql.includes("FROM skill")
+    const queryFirst = vi.fn(async (sql: string, _bindings?: unknown) => (sql.includes("FROM skill")
       ? [{ id: "skill:s1", description: "old description", body: `old body with ${CANARY} in it` }]
       : [{ id: "skill:s1" }]));
     const state = {

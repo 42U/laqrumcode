@@ -19,6 +19,8 @@ import { StringDecoder } from "node:string_decoder";
 import { PROTOCOL_VERSION, } from "../shared/ipc-types.js";
 import { readDaemonToken } from "./daemon-spawn.js";
 import { PROOF_LABEL, newNonce, proofHex, safeEqual } from "../shared/auth-proof.js";
+import { unixSocketPathFits } from "../shared/net.js";
+import { errorMessage } from "../engine/errors.js";
 /** LAQ-SEC-010 escape hatch: allow a TCP client to fall back to the legacy
  *  raw-token handshake against a daemon that does not implement
  *  meta.challenge (<= 0.9.0). OFF by default — "method not found" is exactly
@@ -101,6 +103,13 @@ export class IpcClient {
                 reject(new IpcError(-32002 /* IpcErrorCode.DAEMON_RESTARTING */, `IpcClient TCP mode requires a positive tcpPort (got ${String(this.opts.tcpPort)})`));
                 return;
             }
+            // A socket path too long for sun_path would be connected at its
+            // truncated prefix, to whatever is there (unixSocketPathFits). Refused;
+            // the daemon listens on TCP when its path is that long.
+            if (this.opts.socketPath && !unixSocketPathFits(this.opts.socketPath)) {
+                reject(Object.assign(new Error(`Unix socket path is ${Buffer.byteLength(this.opts.socketPath)} bytes, more than sun_path holds here: ${this.opts.socketPath}`), { code: "ENAMETOOLONG", path: this.opts.socketPath }));
+                return;
+            }
             const sock = this.opts.socketPath
                 ? createConnection({ path: this.opts.socketPath })
                 : createConnection({ host: this.opts.tcpHost ?? "127.0.0.1", port: this.opts.tcpPort });
@@ -164,7 +173,7 @@ export class IpcClient {
         }
         catch (e) {
             const err = e;
-            if (err.code === -32601) {
+            if (err?.code === -32601) {
                 if (legacyTcpDaemonAllowed()) {
                     this.log.warn(`[ipc-client] daemon on TCP port ${port} lacks meta.challenge — proceeding UNAUTHENTICATED because LAQRUMCODE_ALLOW_LEGACY_TCP_DAEMON=1`);
                     return null;
@@ -284,7 +293,7 @@ export class IpcClient {
             catch (e) {
                 clearTimeout(timer);
                 this.pending.delete(id);
-                reject(new IpcError(-32002 /* IpcErrorCode.DAEMON_RESTARTING */, `write failed: ${e.message}`));
+                reject(new IpcError(-32002 /* IpcErrorCode.DAEMON_RESTARTING */, `write failed: ${errorMessage(e)}`));
             }
         });
     }

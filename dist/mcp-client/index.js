@@ -26,9 +26,10 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, } from "@modelcontextprotocol/sdk/types.js";
 import { IpcClient } from "./ipc-client.js";
-import { ensureDaemon, resolveTransport } from "./daemon-spawn.js";
+import { ensureDaemon } from "./daemon-spawn.js";
 import { MCP_TO_IPC_METHOD, toolsForSession, toolAllowedForSession, isDrainSession, DRAIN_SCOPE_REFUSAL } from "../shared/tool-defs.js";
 import { log } from "../engine/log.js";
+import { errorMessage } from "../engine/errors.js";
 import { nodeFloorWarning } from "../shared/node-floor.js";
 const CLIENT_VERSION = "0.9.3";
 let ipc = null;
@@ -162,7 +163,7 @@ async function connectAndHandshake() {
                 // and meta.shutdown have been there from the start). Retained for
                 // backward compat with very old running daemons; very unlikely in
                 // practice this many versions later.
-                log.warn(`[mcp-client] meta.requestSupersede unavailable on this daemon (${e.message}); checking orphan status for direct recycle`);
+                log.warn(`[mcp-client] meta.requestSupersede unavailable on this daemon (${errorMessage(e)}); checking orphan status for direct recycle`);
                 const recycled = await tryOrphanRecycle(client, socketPath, handshake.daemonVersion);
                 if (recycled)
                     return recycled;
@@ -188,7 +189,7 @@ async function tryOrphanRecycle(client, socketPath, daemonVersion) {
         activeClients = health?.stats?.activeClients;
     }
     catch (e) {
-        log.error(`[mcp-client] meta.health failed during orphan check (${e.message}); leaving stale daemon in place`);
+        log.error(`[mcp-client] meta.health failed during orphan check (${errorMessage(e)}); leaving stale daemon in place`);
         return null;
     }
     const action = decideOrphanAction(activeClients);
@@ -219,7 +220,7 @@ async function tryOrphanRecycle(client, socketPath, daemonVersion) {
     // file to watch — the OS frees the loopback port on process exit, so give a
     // bounded grace delay before respawn. ensureDaemon's fast-path ping would
     // still reach the daemon if it lingers, which is harmless (we'd reuse it).
-    if (resolveTransport() === "tcp") {
+    if (client.isTcp) { // the transport this client reached the daemon over
         await new Promise(r => setTimeout(r, 1_000));
     }
     else {
@@ -291,15 +292,16 @@ async function handleToolCall(toolName, args) {
         return result;
     }
     catch (e) {
+        // e can be any thrown value, undefined included.
         const err = e;
-        if (err.code === -32002 /* IpcErrorCode.DAEMON_RESTARTING */ ||
-            err.code === -32001 /* IpcErrorCode.DAEMON_BOOTSTRAPPING */ ||
-            err.code === -32006 /* IpcErrorCode.UNAUTHORIZED */) {
+        if (err?.code === -32002 /* IpcErrorCode.DAEMON_RESTARTING */ ||
+            err?.code === -32001 /* IpcErrorCode.DAEMON_BOOTSTRAPPING */ ||
+            err?.code === -32006 /* IpcErrorCode.UNAUTHORIZED */) {
             // One retry after re-establishing the connection. If the daemon was
             // mid-restart, this should land cleanly the second time. UNAUTHORIZED
             // (E2): a bare TCP reconnect can leave the new socket un-handshaked;
             // getOrConnectIpc()/connectAndHandshake below re-handshakes, re-authing it.
-            log.warn(`[mcp-client] daemon transient error, reconnecting and retrying once: ${err.message}`);
+            log.warn(`[mcp-client] daemon transient error, reconnecting and retrying once: ${errorMessage(e)}`);
             // Jittered backoff before the reconnect. When one daemon exit rejects
             // in-flight calls across several concurrent sessions at once, a zero-delay
             // reconnect makes every relay re-handshake (and possibly re-spawn) in the
@@ -317,12 +319,12 @@ async function handleToolCall(toolName, args) {
                 return {
                     content: [{
                             type: "text",
-                            text: `laqrumcode daemon unavailable after retry: ${retryErr.message}`,
+                            text: `laqrumcode daemon unavailable after retry: ${errorMessage(retryErr)}`,
                         }],
                 };
             }
         }
-        return { content: [{ type: "text", text: `laqrumcode error: ${err.message}` }] };
+        return { content: [{ type: "text", text: `laqrumcode error: ${errorMessage(e)}` }] };
     }
 }
 async function shutdown() {
@@ -366,7 +368,7 @@ async function main() {
     // log and CONTINUE. We do NOT exit — an isolated background rejection must not
     // take down the session; in-flight tool calls already reject via the IPC layer.
     process.on("uncaughtException", (err) => {
-        log.error(`[mcp-client] uncaughtException — continuing: ${err.message}`, err);
+        log.error(`[mcp-client] uncaughtException — continuing: ${errorMessage(err)}`, err);
     });
     process.on("unhandledRejection", (reason) => {
         log.error(`[mcp-client] unhandledRejection — continuing:`, reason);
@@ -390,7 +392,7 @@ async function main() {
     // contention bug 0.6.7 hit (background-eager + foreground-tool-call both
     // racing for the spawn lock). Now they share the same in-flight promise.
     getOrConnectIpc().catch((e) => {
-        log.warn(`[mcp-client] background daemon connect failed (will retry on first tool call): ${e.message}`);
+        log.warn(`[mcp-client] background daemon connect failed (will retry on first tool call): ${errorMessage(e)}`);
     });
 }
 main().catch((err) => {

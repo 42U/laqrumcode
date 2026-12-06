@@ -41,7 +41,11 @@
  *   # destructive (only after verifying laqrumcode ingest worked)
  *   node scripts/migrate-claude-auto-memory.mjs --delete
  *
- * Requires: laqrumcode daemon running on ~/.laqrumcode-daemon.sock
+ * Requires: laqrumcode daemon running on its Unix socket, $LAQRUMCODE_DAEMON_SOCKET
+ * or else ~/.laqrumcode-daemon.sock (the path the daemon itself takes). Not on
+ * Windows, under LAQRUMCODE_DAEMON_TRANSPORT=tcp, nor where that path is too
+ * long for a Unix socket: the daemon listens on TCP there, which this script
+ * does not speak.
  */
 
 import { readFile, readdir, stat, writeFile, unlink, mkdir, rename } from "node:fs/promises";
@@ -51,7 +55,13 @@ import { join, basename } from "node:path";
 import { homedir } from "node:os";
 
 const HOME = homedir();
-const DAEMON_SOCKET = join(HOME, ".laqrumcode-daemon.sock");
+// The daemon's socket, found as the daemon finds it (resolveDaemonSocketPath
+// in src/shared/ipc-types.ts). Until 0.9.4 this script ignored the override.
+const DAEMON_SOCKET = process.env.LAQRUMCODE_DAEMON_SOCKET
+  || join(process.env.HOME || process.env.USERPROFILE || HOME, ".laqrumcode-daemon.sock");
+// Node binds and connects a longer path at its truncated prefix, silently, and
+// the daemon listens on TCP instead (unixSocketPathFits in src/shared/net.ts).
+const socketFits = (p) => Buffer.byteLength(p) <= (process.platform === "linux" ? 107 : 103);
 const PROJECTS_ROOT = join(HOME, ".claude", "projects");
 
 // ── Args ────────────────────────────────────────────────────────────────────
@@ -69,6 +79,17 @@ const TARGET = argv.find(a => !a.startsWith("--") && a !== String(BATCH_SIZE));
 let rpcId = 0;
 function callDaemon(method, params) {
   return new Promise((resolve, reject) => {
+    // Where the daemon is on TCP, as it decides it (resolveTransport in
+    // src/mcp-client/daemon-spawn.ts): on Windows, under the TCP opt-in, and
+    // where its socket path does not fit.
+    const tcp = process.platform === "win32" ? ["on Windows", ""]
+      : process.env.LAQRUMCODE_DAEMON_TRANSPORT === "tcp" ? ["LAQRUMCODE_DAEMON_TRANSPORT=tcp", " Unset LAQRUMCODE_DAEMON_TRANSPORT for the daemon and for this script."]
+      : !socketFits(DAEMON_SOCKET) ? [`${DAEMON_SOCKET} is ${Buffer.byteLength(DAEMON_SOCKET)} bytes, more than a Unix socket path holds here`, " Set LAQRUMCODE_DAEMON_SOCKET to a shorter path for the daemon and for this script."]
+      : null;
+    if (tcp) {
+      reject(new Error(`The daemon listens on TCP, not on a Unix socket (${tcp[0]}), and this script speaks only the Unix socket.${tcp[1]}`));
+      return;
+    }
     if (!existsSync(DAEMON_SOCKET)) {
       reject(new Error(`Daemon socket missing at ${DAEMON_SOCKET}. Start the daemon first.`));
       return;

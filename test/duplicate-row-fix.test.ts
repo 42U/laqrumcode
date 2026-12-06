@@ -72,7 +72,6 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!store) return;
   try { await store.queryExec(`REMOVE DATABASE ${TEST_DB}`); } catch { /* ok */ }
-  try { await store.shutdown?.(); } catch { /* ok */ }
   try { await store.dispose(); } catch { /* ok */ }
 }, 15_000);
 
@@ -554,7 +553,7 @@ describe("seedIdentity mutex", () => {
   });
 
   it("mutex clears when the inner work throws (next call runs fresh)", async () => {
-    const queryFirst = vi.fn(async () => { throw new Error("db kaboom"); });
+    const queryFirst = vi.fn(async (_sql: string): Promise<unknown[]> => { throw new Error("db kaboom"); });
     const queryExec = vi.fn(async () => {});
     const store = {
       isAvailable: () => true,
@@ -622,8 +621,8 @@ describe("seedCognitiveBootstrap mutex", () => {
     // queryFirst throws — the migration step at the top of the impl catches
     // it via swallow.warn, so the mutex must still clear via .finally().
     // We need a harder failure: make queryExec throw on the migration DELETE.
-    const queryFirst = vi.fn(async () => { throw new Error("kaboom"); });
-    const queryExec = vi.fn(async () => { throw new Error("kaboom"); });
+    const queryFirst = vi.fn(async (_sql: string): Promise<unknown[]> => { throw new Error("kaboom"); });
+    const queryExec = vi.fn(async (..._args: unknown[]): Promise<void> => { throw new Error("kaboom"); });
     const createCoreMemory = vi.fn(async () => "core_memory:abc");
     const store = {
       isAvailable: () => true,

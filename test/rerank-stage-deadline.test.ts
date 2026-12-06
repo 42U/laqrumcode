@@ -13,6 +13,7 @@ import {
   _setRankingCtxForTest,
   _resetRerankBreaker,
   BAND_LOAD_BEARING_MIN,
+  type SalienceBand,
 } from "../src/engine/graph-context.js";
 
 function fakeCtx(chunkDelayMs: number, score = 0.9) {
@@ -29,7 +30,7 @@ function fakeCtx(chunkDelayMs: number, score = 0.9) {
   return { ctx: ctx as never, calls };
 }
 
-function candidates(n: number) {
+function candidates(n: number): Array<{ id: string; text: string; finalScore: number; crossScore?: number; band?: SalienceBand }> {
   return Array.from({ length: n }, (_, i) => ({ id: `concept:c${i}`, text: `candidate number ${i} about testing`, finalScore: 1 - i / 100 }));
 }
 

@@ -147,6 +147,15 @@ export declare function classifyDrainExit(f: DrainExitFacts): {
  *  memory_health to RED. Exported so the regression test pins the exact wiring
  *  the child-exit handler uses without spawning a real subprocess. */
 export declare function drainOutcomeToStatus(outcome: "progress" | "fast-failure" | "neutral"): "ok" | "error";
+/** This process launches no extractor: the single-process server
+ *  (mcp-server.ts). An extractor runs the plugin's own MCP server definition,
+ *  and a laqrumcode server refuses every tool call of a drain session it did
+ *  not register (drain-registry.ts checkDrainToolAccess), which is every one
+ *  this process would launch. Until 0.9.4 a session's end there launched one
+ *  all the same (triggerDrainCheck), and it was refused. The queue is then
+ *  the conversation's to work through (the session start's note, as when
+ *  LAQRUMCODE_AUTO_DRAIN=0). */
+export declare function disableDrainLaunches(): void;
 /** Test hook — reset backoff state between cases. */
 export declare function resetDrainBackoffForTest(): void;
 /** MCP output ceiling for the drain session (tokens). See buildDrainEnv. */

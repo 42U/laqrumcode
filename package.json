@@ -48,7 +48,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "live-fire": "node scripts/live-fire.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "start": "node dist/mcp-server.js"
   },
   "dependencies": {

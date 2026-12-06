@@ -86,7 +86,7 @@ export function consumeMigrateApproval(cacheDir: string, dir: string, now: numbe
     // O_NONBLOCK: a FIFO planted at this path must not block the daemon's event loop.
     fd = openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
   } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
+    const code = (e as NodeJS.ErrnoException | null | undefined)?.code;
     // ELOOP: the path is a symlink (O_NOFOLLOW). Remove it; never follow it.
     if (code === "ELOOP") { remove(path); return { approved: false, reason: "untrusted_file" }; }
     return { approved: false, reason: "none" };

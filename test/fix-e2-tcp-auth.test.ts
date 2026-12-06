@@ -24,7 +24,7 @@
  */
 import { describe, it, expect, afterEach } from "vitest";
 import { connect } from "node:net";
-import { DaemonServer } from "../src/daemon/server.js";
+import { DaemonServer, type HandlerContext } from "../src/daemon/server.js";
 
 const SILENT_LOG = { info: () => {}, warn: () => {}, error: () => {} };
 
@@ -37,7 +37,7 @@ const RPC_UNAUTHORIZED = -32006;
  *  meta.handshake handler). Throws on mismatch; marks the socket authed on a
  *  match OR when no token is required. */
 function makeHandshakeHandler(token: string | null) {
-  return async (params: unknown, ctx: { markAuthed: () => void; registerIdentity: (i: unknown) => void }) => {
+  return async (params: unknown, ctx: HandlerContext) => {
     const p = (params as { handshake?: string; clientInfo?: unknown }) ?? {};
     if (token !== null) {
       const presented = typeof p.handshake === "string" ? p.handshake : "";

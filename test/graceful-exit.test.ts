@@ -13,14 +13,22 @@
  *
  * What is tested here:
  *   - runGracefulExit: the order of its steps, one budget for all that comes
- *     before the store's close, the three steps of the drain at once, and a
- *     step that does not keep its bound left behind;
- *   - GlobalPluginState: the stores closed together, then the model; the
- *     registered work waited for in rounds; a shutdown that begins ends a
- *     session end's wait;
+ *     before the store's close (what is left once the hooks are stopped), the
+ *     three steps of the drain at once, a step that does not keep its bound
+ *     left behind, and one that fails passed over, with an Error or not;
+ *   - runSingleProcessExit, the single-process server's exit: the same steps,
+ *     the database's supervisor stood down with the shutdown's beginning, the
+ *     database let go last, the registered work waited for within the budget
+ *     (the watchdog less the closes' reserve), a step that fails passed over
+ *     (also one that fails with what is not an Error), the supervisor stood
+ *     down when the state's beginning of the shutdown fails, and its watchdog;
+ *   - GlobalPluginState: the stores closed together, then the model (by the
+ *     order of the closes, not by the clock); the registered work waited for
+ *     in rounds; a shutdown that begins ends a session end's wait;
  *   - DaemonServer.close within the bound it is given, and with a client that
  *     never closes its side;
- *   - stopUiServer with a request still being sent;
+ *   - stopUiServer with a request still being sent, on a UI that first shows
+ *     it is the one the test started;
  *   - a hook's work registered while it runs.
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
@@ -39,7 +47,7 @@ vi.mock("node:fs", async (original) => {
   };
 });
 
-import { runGracefulExit, type GracefulExitSteps } from "../src/daemon/graceful-exit.js";
+import { runGracefulExit, runSingleProcessExit, type GracefulExitSteps, type SingleProcessExit } from "../src/daemon/graceful-exit.js";
 import { GlobalPluginState } from "../src/engine/state.js";
 import { DaemonServer } from "../src/daemon/server.js";
 import { handleSessionEnd } from "../src/hook-handlers/session-end.js";
@@ -62,6 +70,10 @@ const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const never = () => new Promise<void>(() => { /* never settles */ });
 /** `p`, or "timed out" after ms: a test that would hang fails instead. */
 const within = <T>(p: Promise<T>, ms: number) => Promise.race([p, wait(ms).then(() => "timed out" as const)]);
+
+// A test on a fake clock that times out never reaches its own finally: the
+// clock is put back here, or the tests after it would wait on it.
+afterEach(() => { vi.useRealTimers(); });
 
 /** Steps that log when they begin and when they are done, each done on the
  *  next turn of the timers (or never, for those named in `hang`). */
@@ -91,6 +103,17 @@ describe("runGracefulExit", () => {
     expect(log.slice(0, 3)).toEqual(["beginShutdown", "stopHooks", "stopHooks done"]);
     expect(log.slice(3, 6).sort()).toEqual(["closeRpc(5000)", "drainTasks(5000)", "stopExtractor(3000)"]);
     expect(log.slice(-2)).toEqual(["closeStores", "closeStores done"]);
+  });
+
+  it("the drain's budget is what is left once the hooks are stopped", async () => {
+    const T = 1_000_000;
+    let t = T;
+    const log: string[] = [];
+    await runGracefulExit(steps(log, {
+      stopHooks: async () => { log.push("stopHooks"); t += 2_000; },
+    }), { deadline: T + 8_000, closeReserveMs: 3_000, extractorGraceMs: 4_000, now: () => t });
+    // Measured before the hooks were stopped, it would be 5000, 5000 and 4000.
+    expect(log.slice(2, 5).sort()).toEqual(["closeRpc(3000)", "drainTasks(3000)", "stopExtractor(3000)"]);
   });
 
   it("the extractor gets no more than is left, and with nothing left no step waits", async () => {
@@ -136,23 +159,197 @@ describe("runGracefulExit", () => {
     }), { deadline: Date.now() + 8_000, closeReserveMs: 3_000, extractorGraceMs: 3_000 });
     expect(log.slice(-1)).toEqual(["closeStores done"]);
   });
+
+  it("nor does a failed beginning of the shutdown or a failed close: it resolves, and its caller goes on", async () => {
+    const log: string[] = [];
+    const exit = runGracefulExit(steps(log, {
+      beginShutdown: () => { log.push("beginShutdown"); throw new Error("beginning failed"); },
+      closeStores: async () => { log.push("closeStores"); throw new Error("closing failed"); },
+    }), { deadline: Date.now() + 8_000, closeReserveMs: 3_000, extractorGraceMs: 3_000 });
+    await expect(exit).resolves.toBeUndefined();
+    expect(log.slice(0, 3)).toEqual(["beginShutdown", "stopHooks", "stopHooks done"]);
+    expect(log).toEqual(expect.arrayContaining(["stopExtractor done", "closeRpc done", "drainTasks done"]));
+    expect(log.slice(-1)).toEqual(["closeStores"]);
+  });
+
+  it("nor does a step that fails with what is not an Error (undefined, null)", async () => {
+    const log: string[] = [];
+    const exit = runGracefulExit(steps(log, {
+      beginShutdown: () => { log.push("beginShutdown"); throw undefined; },
+      closeStores: async () => { log.push("closeStores"); throw null; },
+    }), { deadline: Date.now() + 8_000, closeReserveMs: 3_000, extractorGraceMs: 3_000 });
+    await expect(exit).resolves.toBeUndefined();
+    expect(log.slice(0, 2)).toEqual(["beginShutdown", "stopHooks"]);
+    expect(log.slice(-1)).toEqual(["closeStores"]);
+  });
 });
 
 function plainState(store: unknown = { isAvailable: () => false }, embeddings: unknown = { isAvailable: () => false }) {
   return new GlobalPluginState({ thresholds: { midSessionCleanupThreshold: 25_000 }, paths: { cacheDir: "/tmp" } } as never, store as never, embeddings as never);
 }
 
+describe("runSingleProcessExit (the single-process server)", () => {
+  function exitOf(log: string[], over: Partial<SingleProcessExit> = {}): SingleProcessExit & { exits: number[] } {
+    const exits: number[] = [];
+    return {
+      exits,
+      state: {
+        beginShutdown: () => { log.push("beginShutdown"); },
+        awaitPendingTasks: async (ms) => { log.push(`awaitPendingTasks(${ms > 0 ? "some" : "none"})`); },
+        shutdown: async () => { log.push("shutdown"); },
+      },
+      standDownSupervisor: () => { log.push("standDownSupervisor"); },
+      stopHooks: async () => { log.push("stopHooks"); },
+      stopExtractor: async (g) => { log.push(`stopExtractor(${g})`); },
+      releaseDatabase: () => { log.push("releaseDatabase"); },
+      exit: (code) => { exits.push(code); },
+      watchdogMs: 8_000,
+      closeReserveMs: 3_000,
+      extractorGraceMs: 3_000,
+      ...over,
+    };
+  }
+
+  it("begins the shutdown and stands the database's supervisor down before it stops the hooks, stops the extractor, waits for the work, closes, then lets the database go", async () => {
+    const log: string[] = [];
+    const x = exitOf(log);
+    await runSingleProcessExit(x);
+    expect(log.slice(0, 3)).toEqual(["beginShutdown", "standDownSupervisor", "stopHooks"]);
+    expect(log.slice(3, 5).sort()).toEqual(["awaitPendingTasks(some)", "stopExtractor(3000)"]);
+    expect(log.slice(5)).toEqual(["shutdown", "releaseDatabase"]);
+    expect(x.exits).toEqual([]);
+  });
+
+  it("with no state, still stops the hooks and the extractor and lets the database go", async () => {
+    const log: string[] = [];
+    await runSingleProcessExit(exitOf(log, { state: null }));
+    expect(log).toEqual(["standDownSupervisor", "stopHooks", "stopExtractor(3000)", "releaseDatabase"]);
+  });
+
+  it("waits for the registered work within its budget, the shutdown begun, then closes the state", async () => {
+    const state = plainState();
+    let stored = false;
+    state.registerPendingTask(wait(50).then(() => { stored = true; }));
+    // A task that never settles: the wait ends at the budget (watchdog less reserve).
+    state.registerPendingTask(never());
+    const closed = vi.spyOn(state, "shutdown").mockImplementation(async () => { /* closed */ });
+    const t0 = Date.now();
+    await runSingleProcessExit(exitOf([], { state, watchdogMs: 600, closeReserveMs: 300 }));
+    const took = Date.now() - t0;
+    expect(stored).toBe(true);
+    expect(state.isShuttingDown).toBe(true);
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(took).toBeGreaterThanOrEqual(250);
+    expect(took).toBeLessThan(1_500);
+  });
+
+  it("ends the process with 1 when it is not done by its watchdog", async () => {
+    const log: string[] = [];
+    const x = exitOf(log, { watchdogMs: 300, closeReserveMs: 100 });
+    x.state!.shutdown = never;
+    const t0 = Date.now();
+    void runSingleProcessExit(x);
+    for (let i = 0; i < 100 && x.exits.length === 0; i++) await wait(20);
+    expect(x.exits).toEqual([1]);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(250);
+    expect(log).not.toContain("releaseDatabase");
+  });
+
+  it("a step that fails does not stop it, and its watchdog does not fire once it is done", async () => {
+    // The clock is the test's: no stall of the machine can fire the watchdog first.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const log: string[] = [];
+      const x = exitOf(log, {
+        stopHooks: async () => { throw new Error("stopping the hooks failed"); },
+        stopExtractor: async () => { throw new Error("no extractor"); },
+        releaseDatabase: () => { log.push("releaseDatabase"); throw new Error("letting go failed"); },
+      });
+      x.state!.shutdown = async () => { throw new Error("closing failed"); };
+      await expect(runSingleProcessExit(x)).resolves.toBeUndefined();
+      expect(log).toEqual(["beginShutdown", "standDownSupervisor", "awaitPendingTasks(some)", "releaseDatabase"]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(x.exits).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stands the database's supervisor down also when the state's beginning of the shutdown throws, and goes on", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const log: string[] = [];
+      const x = exitOf(log);
+      x.state!.beginShutdown = () => { log.push("beginShutdown"); throw new Error("beginning failed"); };
+      await expect(runSingleProcessExit(x)).resolves.toBeUndefined();
+      expect(log.slice(0, 3)).toEqual(["beginShutdown", "standDownSupervisor", "stopHooks"]);
+      expect(log.slice(-2)).toEqual(["shutdown", "releaseDatabase"]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(x.exits).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("steps that fail with what is not an Error (undefined, null) do not stop it either", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const log: string[] = [];
+      const x = exitOf(log, {
+        releaseDatabase: () => { log.push("releaseDatabase"); throw undefined; },
+      });
+      x.state!.beginShutdown = () => { log.push("beginShutdown"); throw undefined; };
+      x.state!.shutdown = async () => { log.push("shutdown"); throw null; };
+      await expect(runSingleProcessExit(x)).resolves.toBeUndefined();
+      expect(log.slice(0, 2)).toEqual(["beginShutdown", "standDownSupervisor"]);
+      expect(log.slice(-2)).toEqual(["shutdown", "releaseDatabase"]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(x.exits).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives the work under way what its watchdog leaves less what the closes need", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const given: Record<string, number> = {};
+      const x = exitOf([], {
+        stopExtractor: async (g) => { given.extractor = g; },
+        watchdogMs: 8_000,
+        closeReserveMs: 3_000,
+        extractorGraceMs: 6_000,
+      });
+      x.state!.awaitPendingTasks = async (ms) => { given.work = ms; };
+      await runSingleProcessExit(x);
+      // 8000 less the 3000 kept for the closes; the extractor no more than that.
+      expect(given).toEqual({ work: 5_000, extractor: 5_000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("GlobalPluginState at shutdown", () => {
   it("closes the two stores together, then frees the model", async () => {
     const log: string[] = [];
-    const closing = (name: string) => ({ isAvailable: () => true, dispose: async () => { log.push(name); await wait(150); log.push(`${name} closed`); } });
+    // Each close is held open by the test until it lets it go.
+    const open: Record<string, () => void> = {};
+    const closing = (name: string) => ({
+      isAvailable: () => true,
+      dispose: () => new Promise<void>((done) => { log.push(name); open[name] = () => { log.push(`${name} closed`); done(); }; }),
+    });
     const state = plainState(closing("store"), { isAvailable: () => true, dispose: async () => { log.push("model"); } });
     state.maintenanceStore = closing("maintenance") as never;
-    const t0 = Date.now();
-    await state.shutdown();
-    expect(log.slice(0, 2).sort()).toEqual(["maintenance", "store"]);
+    const shutting = state.shutdown();
+    await wait(20);
+    expect([...log].sort(), "both closes under way before either is done, and nothing else").toEqual(["maintenance", "store"]);
+    open.store();
+    await wait(20);
+    expect(log, "the model waits for the other close").not.toContain("model");
+    open.maintenance();
+    expect(await within(shutting, 1_000)).not.toBe("timed out");
     expect(log.slice(-1)).toEqual(["model"]);
-    expect(Date.now() - t0).toBeLessThan(290);
     expect(state.isShuttingDown).toBe(true);
   });
 
@@ -245,6 +442,20 @@ describe("DaemonServer.close within its bound", () => {
   });
 });
 
+/** The whole answer to a complete request with a Host that is not loopback. */
+function foreignHostAnswer(port: number): Promise<string> {
+  return new Promise((resolve) => {
+    const s = connect({ host: "127.0.0.1", port });
+    let got = "";
+    const done = () => { clearTimeout(timer); resolve(got); };
+    const timer = setTimeout(() => { s.destroy(); resolve(got); }, 1_000);
+    s.on("data", (d) => { got += d.toString(); });
+    s.on("error", done);
+    s.on("close", done);
+    s.on("connect", () => { s.write("GET /ui HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"); });
+  });
+}
+
 describe("stopUiServer", () => {
   const prev = { port: process.env.LAQRUMCODE_UI_PORT, ui: process.env.LAQRUMCODE_UI };
   afterEach(async () => {
@@ -262,6 +473,11 @@ describe("stopUiServer", () => {
     delete process.env.LAQRUMCODE_UI;
     ui.assets = true;
     await startUiServer(plainState(), "t".repeat(64));
+    // The port was free a moment ago: first show that the UI on it is the
+    // one this test started (another process could have taken the port, and
+    // startUiServer then only logs that it could not listen). A whole request
+    // with a Host that is not loopback gets the UI's own refusal.
+    expect(await foreignHostAnswer(port)).toMatch(/^HTTP\/1\.1 403[\s\S]*Forbidden: non-loopback Host/);
     const sock = connect({ host: "127.0.0.1", port });
     sock.on("error", () => { /* the server ends it */ });
     await new Promise<void>((r) => sock.on("connect", () => r()));

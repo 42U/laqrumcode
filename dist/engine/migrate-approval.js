@@ -89,7 +89,7 @@ export function consumeMigrateApproval(cacheDir, dir, now = Date.now()) {
         fd = openSync(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0));
     }
     catch (e) {
-        const code = e.code;
+        const code = e?.code;
         // ELOOP: the path is a symlink (O_NOFOLLOW). Remove it; never follow it.
         if (code === "ELOOP") {
             remove(path);

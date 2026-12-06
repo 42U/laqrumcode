@@ -61,7 +61,7 @@ function acquireTrainingLock(lockPath) {
             };
         }
         catch (e) {
-            if (e.code !== "EEXIST")
+            if (e?.code !== "EEXIST")
                 throw e;
             return null;
         }

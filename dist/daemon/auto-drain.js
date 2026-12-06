@@ -43,7 +43,7 @@ import { join, resolve, dirname } from "node:path";
 import { homedir, platform } from "node:os";
 import { fileURLToPath } from "node:url";
 import { log, rotateLogIfOversized } from "../engine/log.js";
-import { swallow } from "../engine/errors.js";
+import { errorMessage, swallow } from "../engine/errors.js";
 import { countActionablePendingWork, claimNextWorkItem, revertClaimedItem } from "../tools/pending-work.js";
 import { SOUL_WORK_TYPES, readSoulState, soulConsolidationActionable } from "../engine/soul-v2.js";
 import { registerDrainSession, bindDrainSession, unregisterDrainSession, getDrainBinding, } from "../engine/drain-registry.js";
@@ -159,6 +159,19 @@ export function classifyDrainExit(f) {
 export function drainOutcomeToStatus(outcome) {
     return outcome === "fast-failure" ? "error" : "ok";
 }
+/** Set by a process whose extractors could not work (disableDrainLaunches). */
+let drainLaunchesDisabled = false;
+/** This process launches no extractor: the single-process server
+ *  (mcp-server.ts). An extractor runs the plugin's own MCP server definition,
+ *  and a laqrumcode server refuses every tool call of a drain session it did
+ *  not register (drain-registry.ts checkDrainToolAccess), which is every one
+ *  this process would launch. Until 0.9.4 a session's end there launched one
+ *  all the same (triggerDrainCheck), and it was refused. The queue is then
+ *  the conversation's to work through (the session start's note, as when
+ *  LAQRUMCODE_AUTO_DRAIN=0). */
+export function disableDrainLaunches() {
+    drainLaunchesDisabled = true;
+}
 /** Test hook — reset backoff state between cases. */
 export function resetDrainBackoffForTest() {
     consecutiveFastFailures = 0;
@@ -166,6 +179,7 @@ export function resetDrainBackoffForTest() {
     consecutiveNonCommits = 0;
     soulLane = { consecutiveFastFailures: 0, drainCooldownUntil: 0, consecutiveNonCommits: 0 };
     lastFetchedLaunch = null;
+    drainLaunchesDisabled = false;
 }
 /** The laqrumcode plugin install dir, derived from this daemon's own code
  *  location. Used as `--plugin-dir` on spawned drain subprocesses so they
@@ -382,7 +396,7 @@ function isPidAlive(pid) {
         return true;
     }
     catch (e) {
-        return e.code === "EPERM";
+        return e?.code === "EPERM";
     }
 }
 /** Stale-recovery age: a marker file older than this with a non-matching
@@ -493,7 +507,7 @@ function tryAcquireLock(lockPath) {
             return openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
         }
         catch (e) {
-            if (e.code === "EEXIST")
+            if (e?.code === "EEXIST")
                 return null;
             throw e;
         }
@@ -1101,7 +1115,7 @@ function drainGroupAlive(pid) {
         return true;
     }
     catch (e) {
-        return e.code === "EPERM";
+        return e?.code === "EPERM";
     }
 }
 /** One of a child's output logs, opened for append before the spawn: the fd
@@ -1309,7 +1323,7 @@ async function runOneDrainItem(state, opts, base) {
             }
             catch (e) {
                 log.error("[auto-drain] claim failed:", e);
-                void recordDrainRun(state, "error", { error: `claim failed: ${e.message}` });
+                void recordDrainRun(state, "error", { error: `claim failed: ${errorMessage(e)}` });
                 return { kind: "error" };
             }
         }
@@ -1320,6 +1334,15 @@ async function runOneDrainItem(state, opts, base) {
         if (claim.payload.empty === true)
             return { kind: "skipped" };
         workId = claim.workId;
+        // A shutdown that began while the item was being claimed: give it back
+        // as on a launch failure (no attempt charged), and launch nothing. The
+        // last check before the launch: only synchronous code lies between it
+        // and drainSpawn. Until 0.9.4 the extractor was launched, after the
+        // daemon had stopped the scheduler, and outlived the daemon.
+        if (ctx.batch.stopped || state.isShuttingDown) {
+            await revertClaimedItem(state, workId, { drainSession: drainSid, reason: "the daemon is shutting down" });
+            return { kind: "skipped" };
+        }
         const workType = String(claim.payload.work_type ?? "?");
         bindDrainSession(drainSid, workId, claim.payload);
         // Capture this child's output in <cacheDir> so failures aren't invisible
@@ -1387,8 +1410,8 @@ async function runOneDrainItem(state, opts, base) {
             // Not the item's fault: return it without charging an attempt (none was
             // counted — the child never fetched it).
             await revertClaimedItem(state, workId, { drainSession: drainSid, reason: "extractor failed to launch" });
-            void recordDrainRun(state, "error", { error: `spawn failed: ${e.message}` });
-            applyBackoff("fast-failure", `spawn failed: ${e.message}`, false, lane);
+            void recordDrainRun(state, "error", { error: `spawn failed: ${errorMessage(e)}` });
+            applyBackoff("fast-failure", `spawn failed: ${errorMessage(e)}`, false, lane);
             return { kind: "ran", outcome: "fast-failure", lane };
         }
         closeLogFds();
@@ -1490,6 +1513,13 @@ async function runOneDrainItem(state, opts, base) {
 async function runDrainBatch(state, opts, reason) {
     if (activeBatch)
         return { spawned: false, reason: "a drain batch is already running" };
+    // Nothing is read or started once a shutdown has begun (GlobalPluginState.
+    // beginShutdown): a periodic check that fires before the scheduler is
+    // stopped, or a session's end that finishes during the graceful exit's
+    // drain (triggerDrainCheck), as ends now may, would otherwise start an
+    // extractor after the scheduler was stopped, and nothing would stop it.
+    if (state.isShuttingDown)
+        return { spawned: false, reason: "shutting down" };
     const claudeBin = findClaudeBin();
     if (!claudeBin) {
         return { spawned: false, reason: "claude binary not found (set LAQRUMCODE_CLAUDE_BIN)" };
@@ -1525,6 +1555,10 @@ async function runDrainBatch(state, opts, reason) {
     // Re-check after the awaits above: a concurrent trigger may have started one.
     if (activeBatch)
         return { spawned: false, reason: "a drain batch is already running" };
+    // Nor once a shutdown has begun meanwhile (stopDrainScheduler finds no
+    // batch to stop while this one is still being started).
+    if (state.isShuttingDown)
+        return { spawned: false, reason: "shutting down" };
     const lockPath = pidFilePath(opts.cacheDir);
     const lockFd = tryAcquireLock(lockPath);
     if (lockFd === null) {
@@ -1612,7 +1646,9 @@ async function runDrainBatch(state, opts, reason) {
     let skipSoul = false;
     try {
         for (let i = 0; i < itemsPerRun; i++) {
-            if (batch.stopped) {
+            // A shutdown that has begun stops the batch before its next item, the
+            // scheduler not stopped yet included.
+            if (batch.stopped || state.isShuttingDown) {
                 stopWhy = "shutdown";
                 break;
             }
@@ -1656,7 +1692,7 @@ async function runDrainBatch(state, opts, reason) {
         }
     }
     catch (e) {
-        stopWhy = `error: ${e.message}`;
+        stopWhy = `error: ${errorMessage(e)}`;
         log.error("[auto-drain] batch failed:", e);
     }
     finally {
@@ -1779,8 +1815,9 @@ export function stopDrainScheduler(graceMs = DRAIN_SHUTDOWN_KILL_GRACE_MS) {
 }
 /** Event-driven trigger — call from SessionEnd handler after items get queued. */
 export function triggerDrainCheck(state, opts, reason = "session-end") {
-    if (process.env.LAQRUMCODE_AUTO_DRAIN === "0")
+    if (process.env.LAQRUMCODE_AUTO_DRAIN === "0" || drainLaunchesDisabled)
         return;
+    // Once a shutdown has begun, the batch starts nothing (runDrainBatch).
     runDrainBatch(state, schedulerOpts ?? opts, reason)
         .then(r => { if (r.spawned)
         logBatchResult(`event-driven (${reason})`, r); })

@@ -26,6 +26,20 @@ export function isLoopbackHost(host: string | undefined): boolean {
 }
 
 /**
+ * Whether a Unix socket path is bound and connected as given. sun_path holds
+ * 108 bytes on Linux and 104 on macOS and the BSDs; Node documents its limit
+ * as those less one (107 and 103), which keeps room for the NUL. A longer
+ * path is not refused by Node: it is bound and connected at its truncated
+ * prefix, silently (probed on Linux, Node 22 with libuv 1.51: the socket
+ * file was a new entry of an ancestor directory, with the umask's mode,
+ * while server.address() reported the full path). Both sides of every Unix
+ * socket of laqrumcode check this first and use TCP instead.
+ */
+export function unixSocketPathFits(path: string, plat: NodeJS.Platform = process.platform): boolean {
+  return Buffer.byteLength(path) <= (plat === "linux" ? 107 : 103);
+}
+
+/**
  * LAQ-SEC-014 — bind a Unix socket that is never connectable by anyone but
  * its owner, not even for an instant.
  *
@@ -49,13 +63,14 @@ export function isLoopbackHost(host: string | undefined): boolean {
  * tried first and rejected in review.
  *
  * Falls back to the legacy bind-then-chmod at the final path only when the
- * private directory cannot be used: it cannot be created, or the longer
- * temporary name would exceed the platform's sun_path limit (where the
- * final path may still fit).
+ * private directory cannot be used: it cannot be created, or the temporary
+ * name does not fit sun_path while the final path does.
+ *
+ * A final path that does not fit sun_path is never bound (see
+ * unixSocketPathFits): the server emits an ENAMETOOLONG 'error', on the next
+ * tick and through the channel a failed bind uses, so each caller takes its
+ * own fallback. Until 0.9.4 such a path was bound at its truncated prefix.
  */
-/** Conservative sun_path budget (Linux 108, macOS/BSD 104, incl. the NUL). */
-const SUN_PATH_SAFE_BYTES = 100;
-
 export function listenPrivateUnixSocket(
   server: NetServer,
   path: string,
@@ -66,6 +81,14 @@ export function listenPrivateUnixSocket(
     if (backlog !== undefined) server.listen(p, backlog, cb);
     else server.listen(p, cb);
   };
+  if (!unixSocketPathFits(path)) {
+    const err = Object.assign(
+      new Error(`Unix socket path is ${Buffer.byteLength(path)} bytes, more than sun_path holds here: ${path}`),
+      { code: "ENAMETOOLONG", path },
+    );
+    process.nextTick(() => server.emit("error", err));
+    return;
+  }
   const legacy = () => listen(path, () => {
     try { chmodSync(path, 0o600); } catch { /* best-effort */ }
     onListening();
@@ -80,7 +103,7 @@ export function listenPrivateUnixSocket(
   }
   const tmp = join(dir, "s");
   const cleanup = () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } };
-  if (Buffer.byteLength(tmp) > SUN_PATH_SAFE_BYTES) {
+  if (!unixSocketPathFits(tmp)) {
     cleanup();
     legacy();
     return;

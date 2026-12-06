@@ -22,6 +22,7 @@ describe("evaluateRetrieval — [#N] citation parsing", () => {
       id,
       table: "concept" as any,
       text: `content for ${id}`,
+      score,
       finalScore: score,
     };
   }
@@ -106,6 +107,7 @@ describe("evaluateRetrieval — [#N] citation parsing", () => {
       id: "concept:lexical_test",
       table: "concept" as any,
       text: "The release version-bump checklist requires updating package.json package-lock.json plugin.json and the README badge — all four version surfaces together to keep the marketplace cache in sync.",
+      score: 0.9,
       finalScore: 0.9,
     }];
     const indexMap = new Map<number, string>([[1, "concept:lexical_test"]]);

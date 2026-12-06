@@ -13,9 +13,10 @@ import { randomBytes } from "node:crypto";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { platform, homedir } from "node:os";
 import { log } from "./engine/log.js";
+import { errorMessage } from "./engine/errors.js";
 import { raceWithDeadline } from "./engine/surreal.js";
 import { startUiServer, stopUiServer } from "./ui-server.js";
-import { isLoopbackHost, listenPrivateUnixSocket } from "./shared/net.js";
+import { isLoopbackHost, listenPrivateUnixSocket, unixSocketPathFits } from "./shared/net.js";
 import { NONCE_HEADER, PROOF_HEADER, PROOF_LABEL, isValidNonce, parseHmacAuth, proofHex, safeEqual, sha256Hex, } from "./shared/auth-proof.js";
 /** Request header carrying sha256(body) for an HMAC-authenticated hook POST,
  *  so the caller can be authenticated BEFORE the body is buffered. */
@@ -28,7 +29,8 @@ const CONTENT_SHA_HEADER = "x-laqrumcode-content-sha256";
  *    0600 socket in the user's home already authenticates the server, so
  *    presenting the token to it is safe.
  *  - `Authorization: LaqHmac <nonce>.<proof>` — the TCP fallback transport
- *    (Windows, or a failed Unix bind). The port there comes from a file that
+ *    (Windows, a socket path too long for a Unix socket, or a failed Unix
+ *    bind). The port there comes from a file that
  *    can outlive a crashed daemon, and whoever binds that port next would
  *    receive a Bearer token. The proxy instead proves possession:
  *    proof = HMAC(token, label, nonce, scope, sha256(body)).
@@ -259,7 +261,7 @@ function applyHookConnectionPolicy(srv) {
                     relistenHookAfterPause(srv, fallbackPort);
                 }
                 catch (e) {
-                    log.error(`[http-api] re-listen after accept pause failed: ${e.message}`);
+                    log.error(`[http-api] re-listen after accept pause failed: ${errorMessage(e)}`);
                 }
             }, HOOK_ACCEPT_PAUSE_MS);
             timer.unref?.();
@@ -309,7 +311,7 @@ async function refreshHealthCache(state) {
     }
     catch (e) {
         recordLastError();
-        log.warn(`[http-api] refreshHealthCache: pending_work count failed: ${e.message}`);
+        log.warn(`[http-api] refreshHealthCache: pending_work count failed: ${errorMessage(e)}`);
         // Leave previous value in place; -1 (initial) stays until first success.
     }
     // embedding_gap_pct: aggregate across concept/memory/turn/artifact. Same
@@ -331,7 +333,7 @@ async function refreshHealthCache(state) {
     }
     catch (e) {
         recordLastError();
-        log.warn(`[http-api] refreshHealthCache: embedding gap query failed: ${e.message}`);
+        log.warn(`[http-api] refreshHealthCache: embedding gap query failed: ${errorMessage(e)}`);
     }
     healthCache.refreshedAt = Date.now();
 }
@@ -795,7 +797,7 @@ function healAuthTokenFile() {
         return "rewritten";
     }
     catch (e) {
-        log.warn(`[http-api] auth-token file self-heal failed: ${e.message}`);
+        log.warn(`[http-api] auth-token file self-heal failed: ${errorMessage(e)}`);
         return "failed";
     }
 }
@@ -899,7 +901,7 @@ opts = {}) {
     // after startup has populated values (catch in async wrapper — never
     // throws into startup). unref'd so it doesn't keep the loop alive.
     refreshHealthCache(state).catch(e => {
-        log.warn(`[http-api] initial health cache refresh failed: ${e.message}`);
+        log.warn(`[http-api] initial health cache refresh failed: ${errorMessage(e)}`);
     });
     if (healthRefreshTimer) {
         clearInterval(healthRefreshTimer);
@@ -908,7 +910,7 @@ opts = {}) {
     healthRefreshTimer = setInterval(() => {
         healAuthTokenFile();
         refreshHealthCache(state).catch(e => {
-            log.warn(`[http-api] health cache refresh failed: ${e.message}`);
+            log.warn(`[http-api] health cache refresh failed: ${errorMessage(e)}`);
         });
     }, HEALTH_REFRESH_INTERVAL_MS);
     healthRefreshTimer.unref?.();
@@ -916,8 +918,15 @@ opts = {}) {
     // hook HTTP API below is UDS-only and a browser can't reach it. Never fatal
     // to daemon startup; inert until the frontend bundle (dist/ui/) exists.
     await startUiServer(state, authToken).catch((e) => {
-        log.warn(`[http-api] UI server start failed (non-fatal): ${e.message}`);
+        log.warn(`[http-api] UI server start failed (non-fatal): ${errorMessage(e)}`);
     });
+    if (sock && !unixSocketPathFits(sock)) {
+        // Node would bind it at its truncated prefix, where hook-proxy.cjs does not
+        // look (unixSocketPathFits): the TCP listener below instead, and its port
+        // file, which hook-proxy.cjs reads when it finds no socket.
+        log.info(`[http-api] hook socket path ${sock} is too long for a Unix socket here: listening on TCP`);
+        sock = undefined;
+    }
     if (sock) {
         // Sweep sibling sockets whose owning MCP process is dead. Uses
         // ESRCH-only detection so a foreign-owned (EPERM) PID is left alone.
@@ -999,20 +1008,25 @@ export async function stopHttpApi() {
         });
         server = null;
     }
+    // Both paths are forgotten whether or not their files are still there:
+    // until 0.9.4 a path whose file was already gone was kept, so a later stop
+    // (after a start on the other transport) deleted whatever had been put at
+    // that path since, and a TCP listener started meanwhile did not take the
+    // accept-pause re-listen to its port (relistenHookAfterPause).
     if (socketPath && existsSync(socketPath)) {
         try {
             unlinkSync(socketPath);
         }
         catch { /* ignore */ }
-        socketPath = null;
     }
+    socketPath = null;
     if (portFilePath && existsSync(portFilePath)) {
         try {
             unlinkSync(portFilePath);
         }
         catch { /* ignore */ }
-        portFilePath = null;
     }
+    portFilePath = null;
     if (authTokenPath && existsSync(authTokenPath)) {
         try {
             unlinkSync(authTokenPath);

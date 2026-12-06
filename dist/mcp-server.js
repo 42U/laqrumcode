@@ -17,8 +17,10 @@ import { checkDrainToolAccess } from "./engine/drain-registry.js";
 import { runGuardedTool } from "./engine/write-guard.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, } from "@modelcontextprotocol/sdk/types.js";
 import { parsePluginConfig } from "./engine/config.js";
-import { bootstrap, resolvePluginDir, shutdownManagedSurreal, assertSurrealTargetCredential } from "./engine/bootstrap.js";
-import { SurrealStore } from "./engine/surreal.js";
+import { bootstrap, resolvePluginDir, shutdownManagedSurreal, standDownSurrealSupervisor, assertSurrealTargetCredential } from "./engine/bootstrap.js";
+import { SurrealStore, STORE_CLOSE_TIMEOUT_MS } from "./engine/surreal.js";
+import { disableDrainLaunches, stopDrainScheduler, DRAIN_SHUTDOWN_KILL_GRACE_MS } from "./daemon/auto-drain.js";
+import { runSingleProcessExit } from "./daemon/graceful-exit.js";
 import { EmbeddingService } from "./engine/embeddings.js";
 import { GlobalPluginState } from "./engine/state.js";
 import { ensureSessionProject } from "./engine/project-identity.js";
@@ -49,7 +51,9 @@ import { handleCreateSkill } from "./tools/create-skill.js";
 import { handleGetSkillBody } from "./tools/get-skill-body.js";
 import { handleUpdateSkill } from "./tools/update-skill.js";
 import { log } from "./engine/log.js";
+import { errorMessage } from "./engine/errors.js";
 import { nodeFloorWarning } from "./shared/node-floor.js";
+import { resolveHomeDir, resolveHookSocketPath } from "./shared/ipc-types.js";
 import { runBootstrapMaintenance } from "./engine/maintenance.js";
 // ── Global state ──────────────────────────────────────────────────────────────
 let globalState = null;
@@ -538,6 +542,9 @@ async function initialize() {
         log.error("Embedding model failed — running without vector search:", err);
     }
     setBootstrapPhase("ready");
+    // No extractor is launched from this server: each would be refused (see
+    // disableDrainLaunches). Before the hooks are taken.
+    disableDrainLaunches();
     // Register hook handlers
     registerHookHandler("session-start", handleSessionStart);
     registerHookHandler("session-end", handleSessionEnd);
@@ -559,8 +566,11 @@ async function initialize() {
     // file. hook-proxy.cjs enumerates .laqrumcode-*.sock in $HOME and picks the
     // newest one whose owning PID is still alive. Killing one MCP no longer
     // takes down others' hook routing.
-    const homeDir = process.env.HOME || process.env.USERPROFILE || "/tmp";
-    const socketPath = `${homeDir}/.laqrumcode-${process.pid}.sock`;
+    // The same home directory as the daemon's (until 0.9.4 /tmp when HOME and
+    // USERPROFILE were unset, where hook-proxy.cjs never looks). A path too
+    // long for a Unix socket makes startHttpApi listen on TCP.
+    const homeDir = resolveHomeDir();
+    const socketPath = resolveHookSocketPath(process.pid);
     await startHttpApi(globalState, socketPath, homeDir);
     log.info("LaqrumCode MCP server ready");
     // Fire background maintenance once per MCP process boot. This is the
@@ -571,17 +581,43 @@ async function initialize() {
     // redundancy safely.
     runBootstrapMaintenance(globalState);
 }
+/** As the daemon's (daemon/index.ts): the process exits this long after its
+ *  shutdown began, done or not. */
+const SHUTDOWN_WATCHDOG_MS = 8_000;
+let shutdownBegun = false;
 async function shutdown() {
+    // A second signal during the shutdown waits for the first one's exit.
+    if (shutdownBegun)
+        return new Promise(() => { });
+    shutdownBegun = true;
     log.info("Shutting down LaqrumCode MCP server...");
-    await stopHttpApi();
-    if (globalState) {
-        // The work still under way (turn writes, a session's end) before the
-        // store is closed, three seconds at most, as the daemon does. Until 0.9.4
-        // this server waited for none of it.
-        await globalState.drainAndShutdown();
-        globalState = null;
-    }
-    shutdownManagedSurreal();
+    // The daemon's steps within the same watchdog (daemon/graceful-exit.ts):
+    // the shutdown begins (no drain starts an extractor, and the sessions'
+    // ends stop waiting for their turn writes), the hooks are no longer taken,
+    // a running extractor is stopped and the work under way (the hooks in
+    // flight, turn writes, sessions' ends) is waited for, then the stores are
+    // closed and the database let go. Until 0.9.4 this server had no
+    // watchdog, closed its hook API before the shutdown began, and did not
+    // stop a running extractor.
+    await runSingleProcessExit({
+        state: globalState,
+        standDownSupervisor: standDownSurrealSupervisor,
+        stopHooks: async () => {
+            try {
+                await stopHttpApi();
+            }
+            catch (e) {
+                log.warn(`stopHttpApi: ${errorMessage(e)}`);
+            }
+        },
+        stopExtractor: (graceMs) => stopDrainScheduler(graceMs).catch(() => { }),
+        releaseDatabase: () => { shutdownManagedSurreal(); },
+        exit: (code) => process.exit(code),
+        watchdogMs: SHUTDOWN_WATCHDOG_MS,
+        closeReserveMs: STORE_CLOSE_TIMEOUT_MS + 1_000,
+        extractorGraceMs: DRAIN_SHUTDOWN_KILL_GRACE_MS,
+    });
+    globalState = null;
     log.info("LaqrumCode shutdown complete");
 }
 // ── Main ──────────────────────────────────────────────────────────────────────

@@ -11,6 +11,12 @@ import { renderStoredText } from "../engine/sanitize.js";
 import { extractExtPaths } from "./post-tool-use.js";
 export async function handlePreCompact(state, payload) {
     const sessionId = payload.session_id ?? "default";
+    // The state in memory for the id, not the one an end still at work holds
+    // (GlobalPluginState.sessionForAnswer, which a Stop uses). A run's end
+    // comes when its client exits, so once a next run's state has taken the
+    // ending one's place a compaction is taken to be the next run's: what it
+    // stashes here is read by PostCompact, which also takes the state in
+    // memory. That order of the hooks is assumed; nothing here checks it.
     const session = state.getSession(sessionId);
     if (!session)
         return {};

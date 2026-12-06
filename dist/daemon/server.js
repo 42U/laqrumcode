@@ -20,6 +20,7 @@ import { unlinkSync, existsSync, chmodSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { listenPrivateUnixSocket } from "../shared/net.js";
 import { PROOF_LABEL, newNonce, proofHex, safeEqual } from "../shared/auth-proof.js";
+import { errorMessage } from "../engine/errors.js";
 import { PROTOCOL_VERSION, isKnownMethod, } from "../shared/ipc-types.js";
 /** E2: JSON-RPC error code for a non-meta call on a socket that has not
  *  completed the handshake when handshake auth is required (TCP transport).
@@ -310,7 +311,7 @@ export class DaemonServer {
                         this.relistenAfterPause(server, label);
                     }
                     catch (e) {
-                        this.opts.log.error(`[daemon] ${label} re-listen after accept pause failed: ${e.message}`);
+                        this.opts.log.error(`[daemon] ${label} re-listen after accept pause failed: ${errorMessage(e)}`);
                     }
                 }, this.acceptPauseMs);
                 timer.unref?.();
@@ -528,7 +529,7 @@ export class DaemonServer {
                 });
             }
             catch (e) {
-                const code = e.code;
+                const code = e?.code;
                 if (code !== "EADDRINUSE")
                     throw e; // unrelated bind failure — surface as-is
                 // E10: the port is taken. Mirror the UDS path's stale-handling intent
@@ -646,7 +647,7 @@ export class DaemonServer {
                     this.opts.onIdleReap();
                 }
                 catch (e) {
-                    this.opts.log.warn(`[daemon] onIdleReap callback threw: ${e.message}`);
+                    this.opts.log.warn(`[daemon] onIdleReap callback threw: ${errorMessage(e)}`);
                 }
             }
         }, ms);
@@ -1008,7 +1009,7 @@ export class DaemonServer {
                     this.opts.onSupersedeDeadline();
                 }
                 catch (e) {
-                    this.opts.log.warn(`[daemon] onSupersedeDeadline callback threw: ${e.message}`);
+                    this.opts.log.warn(`[daemon] onSupersedeDeadline callback threw: ${errorMessage(e)}`);
                 }
             }, graceMs);
             this.supersedeGraceTimer.unref?.();
@@ -1049,7 +1050,7 @@ export class DaemonServer {
                 this.opts.onSupersedeReady();
             }
             catch (e) {
-                this.opts.log.warn(`[daemon] onSupersedeReady callback threw: ${e.message}`);
+                this.opts.log.warn(`[daemon] onSupersedeReady callback threw: ${errorMessage(e)}`);
             }
         }
     }
@@ -1151,7 +1152,7 @@ export class DaemonServer {
             this.sendResponse(sock, {
                 jsonrpc: "2.0",
                 id: null,
-                error: { code: -32700, message: "Parse error", data: e.message },
+                error: { code: -32700, message: "Parse error", data: errorMessage(e) },
             });
             return;
         }
@@ -1293,7 +1294,8 @@ export class DaemonServer {
             this.sendResponse(sock, { jsonrpc: "2.0", id: req.id, result });
         }
         catch (e) {
-            const err = e;
+            // e can be any thrown value, undefined included.
+            const code = e?.code;
             // M2(a): a handler may throw an error that already carries a JSON-RPC
             // error code in the RETRYABLE family — notably EmbedBusyError
             // (DAEMON_RESTARTING) when the embed FIFO is full (backpressure). Honor
@@ -1302,17 +1304,17 @@ export class DaemonServer {
             // the user's turn on a transient embed-queue overflow. Only the retryable
             // codes the client actually re-tries are passed through; anything else
             // (a genuine handler bug) stays HANDLER_ERROR so it surfaces to the user.
-            const passthroughCode = isRetryableErrorCode(err.code) ? err.code : null;
+            const passthroughCode = isRetryableErrorCode(code) ? code : null;
             if (passthroughCode !== null) {
-                this.opts.log.warn(`[daemon] handler ${req.method} threw retryable (${passthroughCode}): ${err.message}`);
+                this.opts.log.warn(`[daemon] handler ${req.method} threw retryable (${passthroughCode}): ${errorMessage(e)}`);
             }
             else {
-                this.opts.log.warn(`[daemon] handler ${req.method} threw: ${err.message}`);
+                this.opts.log.warn(`[daemon] handler ${req.method} threw: ${errorMessage(e)}`);
             }
             this.sendResponse(sock, {
                 jsonrpc: "2.0",
                 id: req.id,
-                error: { code: passthroughCode ?? -32003 /* IpcErrorCode.HANDLER_ERROR */, message: err.message },
+                error: { code: passthroughCode ?? -32003 /* IpcErrorCode.HANDLER_ERROR */, message: errorMessage(e) },
             });
         }
         finally {
@@ -1327,7 +1329,7 @@ export class DaemonServer {
             sock.write(JSON.stringify(resp) + "\n");
         }
         catch (e) {
-            this.opts.log.warn(`[daemon] send response failed: ${e.message}`);
+            this.opts.log.warn(`[daemon] send response failed: ${errorMessage(e)}`);
         }
     }
 }

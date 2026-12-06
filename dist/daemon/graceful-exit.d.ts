@@ -1,23 +1,3 @@
-/**
- * The daemon's graceful exit, within its watchdog's deadline.
- *
- * The watchdog (daemon/index.ts) ends the process WATCHDOG_MS after the exit
- * begins, without closing the store. Everything before the store's close
- * therefore shares one budget: the deadline less what the closes and the
- * frees after them need (closeReserveMs). Until 0.9.4 only the wait for the
- * registered work was measured against it: stopping a running extractor
- * (three seconds and more) and draining the RPCs in flight (five seconds) came
- * first and could use the whole budget, a client that never closed its side
- * of the socket held the RPC server's close until the watchdog fired, and the
- * registered work then got no time at all.
- *
- * Now, once the shutdown has begun (the sessions' ends stop waiting for their
- * turn writes) and the hooks are no longer taken, the extractor is stopped,
- * the RPCs in flight are drained and the registered work (the hooks in
- * flight, the turn writes and session ends under way, Stop's retrieval
- * evaluation) is waited for, all three at once and all within the same
- * budget. Then the stores are closed.
- */
 export interface GracefulExitSteps {
     /** A shutdown has begun (GlobalPluginState.beginShutdown). */
     beginShutdown(): void;
@@ -48,3 +28,32 @@ export interface GracefulExitBudget {
 /** Run the graceful exit's steps in order, each within what the budget has
  *  left (see the module comment). Resolves once the stores are closed. */
 export declare function runGracefulExit(steps: GracefulExitSteps, budget: GracefulExitBudget): Promise<void>;
+/** What the single-process server's exit works with (mcp-server.ts). */
+export interface SingleProcessExit {
+    /** The server's state, or null when it never finished starting. */
+    state: {
+        beginShutdown(): void;
+        awaitPendingTasks(timeoutMs: number): Promise<void>;
+        shutdown(): Promise<void>;
+    } | null;
+    /** The managed database's supervisor starts no child from now on
+     *  (bootstrap.ts standDownSurrealSupervisor). */
+    standDownSupervisor(): void;
+    /** Take no more hooks (stopHttpApi). */
+    stopHooks(): Promise<void>;
+    /** End a running extractor (stopDrainScheduler). */
+    stopExtractor(graceMs: number): Promise<void>;
+    /** Let go of the managed database, last (shutdownManagedSurreal). */
+    releaseDatabase(): void;
+    /** Called by the watchdog, with 1, if the exit is not done by then. */
+    exit(code: number): void;
+    /** When the watchdog fires, from the exit's start (ms). */
+    watchdogMs: number;
+    closeReserveMs: number;
+    extractorGraceMs: number;
+}
+/** The single-process server's exit: the daemon's steps (runGracefulExit),
+ *  within a watchdog that ends the process if they are not done in time. It
+ *  has no RPC server (Claude Code talks to it on stdio). Resolves once the
+ *  stores are closed and the database let go; the caller then exits. */
+export declare function runSingleProcessExit(x: SingleProcessExit): Promise<void>;

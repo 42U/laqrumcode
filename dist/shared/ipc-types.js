@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { join } from "node:path";
 /**
  * IPC contract between laqrumcode-daemon and laqrumcode-mcp (the per-Claude-Code
  * client). This file is the single source of truth for what RPC methods
@@ -26,9 +27,26 @@ import { homedir } from "node:os";
  */
 /** Bumped on any breaking IPC change. Clients and daemons compare on connect. */
 export const PROTOCOL_VERSION = 1;
-/** Default Unix socket path (Linux, macOS). Single shared daemon socket
+/** The home directory the daemon's sockets go in: HOME, else USERPROFILE,
+ *  else the account's home. The hook script (hooks/scripts/hook-proxy.cjs)
+ *  looks in the same one. Never /tmp. */
+export function resolveHomeDir(env = process.env) {
+    return env.HOME || env.USERPROFILE || homedir();
+}
+/** The daemon's IPC socket path (Linux, macOS): LAQRUMCODE_DAEMON_SOCKET, else
+ *  `.laqrumcode-daemon.sock` in the home directory. The daemon binds it and
+ *  its clients connect to it, and both judge whether it fits sun_path, so
+ *  both build it here, as one string (path.join: a HOME ending in a slash
+ *  gives the same path as one without). A single shared daemon socket
  *  replaces 0.6.x's per-PID `~/.laqrumcode-${pid}.sock` pattern. */
-export const DEFAULT_DAEMON_SOCKET_PATH = `${process.env.HOME || process.env.USERPROFILE || homedir()}/.laqrumcode-daemon.sock`;
+export function resolveDaemonSocketPath(env = process.env) {
+    return env.LAQRUMCODE_DAEMON_SOCKET || join(resolveHomeDir(env), ".laqrumcode-daemon.sock");
+}
+/** The socket of a process's hook HTTP API: `.laqrumcode-<pid>.sock` in the
+ *  home directory, where hook-proxy.cjs lists them. */
+export function resolveHookSocketPath(pid, env = process.env) {
+    return join(resolveHomeDir(env), `.laqrumcode-${pid}.sock`);
+}
 /** Default TCP fallback port (Windows or where Unix sockets are fragile).
  *  Loopback only. Override via LAQRUMCODE_DAEMON_PORT. */
 export const DEFAULT_DAEMON_TCP_PORT = 18764;

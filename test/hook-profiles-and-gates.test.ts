@@ -90,8 +90,8 @@ describe("hook profile dispatcher", () => {
     process.env.LAQRUMCODE_HOOK_PROFILE = "standard";
     _resetProfileCacheForTests();
 
-    const queryExec = vi.fn(async () => undefined);
-    const createCoreMemory = vi.fn(async () => "core_memory:abc");
+    const queryExec = vi.fn(async (..._args: unknown[]) => undefined);
+    const createCoreMemory = vi.fn(async (..._args: unknown[]) => "core_memory:abc");
     const store = {
       isAvailable: () => true,
       queryExec,

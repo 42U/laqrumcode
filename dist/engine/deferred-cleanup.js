@@ -1,6 +1,6 @@
 import { hasSoul } from "./soul.js";
 import { ensureSoulConsolidationQueued } from "./soul-v2.js";
-import { isUniqueViolation, settledLater, swallow } from "./errors.js";
+import { errorMessage, isUniqueViolation, settledLater, swallow } from "./errors.js";
 import { log } from "./log.js";
 import { SESSION_RUNNING_GRACE_MS } from "./state.js";
 const ORPHAN_LIMIT = 20;
@@ -169,9 +169,8 @@ export async function runDeferredCleanup(store, runningRows = []) {
             await store.clearSessionClaim(sessionIdStr, "deferred").catch(async (e1) => {
                 await new Promise(r => setTimeout(r, 1000));
                 await store.clearSessionClaim(sessionIdStr, "deferred").catch(e2 => {
-                    // swallow.warn does String(err) for non-Error → "[object Object]".
-                    // Build a synthetic Error so both attempts surface in the warn line.
-                    const combined = new Error(`first=${e1 instanceof Error ? e1.message : String(e1)} | retry=${e2 instanceof Error ? e2.message : String(e2)}`);
+                    // One warn line for both attempts: an Error whose message names each.
+                    const combined = new Error(`first=${errorMessage(e1)} | retry=${errorMessage(e2)}`);
                     swallow.warn("deferred:clearSessionClaim", combined);
                 });
             });

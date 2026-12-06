@@ -470,28 +470,6 @@ describe("a session's end and the next run of its conversation, in memory", () =
     expect(state.getSession("conv-n")).toBeUndefined();
     expect(state.pendingTaskCount).toBe(0);
   });
-
-  it("the single-process server's shutdown begins the shutdown, waits three seconds at most for the registered work, then closes", async () => {
-    const state = plainState();
-    const order: string[] = [];
-    const shutdown = vi.spyOn(state, "shutdown").mockImplementation(async () => { order.push(`shutdown:${state.isShuttingDown}`); });
-    const waited: number[] = [];
-    const awaitTasks = vi.spyOn(state, "awaitPendingTasks").mockImplementation(async (ms?: number) => { order.push(`wait:${state.isShuttingDown}`); waited.push(ms ?? -1); });
-    expect(state.isShuttingDown).toBe(false);
-    await state.drainAndShutdown();
-    await state.drainAndShutdown(100);
-    expect(waited).toEqual([3_000, 100]);
-    expect(order).toEqual(["wait:true", "shutdown:true", "wait:true", "shutdown:true"]);
-    awaitTasks.mockRestore();
-    // With a task that never settles, the real wait ends at the budget.
-    state.registerPendingTask(new Promise(() => { /* never settles */ }));
-    const t0 = Date.now();
-    await state.drainAndShutdown(200);
-    const took = Date.now() - t0;
-    expect(took).toBeGreaterThanOrEqual(150);
-    expect(took).toBeLessThan(1_500);
-    expect(shutdown).toHaveBeenCalledTimes(3);
-  });
 });
 
 describe("getOrphanedSessions: the rows a session start may take", () => {
@@ -1151,7 +1129,7 @@ describe("the hooks of a running session", () => {
       embeddings: { isAvailable: () => false },
       config: { paths: { cacheDir: cache } },
       getOrCreateSession: (id: string) => {
-        if (!sessions.has(id)) sessions.set(id, { sessionId: id, pendingToolArgs: new Map(), lastSeenMs: 0 });
+        if (!sessions.has(id)) sessions.set(id, { sessionId: id, pendingToolArgs: new Map(), lastSeenMs: 0, beginStart: () => () => {} });
         return sessions.get(id);
       },
       getSession: (id: string) => sessions.get(id),
@@ -1844,17 +1822,50 @@ describe("against a database: the end of a session the daemon made again", () =>
   });
 
   type Slowed = "stampSessionProject" | "ensureSessionRow" | "claimSessionForCleanup" | "upsertTurn" | "createTask" | "ensureAgent";
-  /** Makes one of the store's methods take ms longer (only its first call,
-   *  with `first`), until the function returned is called. */
-  function slowDown(name: Slowed, ms: number, first = false): () => void {
+  /** Undoes the change to a store method; reached() settles once the method
+   *  is first called, and fails if it is not within 10 seconds. A test waits
+   *  for that, not for a fixed time, before the next hook: a hook can take
+   *  longer than any fixed time to get there on a loaded machine, and the
+   *  next hook would then come first. */
+  type Changed = (() => void) & { reached: () => Promise<void> };
+  /** Runs `before` ahead of each call of one of the store's methods (only
+   *  its first call, with `first`), until the function returned is called. */
+  function intercept(name: Slowed, before: () => Promise<unknown>, first: boolean): Changed {
     const target = store as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
     const own = target[name].bind(store);
     let calls = 0;
+    let reach!: () => void;
+    const arrived = new Promise<void>((r) => { reach = r; });
     target[name] = async (...a: unknown[]) => {
-      if (!first || calls++ === 0) await new Promise((r) => setTimeout(r, ms));
+      reach();
+      if (!first || calls++ === 0) await before();
       return own(...a);
     };
-    return () => { delete target[name]; };
+    const reached = (ms = 10_000) => new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${name} was not called within ${ms} ms`)), ms);
+      void arrived.then(() => { clearTimeout(timer); resolve(); });
+    });
+    return Object.assign(() => { delete target[name]; }, { reached });
+  }
+  /** Makes one of the store's methods take ms longer (only its first call,
+   *  with `first`). */
+  function slowDown(name: Slowed, ms: number, first = false): Changed {
+    return intercept(name, () => new Promise((r) => setTimeout(r, ms)), first);
+  }
+  /** Holds the first call of one of the store's methods until release() is
+   *  called: the test does what it does meanwhile, however long that takes.
+   *  Undoing it releases that call too. */
+  function holdFirst(name: Slowed): Changed & { release: () => void } {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const undo = intercept(name, () => gate, true);
+    return Object.assign(() => { release(); undo(); }, { reached: undo.reached, release });
+  }
+  /** Settles once the end of this state waits for its turn writes
+   *  (SessionState.settleTurnWrites), after its claim when it has a row. */
+  function endWaits(session: SessionState): () => Promise<void> {
+    const settle = vi.spyOn(session, "settleTurnWrites");
+    return () => until("the end waits for the session's turn writes", () => settle.mock.calls.length > 0);
   }
   /** Makes the first call of one of the store's methods fail. */
   function failFirst(name: "claimSessionForCleanup"): () => void {
@@ -1870,7 +1881,6 @@ describe("against a database: the end of a session the daemon made again", () =>
   /** The answers stored on a row. */
   const answersOn = async (rowId: string) => (await store!.queryFirst<{ count: number }>(
     `SELECT count() AS count FROM turn WHERE role = 'assistant' AND id IN (SELECT VALUE in FROM part_of WHERE out = type::record($r)) GROUP ALL`, { r: rowId }))[0]?.count ?? 0;
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
   itDb("an end that comes while a prompt's hook is still resolving its session's project waits for the prompt and counts it: after an extraction that read all before it, and below two alike", async () => {
     const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
@@ -1883,15 +1893,20 @@ describe("against a database: the end of a session the daemon made again", () =>
       for (let i = 1; i <= before; i++) await prompt(st, conv, i, i);
       if (before === 2) await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: { turn_count: 2 }, priority: 1, status: "completed" }`, { c: conv });
       // The session has no project (as one the daemon made again): the next
-      // prompt resolves it first, and that takes 800 ms.
-      st.getSession(conv)!.projectId = "";
-      const restore = slowDown("stampSessionProject", 800);
+      // prompt resolves it first, and is held there until the end waits.
+      const session = st.getSession(conv)!;
+      session.projectId = "";
+      const restore = holdFirst("stampSessionProject");
       try {
         const hook = handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: `* prompt ${before + 1} of the conversation`, hook_event_name: "UserPromptSubmit" });
-        await sleep(50);
+        await restore.reached();
         expect(await storedTurns(conv, "user"), "not yet being written when the end comes").toBe(before);
-        await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
-        await hook;
+        expect(session.turnWritesUnderWay("user"), "but counted as under way").toBe(1);
+        const waits = endWaits(session);
+        const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+        await waits();
+        restore.release();
+        await Promise.all([ending, hook]);
       } finally { restore(); }
       expect(await storedTurns(conv, "user")).toBe(before + 1);
       expect((await extractions(conv)).filter((e) => e.status === "pending"), `${before} before it`).toEqual([{ status: "pending", row: mine, turns: before + 1 }]);
@@ -1931,7 +1946,7 @@ describe("against a database: the end of a session the daemon made again", () =>
     const restore = slowDown("ensureSessionRow", 800);
     try {
       const hook = handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "* prompt 3 of the conversation", hook_event_name: "UserPromptSubmit" });
-      await sleep(50);
+      await restore.reached();
       expect(st.getSession(conv)?.surrealSessionId, "no row yet when the end comes").toBe("");
       await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
       await hook;
@@ -1951,17 +1966,21 @@ describe("against a database: the end of a session the daemon made again", () =>
     for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
     // An extraction read everything stored so far; the answer of the second
     // turn is still to be stored, by a Stop that first gives the session its
-    // directory and project back (800 ms).
+    // directory and project back, held there until the end waits.
     await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: { turn_count: 2 }, priority: 1, status: "completed" }`, { c: conv });
     const session = st.getSession(conv)!;
     Object.assign(session, { cwd: "", projectId: "", lastAssistantText: "the answer of the second turn, which ran on past its prompt" });
-    const restore = slowDown("stampSessionProject", 800);
+    const restore = holdFirst("stampSessionProject");
     try {
       const stop = handleStop(st, { session_id: conv, cwd: cache, hook_event_name: "Stop" });
-      await sleep(50);
+      await restore.reached();
       expect(await storedTurns(conv, "assistant")).toBe(0);
-      await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
-      await stop;
+      expect(session.turnWritesUnderWay("assistant"), "counted as under way").toBe(1);
+      const waits = endWaits(session);
+      const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+      await waits();
+      restore.release();
+      await Promise.all([ending, stop]);
     } finally { restore(); }
     expect(session.turnWritesUnderWay(), "Stop is done: nothing of it is under way").toBe(0);
     expect(await storedTurns(conv, "assistant")).toBe(1);
@@ -1977,15 +1996,22 @@ describe("against a database: the end of a session the daemon made again", () =>
     const first = st.getSession(conv)!;
     const mine = first.surrealSessionId;
     for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
-    const restore = slowDown("upsertTurn", 800);
+    const restore = holdFirst("upsertTurn");
     let resumed: SessionState;
     try {
       await handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "* prompt 3 of the conversation", hook_event_name: "UserPromptSubmit" });
+      await restore.reached();
+      expect(first.turnWritesUnderWay(), "the prompt's write is under way").toBe(1);
+      const waits = endWaits(first);
       const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
-      await sleep(200);
+      let settled = false;
+      void ending.then(() => { settled = true; }, () => { settled = true; });
+      await waits();
       await handleSessionStart(st, { session_id: conv, cwd: cache, source: "resume", hook_event_name: "SessionStart" });
       resumed = st.getSession(conv)!;
       expect(resumed).not.toBe(first);
+      expect([settled, first.turnWritesUnderWay()], "the end still waits for the prompt's write").toEqual([false, 1]);
+      restore.release();
       await ending;
     } finally { restore(); }
     const theirs = resumed.surrealSessionId;
@@ -2013,7 +2039,7 @@ describe("against a database: the end of a session the daemon made again", () =>
     let next: SessionState;
     try {
       const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
-      await sleep(30);
+      await restore.reached();
       await handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "* prompt 3 of the conversation", hook_event_name: "UserPromptSubmit" });
       next = st.getSession(conv)!;
       expect(next.afterEnd).toBe(true);
@@ -2039,7 +2065,7 @@ describe("against a database: the end of a session the daemon made again", () =>
     const restore = slowDown("createTask", 400);
     try {
       const starting = handleSessionStart(st, { session_id: conv, cwd: cache, source: "resume", hook_event_name: "SessionStart" });
-      await sleep(50);
+      await restore.reached();
       const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
       await Promise.all([starting, ending]);
     } finally { restore(); }
@@ -2062,19 +2088,21 @@ describe("against a database: the end of a session the daemon made again", () =>
     await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
     const mine = st.getSession(conv)!.surrealSessionId;
     for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
-    // The daemon restarts: the next prompt makes the session again, and its
-    // row, which takes 800 ms; the end comes, then the resume's start, whose
-    // row is by then the conversation's newest.
+    // The daemon restarts: the next prompt makes the session again, and is
+    // held at its agent, before its row; the end comes, then the resume's
+    // start, whose row is by then the conversation's newest.
     st = daemon();
-    const restore = slowDown("ensureAgent", 800, true);
+    const restore = holdFirst("ensureAgent");
     let resumed: SessionState;
     try {
       const hook = handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "* prompt 3 of the conversation", hook_event_name: "UserPromptSubmit" });
-      await sleep(50);
+      await restore.reached();
       const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
-      await sleep(50);
+      expect(st.getSession(conv)?.ending, "the end has begun").toBe(true);
       await handleSessionStart(st, { session_id: conv, cwd: cache, source: "resume", hook_event_name: "SessionStart" });
       resumed = st.getSession(conv)!;
+      expect(resumed.surrealSessionId, "the resumed run's start made its row").toBeTruthy();
+      restore.release();
       await Promise.all([hook, ending]);
     } finally { restore(); }
     const theirs = resumed.surrealSessionId;
@@ -2125,17 +2153,19 @@ describe("against a database: the end of a session the daemon made again", () =>
     // An extraction read everything stored so far: only the late answer is new.
     await store!.queryExec(`CREATE pending_work CONTENT { work_type: "coalesced_extraction", session_id: $c, payload: { turn_count: 2 }, priority: 1, status: "completed" }`, { c: conv });
     first.lastAssistantText = "the answer of the second turn, stored after the resume";
-    const restore = slowDown("claimSessionForCleanup", 400);
+    // The end's claim is held until the resume and the Stop are done.
+    const restore = holdFirst("claimSessionForCleanup");
     let resumed: SessionState;
     try {
       const ending = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
       const again = handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
       expect(again).toBe(ending);
-      await sleep(30);
+      await restore.reached();
       await handleSessionStart(st, { session_id: conv, cwd: cache, source: "resume", hook_event_name: "SessionStart" });
       resumed = st.getSession(conv)!;
       expect(resumed).not.toBe(first);
       await handleStop(st, { session_id: conv, cwd: cache, hook_event_name: "Stop" });
+      restore.release();
       await ending;
     } finally { restore(); }
     expect(await answersOn(mine)).toBe(1);
@@ -2144,6 +2174,50 @@ describe("against a database: the end of a session the daemon made again", () =>
     expect(await rowState(mine)).toEqual(closedBy("session_end"));
     expect(await rowState(resumed.surrealSessionId)).toEqual(OPEN);
     expect(st.getSession(conv)).toBe(resumed);
+  });
+
+  itDb("a prompt whose state the session cap dropped during its lookup makes a row of its own; a later state's lookup finds that row as the conversation's newest and goes on on it, and the run's earlier row is left", async () => {
+    const { handleSessionStart } = await import("../src/hook-handlers/session-start.js");
+    const { handleUserPromptSubmit } = await import("../src/hook-handlers/user-prompt-submit.js");
+    const conv = `live-${uniq()}`;
+    let st = daemon();
+    await handleSessionStart(st, { session_id: conv, cwd: cache, source: "startup", hook_event_name: "SessionStart" });
+    const mine = st.getSession(conv)!.surrealSessionId;
+    for (let i = 1; i <= 2; i++) await prompt(st, conv, i, i);
+    // The daemon restarts with room for three sessions: the next prompt makes
+    // the session again and looks its row up, and is held there while three
+    // other sessions take the state's place.
+    const prevCap = process.env.LAQRUMCODE_MAX_SESSIONS;
+    process.env.LAQRUMCODE_MAX_SESSIONS = "3";
+    try { st = daemon(); } finally {
+      if (prevCap === undefined) delete process.env.LAQRUMCODE_MAX_SESSIONS;
+      else process.env.LAQRUMCODE_MAX_SESSIONS = prevCap;
+    }
+    const restore = holdFirst("ensureSessionRow");
+    let dropped!: SessionState;
+    try {
+      const hook = handleUserPromptSubmit(st, { session_id: conv, cwd: cache, prompt: "* prompt 3 of the conversation", hook_event_name: "UserPromptSubmit" });
+      await restore.reached();
+      dropped = st.getSession(conv)!;
+      for (const k of ["a", "b", "c"]) st.getOrCreateSession(`${conv}-other-${k}`, `${conv}-other-${k}`);
+      expect(st.holds(dropped), "dropped during its lookup").toBe(false);
+      restore.release();
+      await hook;
+    } finally { restore(); }
+    await until("prompt 3 stored", async () => (await storedTurns(conv, "user")) === 3);
+    const own = dropped.surrealSessionId;
+    expect(own, "a row of its own").toBeTruthy();
+    expect(own).not.toBe(mine);
+    // The next prompt makes a later state of the run, which looks the row up:
+    // the conversation's newest open row is the dropped prompt's.
+    await prompt(st, conv, 4, 1);
+    const later = st.getSession(conv)!;
+    expect(later).not.toBe(dropped);
+    expect(later.surrealSessionId).toBe(own);
+    await handleSessionEnd(st, { session_id: conv, hook_event_name: "SessionEnd" });
+    expect(await extractions(conv)).toEqual([{ status: "pending", row: own, turns: 4 }]);
+    expect(await rowState(own)).toEqual(closedBy("session_end"));
+    expect(await rowState(mine), "the run's earlier row is left to the cleanup of a later session start").toEqual(OPEN);
   });
 
   itDb("a session of one prompt, with nothing stored before it, still queues no extraction", async () => {

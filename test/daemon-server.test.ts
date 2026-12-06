@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from "vitest";
 import { connect } from "node:net";
 import { DaemonServer } from "../src/daemon/server.js";
 import { __testing as httpApiTesting } from "../src/http-api.js";
@@ -112,7 +112,7 @@ describe("DaemonServer: basic lifecycle", () => {
 describe("DaemonServer: supersede flag", () => {
   let server: DaemonServer;
   let port: number;
-  let onSupersedeReady: ReturnType<typeof vi.fn>;
+  let onSupersedeReady: Mock<() => void>;
 
   beforeEach(async () => {
     port = 0; // OS-assigned; read back via server.getTcpPort() after listen
@@ -191,7 +191,7 @@ describe("DaemonServer: supersede flag", () => {
 describe("DaemonServer: idle reaper", () => {
   let server: DaemonServer;
   let port: number;
-  let onIdleReap: ReturnType<typeof vi.fn>;
+  let onIdleReap: Mock<() => void>;
 
   afterEach(async () => {
     if (server) await server.close();
@@ -463,7 +463,7 @@ describe("http-api /health endpoint", () => {
 describe("DaemonServer: periodic pruneDeadClients", () => {
   let server: DaemonServer;
   let port: number;
-  let onIdleReap: ReturnType<typeof vi.fn>;
+  let onIdleReap: Mock<() => void>;
 
   afterEach(async () => {
     if (server) await server.close();

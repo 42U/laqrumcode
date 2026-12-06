@@ -13,7 +13,6 @@ import { synthesizeWakeup } from "../src/engine/wakeup.js";
 function mockStore(overrides: Record<string, any> = {}) {
   return {
     isAvailable: () => true,
-    queryFirst: vi.fn(async () => []),
     getLatestHandoff: vi.fn(async () => overrides.handoff ?? null),
     getAllIdentityChunks: vi.fn(async () => overrides.identity ?? []),
     getRecentMonologues: vi.fn(async () => overrides.monologues ?? []),

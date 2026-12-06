@@ -19,6 +19,7 @@ import { promisify } from "node:util";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { log } from "./log.js";
+import { errorMessage } from "./errors.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -404,7 +405,7 @@ async function onManagedChildExit(reason: string): Promise<void> {
     // A respawn that THROWS (e.g. spawn() EACCES) counts as another failure —
     // record it so a persistent inability to even launch trips the cap rather
     // than silently giving up. Schedule the next attempt via a synthetic exit.
-    log.error(`[bootstrap] managed SurrealDB respawn failed: ${(e as Error).message}`);
+    log.error(`[bootstrap] managed SurrealDB respawn failed: ${errorMessage(e)}`);
     supervisorState.respawning = false;
     await onManagedChildExit("respawn-failed");
     return;
@@ -438,8 +439,8 @@ async function attemptSlowRetry(): Promise<void> {
     const respawn = spawnManagedSurreal(p.binPath, p.dataDir, p.port, p.user, p.pass, p.cacheDir);
     await respawn;
   } catch (e) {
-    log.error(`[bootstrap] managed SurrealDB slow-retry respawn failed: ${(e as Error).message}`);
-    supervisorState.lastReason = `respawn-failed (${(e as Error).message})`;
+    log.error(`[bootstrap] managed SurrealDB slow-retry respawn failed: ${errorMessage(e)}`);
+    supervisorState.lastReason = `respawn-failed (${errorMessage(e)})`;
     scheduleSlowRetry();
     return;
   }
@@ -934,7 +935,7 @@ async function ensureRerankerModel(
     );
     return { path: modelPath, provisioned: true, sizeBytes: dl.sizeBytes, skipped: false };
   } catch (e) {
-    log.warn(`[bootstrap] reranker download failed (recall will fall back to WMR/ACAN): ${(e as Error).message}`);
+    log.warn(`[bootstrap] reranker download failed (recall will fall back to WMR/ACAN): ${errorMessage(e)}`);
     return { path: null, provisioned: false, sizeBytes: 0, skipped: true };
   }
 }
@@ -1034,7 +1035,7 @@ export function getOrCreateManagedCred(cacheDir: string): ManagedSurrealCred {
   } catch (e) {
     // If we can't persist, we still return the in-memory cred so the spawn
     // proceeds; the risk is a reused child later not matching. Log loudly.
-    log.warn(`[bootstrap] could not persist managed surreal cred to ${path}: ${(e as Error).message}`);
+    log.warn(`[bootstrap] could not persist managed surreal cred to ${path}: ${errorMessage(e)}`);
   }
   return cred;
 }
@@ -1703,7 +1704,7 @@ export async function spawnManagedSurreal(
 
   if (child.pid) {
     await writeSurrealPidFile(cacheDir, child.pid).catch((e) => {
-      log.warn(`[bootstrap] failed to write surreal pid file: ${(e as Error).message}`);
+      log.warn(`[bootstrap] failed to write surreal pid file: ${errorMessage(e)}`);
     });
   }
   return child;
@@ -1729,7 +1730,7 @@ async function waitForSurrealReady(port: number, timeoutMs = 15_000): Promise<vo
   }
   throw new Error(
     `managed SurrealDB did not become ready on 127.0.0.1:${port} within ${timeoutMs}ms` +
-      (lastErr ? ` (last error: ${(lastErr as Error).message})` : ""),
+      (lastErr ? ` (last error: ${errorMessage(lastErr)})` : ""),
   );
 }
 
@@ -2003,14 +2004,27 @@ export async function bootstrap(input: BootstrapInput): Promise<BootstrapResult>
   };
 }
 
+/** A graceful exit has begun (daemon/graceful-exit.ts, its first step): a
+ *  managed child that dies from now on is not started again, and a restart
+ *  waiting out its backoff is cancelled. The child itself is left as it is
+ *  for shutdownManagedSurreal at the exit's end. Until 0.9.4 the supervisor
+ *  stood down only then, and a child that died during the exit was started
+ *  again moments before the daemon killed it (the single-process server
+ *  left it running). */
+export function standDownSurrealSupervisor(): void {
+  supervisorState.shuttingDown = true;
+  clearSupervisorTimers();
+}
+
 /** Per Option A architecture: the surreal child is detached + unref'd on spawn,
  *  so MCP exit does not affect its lifecycle. By default this function is a
  *  no-op — calling it during MCP shutdown leaves the surreal child running so
  *  the next MCP boot can attach to it (preserving turn-ingestion across
  *  plugin updates, Claude Code restarts, etc.).
  *
- *  Pass { force: true } to actually SIGTERM the child — used by tests and any
- *  future "laqrumcode stop" CLI command that explicitly tears everything down. */
+ *  Pass { force: true } to actually SIGTERM the child — used by the daemon's
+ *  exit (daemon/index.ts), by tests, and by any future "laqrumcode stop" CLI
+ *  command that explicitly tears everything down. */
 export function shutdownManagedSurreal(opts?: { force?: boolean }): void {
   // C1: signal the supervisor that any subsequent child 'exit'/'error' is
   // INTENTIONAL — onManagedChildExit early-returns on this flag, so we never
@@ -2037,7 +2051,7 @@ export function shutdownManagedSurreal(opts?: { force?: boolean }): void {
     try {
       managedSurreal.kill("SIGTERM");
     } catch (e) {
-      log.warn(`[bootstrap] failed to SIGTERM child: ${(e as Error).message}`);
+      log.warn(`[bootstrap] failed to SIGTERM child: ${errorMessage(e)}`);
     }
     managedSurreal = null;
   }

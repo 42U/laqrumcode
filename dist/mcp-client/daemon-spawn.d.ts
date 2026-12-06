@@ -43,13 +43,35 @@ export interface DaemonEndpoint {
     tcpPort?: number;
     spawned: boolean;
 }
-/** Decide the client transport, symmetric with the daemon side
- *  (daemon/index.ts: `useUds = TRANSPORT !== "tcp" && platform !== "win32"`).
- *  Windows has no Unix sockets (the daemon binds TCP-only there), and the
- *  LAQRUMCODE_DAEMON_TRANSPORT=tcp opt-in forces TCP on every platform. Kept
- *  as a pure, testable function so the parity with the daemon is verifiable
- *  without spawning anything. */
-export declare function resolveTransport(env?: NodeJS.ProcessEnv, plat?: NodeJS.Platform): "uds" | "tcp";
+/** Decide the daemon transport. The daemon (daemonListenPlan) and its clients
+ *  (resolveDaemonTarget) both decide with this function, on the same socket
+ *  path. Windows has no Unix sockets (the daemon binds TCP-only there), the
+ *  LAQRUMCODE_DAEMON_TRANSPORT=tcp opt-in forces TCP on every platform, and a
+ *  socket path that does not fit sun_path (a long home directory) is TCP as
+ *  well: Node would bind and connect it at its truncated prefix
+ *  (unixSocketPathFits). Kept pure, so the parity is verifiable without
+ *  spawning anything. */
+export declare function resolveTransport(env?: NodeJS.ProcessEnv, plat?: NodeJS.Platform, socketPath?: string): "uds" | "tcp";
+/** Where the daemon listens: its Unix socket (when the transport is "uds")
+ *  and its TCP port (when the transport is "tcp", or LAQRUMCODE_DAEMON_PORT
+ *  asks for one besides the socket). `socketTooLong`: the socket path alone
+ *  is why the transport is TCP. daemon/index.ts listens where this says. */
+export declare function daemonListenPlan(env?: NodeJS.ProcessEnv, plat?: NodeJS.Platform): {
+    socketPath: string;
+    useUds: boolean;
+    tcpPort: number | null;
+    socketTooLong: boolean;
+};
+/** Where a client reaches the daemon: the same socket path and transport as
+ *  daemonListenPlan, and the port the daemon binds for TCP. `socketPath`
+ *  overrides the path (tests). */
+export declare function resolveDaemonTarget(env?: NodeJS.ProcessEnv, plat?: NodeJS.Platform, socketPath?: string): {
+    socketPath: string;
+    transport: "uds" | "tcp";
+    tcpHost: string;
+    tcpPort: number;
+    socketTooLong: boolean;
+};
 /** Per-user TCP-port window for the daemon's loopback IPC: the daemon binds
  *  PORT_OFFSET_BASE + (hash(osUserDiscriminator) % PORT_OFFSET_RANGE), i.e. the
  *  [28765, 32764] window described in the T3 note below. Same modulus shape as
