@@ -180,21 +180,19 @@ jobs:
         with:
           subject-path: release-bin/laqrumcode-*
 
+      # The notes reach the release action as a file (body_path), not as its
+      # body input: an input becomes an environment variable of the action's
+      # process, and Linux starts no process with a single variable over
+      # 128 KiB. The release of 0.9.4 (notes of 167,605 bytes) failed so, with
+      # "Argument list too long". The script also keeps the notes below the
+      # 125,000 characters GitHub takes for a release body, cutting longer
+      # notes at the end of a line and linking to the full CHANGELOG.
       - name: Extract CHANGELOG notes
         id: changelog
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          NOTES=$(awk "/^## \\[$VERSION\\]/{found=1; next} /^## \\[/{if(found) exit} found" CHANGELOG.md)
-          if [ -n "$NOTES" ]; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            {
-              echo "body<<CHANGELOG_EOF"
-              echo "$NOTES"
-              echo "CHANGELOG_EOF"
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "found=false" >> "$GITHUB_OUTPUT"
-          fi
+          node --version
+          node scripts/release-notes.mjs "${GITHUB_REF_NAME#v}" CHANGELOG.md release-notes.md \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/CHANGELOG.md" >> "$GITHUB_OUTPUT"
 
       - name: Create release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
@@ -202,5 +200,5 @@ jobs:
           files: release-bin/*
           draft: false
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') }}
-          body: ${{ steps.changelog.outputs.found == 'true' && steps.changelog.outputs.body || '' }}
+          body_path: ${{ steps.changelog.outputs.found == 'true' && 'release-notes.md' || '' }}
           generate_release_notes: ${{ steps.changelog.outputs.found != 'true' }}

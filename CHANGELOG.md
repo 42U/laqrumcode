@@ -2,6 +2,14 @@
 
 All notable changes to LaqrumCode are documented here. The 0.7.x series introduced the daemon-split architecture; 0.8.0 will be the first marketplace-ready stable.
 
+## [0.9.5] - 2026-12-06
+
+The release build of 0.9.4 failed, so 0.9.4 has a tag but no published binaries: this release carries everything listed under 0.9.4 plus the fix below. The 0.9.4 build and its tests passed on Linux x64, Linux arm64, macOS arm64 and Windows; the step that publishes the release failed before it started.
+
+### Fixed
+
+- **A release whose notes ran past 128 KiB could not be published.** The release job handed the CHANGELOG notes to the release action as its `body` input, and an action's input reaches the action's process as an environment variable. Linux starts no process with a single variable over 128 KiB (131,072 bytes with its name), and the notes of 0.9.4 are 167,605 bytes, so the step failed with "Argument list too long" before the action ran (reproduced here by starting Node with a variable of that size). The notes now reach the action as a file (`body_path`), written by `scripts/release-notes.mjs`. GitHub also takes at most 125,000 characters for a release body (the figure the action's own source gives), and the action cuts a longer body at that length wherever it falls. Notes longer than 120,000 characters are now cut at the end of a line, a code block left open is closed, and the notes end with a link to the full notes in `CHANGELOG.md`; cut so, the notes of 0.9.4 come to 114,738 characters of their 167,600, the closing note included. New, `test/release-notes.test.ts` (6 tests): each of ten single breaks of the fix (the notes passed as `body` again, no cap, a cut inside a line, a heading or an open code block left at the cut, among others) makes it fail.
+
 ## [0.9.4] - 2026-12-06
 
 A session keeps its project when the daemon loses its in-memory state in the middle of a conversation, and what is extracted from a conversation is stored under that conversation's project. The cleanup that every session start runs leaves the rows of sessions that are still running alone, and gives back one it took all the same, so a session's own end does its work again.
