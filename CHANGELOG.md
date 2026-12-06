@@ -2,7 +2,7 @@
 
 All notable changes to LaqrumCode are documented here. The 0.7.x series introduced the daemon-split architecture; 0.8.0 will be the first marketplace-ready stable.
 
-## [0.9.4] - 2026-12-03
+## [0.9.4] - 2026-12-06
 
 A session keeps its project when the daemon loses its in-memory state in the middle of a conversation, and what is extracted from a conversation is stored under that conversation's project. The cleanup that every session start runs leaves the rows of sessions that are still running alone, and gives back one it took all the same, so a session's own end does its work again.
 

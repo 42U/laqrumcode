@@ -2271,7 +2271,7 @@ describe("against a database: rows from before the upgrade", () => {
   });
 
   itDb("code of 0.9.3 at work on the same database closes a running session's row: the session's own end takes it over and does its work", async () => {
-    // The claim and the token clear of 0.9.3's cleanup, as that version sends them.
+    // The claim and the token clear of 0.9.3's cleanup, as that release sends them.
     const claim093 = async (id: string) => (await store!.queryFirst(
       `UPDATE ${id} SET cleanup_completed = true, ended_at = time::now(), cleanup_claim_token = $myToken WHERE cleanup_completed != true OR cleanup_claim_token = $myToken RETURN BEFORE`,
       { myToken: `t093-${uniq()}` })).length === 1;
